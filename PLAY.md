@@ -110,6 +110,13 @@ Three quieter changes do as much as the messages:
 `play/?timeout=N` sets how many seconds a silent player is waited for
 (default 30, range 4–600) without rebuilding anything.
 
+**P14 — nothing a relay says is markup.** The page is told which relay to use
+by `?ws=`, so the relay is attacker-chosen in a crafted link. Its build name
+was written into `innerHTML` on the waiting screen and in the relay self-test:
+a link to `play/` naming a hostile relay ran script on this origin. Build
+names are now reduced to `[A-Za-z0-9._-]` and both places use text nodes;
+`scripts/check-xss.js` covers it (with the fix reverted, the payload runs).
+
 **Booting (also P13).** The 28 MB IWAD download is the step most likely to
 stall on a phone, and it used to fail in the worst way available: a bare
 `await fetch()` waits forever, and the loading screen hid itself half a second

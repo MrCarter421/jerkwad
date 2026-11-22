@@ -10,7 +10,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
 Current version: **V0.57** (see the version `<span>` in the ShapeShifter/EtherWad headers).
-Multiplayer pieces carry their own stamps: player page **P13**, engine **E2**
+Multiplayer pieces carry their own stamps: player page **P14**, engine **E2**
 (`ENGINE_BUILD` in `play/index.html`), relay **relay-4** (`BUILD` in the worker).
 
 ## Repo layout
@@ -23,7 +23,7 @@ arena/           — multiplayer level generator + lobby page (ARENA.md)
   index.html       the page; its LEVEL PIPELINE block decides a level's bytes
   engine.js        BUILT from wad_editor.jsx (scripts/build_engine.js)
 play/            — the in-browser Doom player (PLAY.md)
-  index.html       player page: boot, controls, netgame status (build P13)
+  index.html       player page: boot, controls, netgame status (build P14)
   *-doom.{js,wasm} BUILT engine (scripts/build-doom-wasm.sh + engine-patches/)
   freedoom2.wad    IWAD
 workers/doom-relay/  — Cloudflare Worker: WebSocket relay + lobby (relay-4)

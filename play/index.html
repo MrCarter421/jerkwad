@@ -93,7 +93,7 @@
   <h1>JERKWAD PLAYER</h1>
   <div class="bar"><div id="bootbar"></div></div>
   <div class="msg" id="bootmsg">loading engine…</div>
-  <div class="msg" style="opacity:0.5">player build P13</div>
+  <div class="msg" style="opacity:0.5">player build P14</div>
 </div>
 <div id="stage"><canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas></div>
 <div id="hint"></div>
@@ -563,6 +563,15 @@ async function pollRoom() {
   } catch (e) { /* transient — keep the last count */ }
   renderNetStatus();
 }
+// The relay is whatever host the ?ws= parameter names, so NOTHING it says may
+// be trusted as markup. Its build name was written into innerHTML in two
+// places: a link to this page naming a relay the attacker runs executed that
+// "build name" as script on this origin. A build tag is letters, digits and
+// dashes; anything else is dropped here, and both places now use text nodes.
+function cleanBuild(b) {
+  return String(b == null ? '' : b).replace(/[^A-Za-z0-9._-]/g, '').slice(0, 24) || '?';
+}
+
 // Which relay are we on? An outdated one still relays, but cannot re-route a
 // player who reconnects — worth saying BEFORE the game, not after it dies.
 async function checkRelayBuild() {
@@ -570,7 +579,7 @@ async function checkRelayBuild() {
   try {
     const r = await fetch(relayOrigin + '/api/health', { cache: 'no-store' });
     const j = await r.json();
-    relayBuild = String(j.build || '?');
+    relayBuild = cleanBuild(j.build);
     relayOutdated = (+(relayBuild.match(/(\d+)/) || [0, 0])[1]) < RELAY_MIN_BUILD;
   } catch (e) { /* unreachable — the game socket will report that itself */ }
   if (relayOutdated) renderNetStatus();
@@ -777,24 +786,29 @@ document.addEventListener('visibilitychange', () => {
 // layer, not the relay — which is a very different fix.
 function addRelayTest() {
   if (document.getElementById('relay-test')) return;
-  const ws = qs.get('ws') || '';
-  const origin = ws.replace(/^wss:/, 'https:').replace(/\/api\/ws\/.*$/, '');
+  const origin = relayOrigin;      // http(s) form of ?ws=, whichever scheme it used
   const line = document.createElement('div');
   line.id = 'relay-test';
   line.style.cssText = 'margin-top:14px;font-size:12px;color:#c5d4e8;max-width:90vw;line-height:1.7';
   bootEl.appendChild(line);
-  const set = (html) => { line.innerHTML = 'relay self-test:<br>' + html; };
   let health = '…', echo = '…';
-  const paint = () => set('&nbsp;&nbsp;HEALTH (route): ' + health + '<br>&nbsp;&nbsp;ECHO (websocket): ' + echo);
+  // Text nodes: `health` carries the relay's own words and `e.message`.
+  const paint = () => {
+    line.textContent = '';
+    for (const t of ['relay self-test:', '\u00a0\u00a0HEALTH (route): ' + health, '\u00a0\u00a0ECHO (websocket): ' + echo]) {
+      line.appendChild(document.createTextNode(t));
+      line.appendChild(document.createElement('br'));
+    }
+  };
   paint();
 
   fetch(origin + '/api/health', { cache: 'no-store' })
     .then(r => r.json())
-    .then(j => { health = '✅ up, build ' + (j.build || '?'); paint(); })
+    .then(j => { health = '✅ up, build ' + cleanBuild(j.build); paint(); })
     .catch(e => { health = '❌ ' + e.message + ' (route/DNS/worker not reachable)'; paint(); });
 
   try {
-    const probe = new WebSocket(origin.replace(/^https:/, 'wss:') + '/api/echo');
+    const probe = new WebSocket(origin.replace(/^http/, 'ws') + '/api/echo');
     probe.binaryType = 'arraybuffer';
     const timer = setTimeout(() => { echo = '❌ timeout (WebSockets not upgrading)'; paint(); try { probe.close(); } catch (x) {} }, 8000);
     probe.onopen = () => probe.send(new Uint8Array([1, 2, 3, 4]));

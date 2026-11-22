@@ -14,8 +14,14 @@
 //     crafted link naming a relay the attacker runs ("relay online (<img …>)")
 //     ran script on this origin for whoever clicked it.
 //
-// This serves the real arena/index.html against a stub relay that is hostile
-// in both ways, drives the page's REAL render paths, and asserts each payload
+//  3. THE PLAYER PAGE'S RELAY NOTICES. play/ is told which relay to use by its
+//     ?ws= parameter, asks that relay for its build name, and shows it — on
+//     the waiting screen ("old build (…)") and in the relay self-test. Both
+//     were innerHTML. A link to play/ naming an attacker's relay ran the
+//     "build name" as markup on this origin.
+//
+// This serves the real pages against a stub relay that is hostile
+// in all of these ways, drives the page's REAL render paths, and asserts each payload
 // produced zero elements — that it stayed a text node.
 //
 // A test like this is easy to pass by accident: if the page decides the relay
@@ -51,13 +57,18 @@ if (!fs.existsSync(CHROME)) {
 const ROOT = path.join(__dirname, '..'), PORT = +(process.env.PORT || 8196);
 const NAME_PAYLOAD = '<img src=x onerror=window.__pwned=1>';
 const HOST_PAYLOAD = '<img src=x onerror=window.__pwned=2>';
+const BUILD_PAYLOAD = '<img src=x onerror=window.__pwned=3>relay-1';
 
 // The stub answers /api/* under ANY path prefix, because the hostile relay
 // value below puts markup into the path.
 const srv = http.createServer((rq, rs) => {
   const u = decodeURIComponent(rq.url.split('?')[0]);
   const cors = { 'Access-Control-Allow-Origin': '*', 'content-type': 'application/json' };
-  if (u.endsWith('/api/health')) { rs.writeHead(200, cors); return rs.end(JSON.stringify({ ok: true, build: 'relay-4' })); }
+  if (u.endsWith('/api/health')) {
+    rs.writeHead(200, cors);
+    return rs.end(JSON.stringify({ ok: true, build: u.startsWith('/evil/') ? BUILD_PAYLOAD : 'relay-4' }));
+  }
+  if (u.includes('/api/room/')) { rs.writeHead(200, cors); return rs.end(JSON.stringify({ players: 1 })); }
   if (u.endsWith('/api/lobby/list')) {
     rs.writeHead(200, cors);
     return rs.end(JSON.stringify({ levels: [
@@ -111,7 +122,35 @@ const srv = http.createServer((rq, rs) => {
   report(h.statInjected === 0 && !h.pwned, 'status line: the relay value stayed text',
     h.statInjected + ' element(s) injected, script ran: ' + (h.pwned ? 'YES' : 'no'));
 
+  // ---- 3. a hostile relay's "build name" on the player page --------------------
+  const pg = await b.newPage();
+  await pg.goto(stub + '/play/?join=1&ws=' + encodeURIComponent('ws://localhost:' + PORT + '/evil/api/ws/x'), { waitUntil: 'domcontentloaded' });
+  // The waiting screen first — it is up within moments and the failure screen
+  // replaces it once the engine finds the stub has no game socket — then the
+  // relay self-test, which only appears on a connection failure.
+  const seen = await pg.waitForFunction(() => {
+    const el = document.getElementById('netstatus');
+    return el && /old build/.test(el.innerText) ? { text: el.innerText, imgs: el.querySelectorAll('img').length } : null;
+  }, { timeout: 8000, polling: 50 }).then(h => h.jsonValue()).catch(() => ({ text: '', imgs: 0 }));
+  const waiting = seen.text, waitImgs = seen.imgs;
+  await new Promise(r => setTimeout(r, 2500));
+  await pg.evaluate(() => { netFailed = false; netFailure('test', true); });
+  await new Promise(r => setTimeout(r, 1500));
+  const p = await pg.evaluate(() => ({
+    pwned: window.__pwned || 0,
+    selftest: (document.getElementById('relay-test') || {}).innerText || '',
+    injected: document.querySelectorAll('#relay-test img, #boot img').length,
+  }));
+  p.injected += waitImgs;
+  await pg.close();
+  report(/old build \((imgsrc|relay-1)/.test(waiting) && /up, build (imgsrc|relay-1)/.test(p.selftest),
+    'the hostile build name reached both notices (the test is not vacuous)',
+    JSON.stringify((waiting.match(/old build[^.]*/) || ['waiting screen: not shown'])[0].slice(0, 60)) + ' / ' +
+    JSON.stringify((p.selftest.match(/up, build.*/) || ['self-test: not shown'])[0].slice(0, 50)));
+  report(p.injected === 0 && !p.pwned, 'player page: the relay\'s build name stayed text',
+    p.injected + ' element(s) injected, script ran: ' + (p.pwned ? 'YES' : 'no'));
+
   await b.close(); srv.close();
-  console.log(failed ? '\nFAIL — see above' : '\nOK — hostile text rendered inert in both places');
+  console.log(failed ? '\nFAIL — see above' : '\nOK — hostile text rendered inert everywhere');
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

@@ -180,9 +180,13 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
         ['texture namespaces',   ['scripts/check-textures.js', '10', '14']],
         ['sky bleed / door tops',['scripts/check-skybleed.js', '10', '14']],
         ['T-junctions / cracks', ['scripts/check-tjunctions.js', '8', '14']],
+        ['riser textures (tutti-frutti)', ['scripts/check-tutti.js', '8', '14']],
+        ['no inescapable pits',  ['scripts/check-traps.js', '8', '14']],
+        ['every structure, alone', ['scripts/check-structures.js']],
         ['spawn safety',         ['scripts/check-spawns.js']],
         ['room reachability',    ['scripts/check-reachability.js']],
         ['player layout + audio', ['scripts/check-player-layout.js']],
+        ['real engine loads a level', ['scripts/check-engine-boot.js', '30']],
       ];
       let bad = 0;
       for (const [label, args] of CHECKS) {

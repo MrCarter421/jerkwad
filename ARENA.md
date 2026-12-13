@@ -14,6 +14,11 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
 
 ## How it works
 
+- **Size.** The rooms slider goes to 100. Arena levels are corridor-only, which costs
+  about 290 blockmap words a room; 100 rooms measures 86% of the engine's hard limit
+  (worst seed 93%). GENERATE shows the measured budget and PLAY is disabled if a level
+  comes out over 100% — it would build and start, then lose collision at the far end.
+
 - **GENERATE** draws a 31-bit seed from `crypto.getRandomValues`, runs the
   EtherWad generator (rooms slider → room count, enemies slider → monster
   count; difficulty tier derives from enemy density), then layers the

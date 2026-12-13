@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.56** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.57** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -182,6 +182,10 @@ node scripts/check-load.js 30 8         # topology closes, no inverted sectors, 
 node scripts/check-textures.js 20 14    # every flat/texture exists in freedoom2.wad namespaces
 node scripts/check-skybleed.js 20 14    # no unpainted ceiling gaps, no sky-ceilinged door lintels
 node scripts/check-tjunctions.js 8 14   # no vertex mid-linedef (cracks / missing wall)
+node scripts/check-tutti.js 12 14       # no texture shorter than the span it is painted on
+node scripts/check-traps.js 12 14       # nowhere you can get into and never out of
+node scripts/check-structures.js        # EVERY preset alone, joined from all four sides
+node scripts/check-engine-boot.js 100   # the REAL engine loads a generated level (puppeteer)
 node scripts/check-spawns.js            # no player start inside solid geometry / without headroom
 node scripts/check-reachability.js      # every room reachable from P1 through doors/teleporters
 FUSE=0.25 node scripts/check-skybleed.js 12 14   # the editor's fused path (arena is corridor-only)
@@ -236,6 +240,22 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.57: **engine pass — what Doom can load, how fast we build it, and what is in it.**
+  - *Stairs with the bottom missing*: `STEP1` is 16 tall and was painted on 24–64 unit
+    risers (338 per 12 levels). Vanilla only tiles walls at 128, so the rest was garbage
+    ("tutti-frutti"); GZDoom hid it. `SHORT_TEX_H` + a final sanitize pass now refuse any
+    texture shorter than its span, and paint a lift's faces for where it travels.
+  - *Pits you could not leave*: 8 of 12 levels had one; 22 of 120 starts could not reach
+    the level. Any terrain pit deeper than 24 gets a nested escape stair (terrain emit now
+    understands rectangles that share an edge with their parent); centre pools are capped
+    at 24; the chasm walkway is real floor between two pits instead of a lava-locked island.
+  - *Build time*: five quadratic passes made linear and the BSP scorer moved to typed
+    arrays — 200 rooms 23 s -> ~1 s, fused 100 rooms 30 s -> ~1 s, **byte-identical output**
+    on every baseline (see "Performance" below).
+  - *Limits*: `ENGINE_LIMITS` / `measureBudget()` measure the built lumps; the EtherWad
+    dials go to 300 rooms + an overlap slider with a live budget meter; ShapeShifter shows a
+    budget badge after BUILD; the arena slider goes to 100 and refuses to PLAY over-limit.
+  - *Structures*: amphitheater, crossfire, moated keep.
 - V0.56: **no more cracks / missing wall in room trim.** HEADER_DEPTH and TRIM_W are
   both 16, so a corridor door's header inner edge landed exactly on trim ring 1 — and
   the ring loop then emitted its own full-width line straight over it. Two lines
@@ -251,7 +271,63 @@ actually exist* in the output.
   open sky. Headers now force a real flat. Plus arena spawn relocation (no player start
   inside solid geometry) and a playable landscape view in `play/` (build P7).
 
+## Engine limits and performance (V0.57)
+
+**The wall is the BLOCKMAP, not build time.** Vanilla and Chocolate Doom read blockmap
+list offsets as *signed* 16-bit: a list starting past word 32767 is addressed negatively
+and collision in that part of the map reads garbage. The level builds, exports and even
+starts — and then breaks at the far end. That, not the room count, is why "more than ~60
+rooms didn't work". What we do about it:
+
+- `buildBsp` writes a **compressed** blockmap: identical lists shared, no leading
+  0x0000 (the engine never skips it — it just tests linedef 0 in every block), and
+  suffix sharing (`[9]` points into the tail of `[5, 9]`).
+- `etherGenerateLevel` grows **compactly**: it collects a few valid spots (half off
+  older rooms) and takes the one nearest the middle, so extent scales with sqrt(rooms).
+  The blockmap spends a word on every 128-unit cell of the bounding box, empty or not.
+- Everything else (segs, sidedefs, vertices, subsectors, sectors, map span) is a signed
+  16-bit index too — 32767 each. `measureBudget()` reports all of them, worst first.
+
+Measured capacity (blockmap %): corridor-only ~290 words/room -> ~105 rooms; 45% overlap
+~180/room -> ~180 rooms; 70% overlap ~130/room -> ~250 rooms. The arena (corridor-only)
+is 86% at 100 rooms, worst seed 93%.
+
+**To go past this the ENGINE has to change, not the generator**: read blockmap offsets
+unsigned (doubles it) or build the blockmap in-engine as Boom does (removes it), then
+pack sidedefs and widen seg indices. That is a `scripts/build-doom-wasm.sh` rebuild and
+a full (not `--code-only`) deploy; WADs exported for other vanilla engines stay limited.
+
+**Performance.** When optimizing the generator, snapshot a canonical signature first
+(sorted linedefs with coords + sector + textures, sorted sectors -> sha1) and a WAD byte
+hash, and require them unchanged. Every V0.57 speed-up was verified that way. The hot
+spots that were fixed, in case they creep back:
+- 7b split pass tested every one-sided endpoint against every line -> spatial hash.
+- 7e collinear merge restarted from line 0 after each single merge (and was capped at
+  4000 merges, so big fused maps were silently left unmerged) -> one chain-following pass.
+- enclosing-room and facing passes rebuilt every room polygon per probe -> cached + bbox.
+- door specials were corridors x linedefs -> one pass with a door-body lookup.
+- BSP `pickSplitter` built an object and called `Math.hypot` twice per seg per candidate
+  -> flat typed arrays, candidate length once, early exit. Same expression, so the same
+  splitters and bit-identical nodes.
+
+## Design rules the structures encode
+
+Classic Doom combat-space ideas, applied when adding a structure:
+- **Height is advantage** — give one side the high ground and make reaching it a choice
+  (crossfire's ledges are climbed from opposite ends, across the open floor).
+- **Cover with sightlines** — low cover (40 high) stops shots without hiding a standing
+  player; never put cover dead centre, that is where a start lands.
+- **Risk and reward** — the good ground sits behind a hazard (the keep inside its moat).
+- **Landmarks by contrast** — light and height mark the place: dim seating, blazing stage.
+- **Never a dead end you cannot leave** — risers <= 24 (16 preferred), treads >= 32,
+  walkways >= 64 clear, and any pit deeper than 24 gets stairs. `check-structures.js`
+  and `check-traps.js` enforce this.
+
 ## Known issues / next ideas
+
+- **Overlap is not a reachability guarantee.** Corridor-only levels are 100% reachable;
+  at 45% overlap ~93% of rooms are (worst level 78%), at 70% ~97%. Fused seams can still
+  wall a room off. The EtherWad panel says so.
 
 - **The FUSED path still has T-junctions** (`FUSE=0.25 node scripts/check-tjunctions.js`
   reports ~2400 over 6 levels). The 32-unit grid rasterizer emits one wall per cell

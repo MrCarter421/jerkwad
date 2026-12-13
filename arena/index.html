@@ -291,7 +291,7 @@ function generate(seed) {
     // Corridor-only (fuseChance 0). Overlap was measured to break
     // reachability — fusion's emitted seam is not reliably walkable, so
     // fused pairs stranded rooms (100% -> 89-94% avg, worst seeds 50%).
-    // Corridor-only is provably 100% reachable at 8/20/40/60 rooms, and
+    // Corridor-only is provably 100% reachable at 8/20/40/60/100 rooms, and
     // door-gated sightlines also keep visplanes safe. Room-shape variety
     // comes from the preset mix instead.
     fuseChance: 0,

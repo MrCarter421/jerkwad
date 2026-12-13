@@ -1123,6 +1123,11 @@ const SHAPESHIFTER_PRESETS = [
   { id: 'catacombs',   label: 'Catacombs',    type: 'square',  w: 768, h: 768,   feature: 'catacombs' },
   { id: 'library',     label: 'Library',      type: 'square',  w: 896, h: 512,   feature: 'library' },
   { id: 'chasm',       label: 'Chasm',        type: 'square',  w: 1024, h: 1024, feature: 'chasm' },
+  // V0.57 — three structures built on classic Doom combat-space ideas:
+  // height advantage, cover with sightlines, and risk/reward ground.
+  { id: 'amphitheater', label: 'Amphitheater', type: 'square', w: 1024, h: 1024, feature: 'amphitheater' },
+  { id: 'crossfire',   label: 'Crossfire',    type: 'square',  w: 1152, h: 768,  feature: 'crossfire' },
+  { id: 'keep',        label: 'Moated Keep',  type: 'square',  w: 1024, h: 1024, feature: 'keep' },
 ];
 function _generateDungeonOnce(opts) {
   // ShapeShifter passes opts.rooms with user-placed rooms (type/cx/cy/size/
@@ -1722,6 +1727,34 @@ function _generateDungeonOnce(opts) {
         wall: pick(['STONE3', 'STONE2', 'GRAY7', 'BROWN1']),
         trim: 'FLAT5_4', accent: 'FLOOR4_8' };
     }
+    // Amphitheater — tall, dim hall; the light is saved for the stage.
+    if (r.feature === 'amphitheater') {
+      r.ceilH = r.floorH + 256;
+      r.light = pick([144, 160]);
+      r.palette = { ...r.palette, ceil: pick(['CEIL3_3', 'CEIL5_1']),
+        floor: pick(['FLAT5_4', 'FLOOR0_1', 'FLAT1']),
+        wall: pick(['STONE2', 'STONE3', 'BROWN1', 'MARBLE1']),
+        trim: 'FLAT5_4', accent: pick(['FLOOR1_6', 'FLAT5', 'CEIL5_2']) };
+    }
+    // Crossfire — a bright, hard-edged tech hall with sniper ledges.
+    if (r.feature === 'crossfire') {
+      r.ceilH = r.floorH + 224;
+      r.light = pick([160, 176]);
+      r.palette = { ...r.palette, ceil: pick(['CEIL3_5', 'CEIL5_1', 'TLITE6_5']),
+        floor: pick(['FLOOR0_3', 'FLOOR4_8', 'FLAT1']),
+        wall: pick(['STARTAN2', 'BROWN1', 'TEKWALL1', 'METAL1']),
+        trim: 'FLOOR4_8', accent: pick(['CEIL5_2', 'FLOOR3_3', 'FLAT23']) };
+    }
+    // Moated Keep — open courtyard under sky, toxic moat round a bright keep.
+    if (r.feature === 'keep') {
+      r.hasSky = true;
+      r.ceilH = r.floorH + 256;
+      r.light = pick([176, 192]);
+      r.palette = { ...r.palette, ceil: 'F_SKY1',
+        floor: pick(['FLAT5_4', 'FLOOR0_1', 'RROCK16']),
+        wall: pick(['STONE2', 'STONE3', 'BROWN1']),
+        trim: 'FLAT5_4', accent: pick(['FLOOR1_6', 'FLAT5', 'CEIL5_2']) };
+    }
     // City Block — an open-sky urban grid of solid buildings separated by
     // narrow streets the player threads through (DOOMCITY vibe).
     if (r.feature === 'cityblock') {
@@ -1851,7 +1884,7 @@ function _generateDungeonOnce(opts) {
                  : r.type === 'hexagon' ? r.r * 2 * 0.866
                  : Math.min(r.w, r.h);
     const maxTrim = Math.max(0, Math.floor((minDim - 128) / (2 * TRIM_W)));
-    const flatYard = r.feature === 'courtyard' || r.feature === 'plaza' || r.feature === 'ziggurat' || r.feature === 'lift' || r.feature === 'depot' || r.feature === 'canal' || r.feature === 'bunker' || r.feature === 'cityblock' || r.feature === 'custom' || r.feature === 'catacombs' || r.feature === 'library' || r.feature === 'chasm';
+    const flatYard = r.feature === 'courtyard' || r.feature === 'plaza' || r.feature === 'ziggurat' || r.feature === 'lift' || r.feature === 'depot' || r.feature === 'canal' || r.feature === 'bunker' || r.feature === 'cityblock' || r.feature === 'custom' || r.feature === 'catacombs' || r.feature === 'library' || r.feature === 'chasm' || r.feature === 'amphitheater' || r.feature === 'crossfire' || r.feature === 'keep';
     if (!r._fused && !flatYard) r.trimLayers = Math.min(1 + Math.floor(rand() * 3), maxTrim);
     else if (flatYard) r.trimLayers = 0;
     // Terrain rooms pack many tightly-spaced rings for the rolling-hills look.
@@ -2452,6 +2485,88 @@ function _generateDungeonOnce(opts) {
           floorTex: pick(['CEIL5_2', 'FLOOR4_8', 'FLOOR0_3', 'FLOOR3_3']),
           ceilTex: r.palette.ceil, light: r.light, special: 0 }) });
     }
+    // ---- AMPHITHEATER ---------------------------------------------------
+    // Concentric terraces stepping DOWN to a lit stage: an inverted
+    // ziggurat. It is the oldest arena shape there is, and it sets up the
+    // fight Doom does best — whoever holds the rim has the height, and the
+    // stage is where the prize (and the ambush) goes. Every riser is 16, so
+    // it is walkable in both directions and can never trap anyone.
+    if (r.feature === 'amphitheater' && minDim >= 768) {
+      const sn = v => Math.round(v / 32) * 32;
+      const outer = sn(minDim * 0.38);
+      const TREAD = 64, tiers = Math.max(2, Math.min(4, Math.floor((outer - 96) / TREAD)));
+      for (let k = 1; k <= tiers; k++) {
+        const half = outer - (k - 1) * TREAD;
+        const stage = k === tiers;
+        r.terrains.push({ cx: sn(r.cx), cy: sn(r.cy), hw: half, hh: half, kind: 'terrace',
+          secId: allocSec({ floorH: r.floorH - k * 16, ceilH: r.ceilH,
+            floorTex: stage ? r.palette.accent : r.palette.trim,
+            ceilTex: stage ? 'TLITE6_5' : r.palette.ceil,
+            // Light contrast is the landmark: dim seating, blazing stage.
+            light: stage ? Math.min(255, r.light + 80) : Math.max(112, r.light - 6 * k),
+            special: 0 }) });
+      }
+    }
+    // ---- CROSSFIRE --------------------------------------------------------
+    // Two raised ledges run the long walls, each climbed by a stair at the
+    // OPPOSITE end, so reaching either one means crossing the open floor
+    // between them under fire from the other. Height advantage for whoever
+    // is up there, low cover for whoever is not.
+    //
+    // A ledge and its stair are telescoping rectangles that all share the
+    // ledge's far edges: step 1 spans the whole run, step 2 the same minus
+    // one tread, and so on up to the ledge itself — the same nesting the
+    // escape stairs use, turned upward.
+    if (r.feature === 'crossfire' && minDim >= 640) {
+      const sn = v => Math.round(v / 32) * 32;
+      const longX = (r.w || 0) >= (r.h || 0);
+      const L = (longX ? r.w : r.h) / 2 - 64;       // half-length available
+      const off = sn((longX ? r.h : r.w) / 2 - 64 - 48);   // ledge centre offset
+      const LEDGE_HALF = 48, STEPS = 3, TREAD = 32;  // 3 x 16 = +48 ledge
+      for (const side of [-1, 1]) {
+        // side -1: stairs at the low-coordinate end; side +1: the high end.
+        for (let k = 1; k <= STEPS; k++) {
+          const shrink = (k - 1) * TREAD;            // run lost to earlier treads
+          const half = sn(L) - shrink / 2;
+          const shift = side * shrink / 2;           // keep the FAR end fixed
+          const top = k === STEPS;
+          r.terrains.push({
+            cx: sn(r.cx) + (longX ? -shift : side * off),
+            cy: sn(r.cy) + (longX ? side * off : -shift),
+            hw: longX ? half : LEDGE_HALF, hh: longX ? LEDGE_HALF : half,
+            kind: top ? 'terrace' : 'step',
+            secId: allocSec({ floorH: r.floorH + k * 16, ceilH: r.ceilH,
+              floorTex: top ? r.palette.accent : r.palette.trim, ceilTex: r.palette.ceil,
+              light: top ? Math.min(255, r.light + 24) : r.light, special: 0 }) });
+        }
+      }
+    }
+    // ---- MOATED KEEP ------------------------------------------------------
+    // A bright keep on its own island, ringed by a toxic moat that is cut by
+    // four causeways at the corners. Risk and reward in one landmark: the
+    // good ground is in the middle, the direct line to it is through the
+    // nukage, and the safe way round costs time in the open. Each moat arm
+    // is its own pit, so each gets an escape stair facing the keep.
+    if (r.feature === 'keep' && minDim >= 896) {
+      const sn = v => Math.round(v / 32) * 32;
+      const cx = sn(r.cx), cy = sn(r.cy);
+      const inner = sn(minDim * 0.19), armHalf = 48;   // keep half-size, moat half-width
+      const ring = inner + 32 + armHalf;                // moat centre-line distance
+      const armLen = inner - 32;                        // leaves a causeway at each corner
+      const liquid = pick(['NUKAGE1', 'SLIME09', 'BLOOD1']);
+      for (const [dx, dy, hw, hh] of [[0, -ring, armLen, armHalf], [0, ring, armLen, armHalf],
+                                      [-ring, 0, armHalf, armLen], [ring, 0, armHalf, armLen]]) {
+        r.terrains.push({ cx: cx + dx, cy: cy + dy, hw, hh, kind: 'pit',
+          secId: allocSec({ floorH: r.floorH - 32, ceilH: r.ceilH,
+            floorTex: liquid, ceilTex: r.palette.ceil,
+            light: Math.max(96, r.light - 32), special: 7 }) });
+      }
+      // The keep itself: one step up, brighter than anything around it.
+      r.terrains.push({ cx, cy, hw: inner - 16, hh: inner - 16, kind: 'terrace',
+        secId: allocSec({ floorH: r.floorH + 16, ceilH: r.ceilH,
+          floorTex: r.palette.accent, ceilTex: r.palette.ceil,
+          light: Math.min(255, r.light + 48), special: 0 }) });
+    }
     if (r.feature === 'plaza' && minDim >= 640) {
       const sn = v => Math.round(v / 32) * 32;
       const bHalf = sn(minDim * 0.15);
@@ -2619,6 +2734,28 @@ function _generateDungeonOnce(opts) {
         if (rand() < 0.35) continue;
         r.pillars.push({ cx: Math.round((r.cx + dx) / 32) * 32, cy: Math.round((r.cy + dy) / 32) * 32,
           radius: 40, top: r.floorH + 40, tex: 'GRAYVINE' });
+      }
+    } else if (r.feature === 'crossfire' && minDim >= 640) {
+      // Low cover down the middle of the killing floor — 40 high, so it
+      // stops shots from the ledges without hiding anyone standing up there.
+      const sn = v => Math.round(v / 32) * 32;
+      const longX = (r.w || 0) >= (r.h || 0);
+      const span = (longX ? r.w : r.h) / 2 - 224;
+      // Never one dead centre: that is where a player start lands, and a
+      // start on top of a crate is a start nobody can walk back to.
+      for (const f of [-1, -0.4, 0.4, 1]) {
+        const a = sn(f * span * 0.75);
+        r.pillars.push({ cx: sn(r.cx) + (longX ? a : 0), cy: sn(r.cy) + (longX ? 0 : a),
+          radius: 32, top: r.floorH + 40, tex: pick(['CRATE1', 'CRATE2', 'CRATELIT']) });
+      }
+    } else if (r.feature === 'keep' && minDim >= 896) {
+      // Four corner posts mark the keep from anywhere in the yard.
+      const sn = v => Math.round(v / 32) * 32;
+      const q = sn(minDim * 0.19) - 64;
+      const keepSec = (r.terrains.find(t => t.kind === 'terrace') || {}).secId;
+      for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+        r.pillars.push({ cx: sn(r.cx) + sx * q, cy: sn(r.cy) + sy * q, radius: 24,
+          tex: pick(['MARBLE1', 'STONE2', 'SUPPORT3']), enclosingId: keepSec });
       }
     } else if (r.feature === 'depot' && minDim >= 384) {
       // Stacked-crate cover: a deterministic scatter of square-ish crate
@@ -7584,7 +7721,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
           paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div className="text-xs font-bold tracking-widest flex items-center gap-1.5"
           style={{ color: COLORS.amber, letterSpacing: '0.18em' }}>
-          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.56</span>
+          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.57</span>
         </div>
         <div className="flex gap-1.5">
           {onOpenEther && !previewMap && (
@@ -8031,6 +8168,10 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
           const a = (attempt % 2 === 1 || attempt % 12 === 11)
             ? rooms[Math.floor(rng() * rooms.length)] : pool[Math.floor(rng() * pool.length)];
           const dir = Math.floor(rng() * 4);   // 0 E, 1 N, 2 W, 3 S
+          // A hexagon comes to a POINT east and west — there is no flat wall
+          // there to carry a corridor — so it can only be joined north or
+          // south. Asking for the impossible left such rooms cut off.
+          if ((dir === 0 || dir === 2) && (a.type === 'hexagon' || room.type === 'hexagon')) continue;
           const span = half(a) + half(room);
           const d = sn32(span + 192 + rng() * 256 + Math.floor(attempt / 8) * 256);
           const cx = sn32(a.cx + (dir === 0 ? d : dir === 2 ? -d : 0));
@@ -8178,7 +8319,13 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
     const w = maxX - minX, h = maxY - minY;
     const PV = 380, PAD = 12;
     const sc = (PV - PAD * 2) / Math.max(w, h);
-    return { sc, minX, minY, w, h, PV, PAD };
+    // px(n): n SCREEN pixels expressed in map units, for strokes and markers.
+    // They used to be sized as (tens-to-hundreds) / sc, which is that many
+    // pixels — a 240px start marker on a 380px preview. It only looked sane
+    // by accident on tiny levels and turned to solid blobs on large ones.
+    const px = (n) => n / sc;
+    const dot = generated.things.length > 150 ? 1.4 : generated.things.length > 60 ? 2 : 2.6;
+    return { sc, minX, minY, w, h, PV, PAD, px, dot };
   })();
   return (
     <div className="w-full h-screen flex flex-col overflow-hidden select-none"
@@ -8197,7 +8344,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         padding: '6px 8px', borderBottom: '1px solid ' + COLORS.border, background: COLORS.bgPanel,
         paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div style={{ color: '#9966ff', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>
-          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.56</span>
+          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.57</span>
         </div>
         <button onClick={onBack}
           style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -8262,6 +8409,12 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
                   {gb.items.slice(0, 5).map(i => i.label + ' ' + i.pct + '%').join('  ·  ')}
                 </div>
               </>) : null}
+              {overlap > 0 ? (
+                <div style={{ fontSize: 10, fontFamily: monoStack, color: COLORS.textDim, marginTop: 6 }}>
+                  Overlapped rooms pack more into the limit, but a few (2–7%) can end up sealed
+                  off behind a fused wall. 0% overlap is the mode where every room is guaranteed reachable.
+                </div>
+              ) : null}
               {addConfirm ? (
                 <div style={{ fontSize: 11, fontFamily: monoStack, color: COLORS.danger, marginTop: 6 }}>
                   ⚠ Adding {roomCount} more rooms will push this level past the engine limit —
@@ -8305,7 +8458,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
                 const half = (r.type === 'square' ? Math.max(r.w, r.h) : 2 * r.r) / 2;
                 if (r.type === 'square') {
                   return <rect key={r.id} x={r.cx - r.w / 2} y={-(r.cy + r.h / 2)} width={r.w} height={r.h}
-                    fill="rgba(127,255,212,0.08)" stroke={COLORS.cyan} strokeWidth={32 / preview.sc} />;
+                    fill="rgba(127,255,212,0.08)" stroke={COLORS.cyan} strokeWidth={preview.px(1.25)} />;
                 }
                 const pts = [];
                 const sides = r.type === 'octagon' ? 8 : 6;
@@ -8314,21 +8467,22 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
                   pts.push((r.cx + Math.cos(a) * r.r).toFixed(0) + ',' + (-(r.cy + Math.sin(a) * r.r)).toFixed(0));
                 }
                 return <polygon key={r.id} points={pts.join(' ')} fill="rgba(127,255,212,0.08)"
-                  stroke={COLORS.cyan} strokeWidth={32 / preview.sc} />;
+                  stroke={COLORS.cyan} strokeWidth={preview.px(1.25)} />;
               })}
               {generated.connections.map((c, i) => {
                 const a = generated.rooms.find(r => r.id === c.fromId);
                 const b = generated.rooms.find(r => r.id === c.toId);
                 if (!a || !b) return null;
                 return <line key={'c' + i} x1={a.cx} y1={-a.cy} x2={b.cx} y2={-b.cy}
-                  stroke={COLORS.amber} strokeWidth={48 / preview.sc} strokeDasharray={`${128 / preview.sc} ${64 / preview.sc}`} opacity="0.5" />;
+                  stroke={COLORS.amber} strokeWidth={preview.px(1)} strokeDasharray={`${preview.px(4)} ${preview.px(3)}`} opacity="0.55" />;
               })}
               {generated.things.map((t, i) => {
                 const isP1 = t.type === 1, isExit = t.type === 32000;
                 const isGood = ETHER_GOODIES.includes(t.type);
-                const r = (isP1 || isExit) ? 120 / preview.sc * 32 / 32 : 60 / preview.sc * 32 / 32;
+                // Marker radii in SCREEN pixels; the small ones shrink as the level grows.
+                const r = (isP1 || isExit) ? preview.px(5) : preview.px(preview.dot);
                 const fill = isP1 ? COLORS.cyan : isExit ? COLORS.amber : isGood ? '#7fff7f' : COLORS.danger;
-                return <circle key={'t' + i} cx={t.x} cy={-t.y} r={r * 2} fill={fill} opacity={isP1 || isExit ? 1 : 0.7} />;
+                return <circle key={'t' + i} cx={t.x} cy={-t.y} r={r} fill={fill} opacity={isP1 || isExit ? 1 : 0.7} />;
               })}
             </svg>
             <div style={{ fontFamily: monoStack, fontSize: 12, lineHeight: 1.7, minWidth: 200 }}>

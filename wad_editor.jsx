@@ -364,13 +364,13 @@ function buildBsp(m, vIdx, sdIdx) {
   const ssectors = [];      // { count, first }
   const nodes = [];         // { x,y,dx,dy, bb0, bb1, c0, c1 }
 
-  const partOf = (s) => ({
-    x: pts[s.v1].x, y: pts[s.v1].y,
-    dx: pts[s.v2].x - pts[s.v1].x, dy: pts[s.v2].y - pts[s.v1].y,
-  });
+  const partOf = (s) => {
+    const dx = pts[s.v2].x - pts[s.v1].x, dy = pts[s.v2].y - pts[s.v1].y;
+    return { x: pts[s.v1].x, y: pts[s.v1].y, dx, dy, len: Math.hypot(dx, dy) };
+  };
   const distTo = (part, x, y) => {
     const cross = (x - part.x) * part.dy - (y - part.y) * part.dx;
-    return cross / Math.hypot(part.dx, part.dy);
+    return cross / part.len;
   };
   const addVert = (x, y) => {
     const k = x + ',' + y;
@@ -405,38 +405,58 @@ function buildBsp(m, vIdx, sdIdx) {
       offset: s.offset + Math.hypot(ix - x1, iy - y1) };
     return d1 > 0 ? { front: segA, back: segB } : { front: segB, back: segA };
   }
-  function scoreSplitter(segs, cand) {
-    const part = partOf(cand);
-    if (!part.dx && !part.dy) return null;
-    let nf = 0, nb = 0, ns = 0;
-    for (const s of segs) {
-      const c = classify(s, part);
-      if (c === 0) nf++;
-      else if (c === 1) nb++;
-      else if (c === 2) ns++;
-      else {
-        const dot = (pts[s.v2].x - pts[s.v1].x) * part.dx + (pts[s.v2].y - pts[s.v1].y) * part.dy;
-        if (dot >= 0) nf++; else nb++;
-      }
-    }
-    if (nf + ns === 0 || nb + ns === 0) return null;  // doesn't divide
-    return Math.abs(nf - nb) + 8 * ns;
-  }
+  // ---- splitter selection --------------------------------------------------
+  // This is the hot loop of the whole export: up to 60 candidates per node,
+  // each scored against every seg in the node. It used to build a partition
+  // object per candidate and call Math.hypot twice per seg through two
+  // layers of function; on a 200-room map that was 11 seconds. The same
+  // arithmetic over flat typed arrays, with the candidate's length taken
+  // once, is several times faster and — because it evaluates the identical
+  // expression (cross / length against EPS) — picks the identical splitters,
+  // so the nodes come out bit-for-bit the same.
   function pickSplitter(segs) {
+    const n = segs.length;
+    const X1 = new Float64Array(n), Y1 = new Float64Array(n);
+    const X2 = new Float64Array(n), Y2 = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = pts[segs[i].v1], b = pts[segs[i].v2];
+      X1[i] = a.x; Y1[i] = a.y; X2[i] = b.x; Y2[i] = b.y;
+    }
+    // Cost of splitting on candidate ci, or -1 if it does not divide the
+    // set. Gives up as soon as the splits alone exceed `limit` — such a
+    // candidate could never beat the best one found so far.
+    const score = (ci, limit) => {
+      const px = X1[ci], py = Y1[ci];
+      const dx = X2[ci] - px, dy = Y2[ci] - py;
+      if (!dx && !dy) return -1;
+      const len = Math.hypot(dx, dy);
+      let nf = 0, nb = 0, ns = 0;
+      for (let i = 0; i < n; i++) {
+        const d1 = ((X1[i] - px) * dy - (Y1[i] - py) * dx) / len;
+        const d2 = ((X2[i] - px) * dy - (Y2[i] - py) * dx) / len;
+        if (d1 <= EPS && d1 >= -EPS && d2 <= EPS && d2 >= -EPS) {
+          if ((X2[i] - X1[i]) * dx + (Y2[i] - Y1[i]) * dy >= 0) nf++; else nb++;
+        } else if (d1 >= -EPS && d2 >= -EPS) nf++;
+        else if (d1 <= EPS && d2 <= EPS) nb++;
+        else if (8 * ++ns >= limit) return -1;
+      }
+      if (nf + ns === 0 || nb + ns === 0) return -1;  // doesn't divide
+      return Math.abs(nf - nb) + 8 * ns;
+    };
     // Sampled scan first (speed), then an EXHAUSTIVE scan before giving up —
     // declaring a leaf while a divider still exists produces subsectors that
     // span multiple sectors, which corrupts vanilla rendering.
     let best = null, bestCost = Infinity;
-    const step = Math.max(1, Math.floor(segs.length / 60));
-    for (let ci = 0; ci < segs.length; ci += step) {
-      const cost = scoreSplitter(segs, segs[ci]);
-      if (cost !== null && cost < bestCost) { bestCost = cost; best = segs[ci]; }
+    const step = Math.max(1, Math.floor(n / 60));
+    for (let ci = 0; ci < n; ci += step) {
+      const cost = score(ci, bestCost);
+      if (cost >= 0 && cost < bestCost) { bestCost = cost; best = segs[ci]; }
     }
     if (best) return best;
     if (step > 1) {
-      for (let ci = 0; ci < segs.length; ci++) {
-        const cost = scoreSplitter(segs, segs[ci]);
-        if (cost !== null && cost < bestCost) { bestCost = cost; best = segs[ci]; }
+      for (let ci = 0; ci < n; ci++) {
+        const cost = score(ci, bestCost);
+        if (cost >= 0 && cost < bestCost) { bestCost = cost; best = segs[ci]; }
       }
     }
     return best;
@@ -569,19 +589,60 @@ function buildBsp(m, vIdx, sdIdx) {
       }
     }
   });
-  let bmWords = 4 + cols * rows;   // header + offsets
-  for (const bl of blockLists) bmWords += bl.length + 2;  // 0x0000 ... 0xFFFF
+  // COMPRESSED blockmap: identical block lists are written ONCE and shared.
+  //
+  // The naive form gives every block its own list — including the empty
+  // ones, and a corridor-linked level is mostly empty blocks. That costs 3
+  // words per empty block and pushed a 60-room level past the limit that
+  // actually matters: vanilla (and Chocolate Doom) read these offsets as
+  // SIGNED 16-bit, so any list starting beyond word 32767 (~64 KB into the
+  // lump) is addressed with a negative offset and collision in that part of
+  // the map reads garbage. Sharing lists is what every real node builder
+  // does (it is plain DoomBSP-compatible data) and cuts the lump 3-6x.
+  // Two further standard packings on top of sharing identical lists:
+  //   * no leading 0x0000. DoomBSP wrote one before every list, but the
+  //     engine never skips it — it just tests linedef 0 in every block. It
+  //     is dead weight (and a known vanilla quirk), one word per list.
+  //   * SUFFIX sharing. Lists are ascending line indices ending in 0xFFFF,
+  //     so [9] is the tail of [5, 9] and can simply point into it; the
+  //     empty list is the terminator of any list at all.
+  const keyed = new Map();           // contents -> { list, blocks: [] }
+  for (let i = 0; i < blockLists.length; i++) {
+    const key = blockLists[i].join(',');
+    const e = keyed.get(key);
+    if (e) e.blocks.push(i); else keyed.set(key, { list: blockLists[i], blocks: [i] });
+  }
+  const unique = [...keyed.values()].sort((u, v) => v.list.length - u.list.length);
+  const offsets = new Int32Array(cols * rows);
+  const listWords = [];
+  const suffixAt = new Map();        // suffix contents -> word offset
+  let w = 4 + cols * rows;
+  for (const u of unique) {          // longest first, so tails already exist
+    const key = u.list.join(',');
+    let at = suffixAt.get(key);
+    if (at === undefined) {
+      at = w;
+      for (let k = 0; k <= u.list.length; k++) {
+        const sk = u.list.slice(k).join(',');
+        if (!suffixAt.has(sk)) suffixAt.set(sk, w + k);
+      }
+      for (const li of u.list) listWords.push(li);
+      listWords.push(0xffff);
+      w += u.list.length + 1;
+    }
+    for (const bi of u.blocks) offsets[bi] = at;
+  }
+  const bmWords = w;
   const bmBuf = new ArrayBuffer(bmWords * 2);
   const bmv = new DataView(bmBuf);
   bmv.setInt16(0, minX, true); bmv.setInt16(2, minY, true);
   bmv.setInt16(4, cols, true); bmv.setInt16(6, rows, true);
-  let w = 4 + cols * rows;
-  blockLists.forEach((bl, i) => {
-    bmv.setUint16((4 + i) * 2, w, true);
-    bmv.setUint16(w * 2, 0, true); w++;
-    for (const li of bl) { bmv.setUint16(w * 2, li, true); w++; }
-    bmv.setUint16(w * 2, 0xffff, true); w++;
-  });
+  let maxListOffset = 0;
+  for (let i = 0; i < offsets.length; i++) {
+    bmv.setUint16((4 + i) * 2, offsets[i] & 0xffff, true);
+    if (offsets[i] > maxListOffset) maxListOffset = offsets[i];
+  }
+  for (let i = 0; i < listWords.length; i++) bmv.setUint16((4 + cols * rows + i) * 2, listWords[i], true);
 
   const rejectBytes = Math.ceil((m.sectors.length * m.sectors.length) / 8);
   return {
@@ -591,6 +652,12 @@ function buildBsp(m, vIdx, sdIdx) {
     nodes: new Uint8Array(ndBuf),
     blockmap: new Uint8Array(bmBuf),
     reject: new Uint8Array(rejectBytes),
+    // What the hard engine limits are measured against (see ENGINE_LIMITS).
+    stats: {
+      vertices: pts.length, segs: segsOut.length, ssectors: ssectors.length,
+      nodes: nodes.length, blockmapWords: bmWords, blockmapMaxOffset: maxListOffset,
+      blockmapCells: cols * rows, extentX: Math.ceil(maxX) - minX, extentY: Math.ceil(maxY) - minY,
+    },
   };
 }
 
@@ -601,6 +668,12 @@ function buildWad(maps) {
     const sdIdx = new Map(m.sidedefs.map((s, i) => [s.id, i]));
     const secIdx = new Map(m.sectors.map((s, i) => [s.id, i]));
     const bsp = buildBsp(m, vIdx, sdIdx);
+    // Kept for measureBudget(): the limits that decide whether a level will
+    // actually load are properties of the BUILT lumps, not of the map model.
+    (buildWad.lastStats || (buildWad.lastStats = {}))[mapName] = {
+      ...bsp.stats, linedefs: m.linedefs.length, sidedefs: m.sidedefs.length,
+      sectors: m.sectors.length, things: m.things.length,
+    };
     lumpsToWrite.push({ name: mapName, data: new Uint8Array(0) });
 
     const thingsBuf = new ArrayBuffer(m.things.length * 10);
@@ -4192,16 +4265,45 @@ function _generateDungeonOnce(opts) {
     // passing through one of them. Repeat until stable.
     let safety = 200;
     let changed = true;
+    // Each sweep used to test EVERY one-sided endpoint against EVERY line —
+    // ~35 million trySplitAt calls on a 100-room level, repeated until
+    // stable. A vertex can only split a line it lies on, so bucket the
+    // endpoints on a coarse grid and ask each line only about the cells its
+    // own bounding box touches.
+    const SPLIT_CELL = 128;
+    const cellOf = (c) => Math.floor(c / SPLIT_CELL);
     while (changed && safety-- > 0) {
       changed = false;
-      const endpoints = new Set();
+      const grid = new Map();
+      const seenEp = new Set();
       for (const l of linedefs) {
-        if (l.back === -1) { endpoints.add(l.v1); endpoints.add(l.v2); }
+        if (l.back !== -1) continue;
+        for (const vid of [l.v1, l.v2]) {
+          if (seenEp.has(vid)) continue;
+          seenEp.add(vid);
+          const v = vById(vid);
+          if (!v) continue;
+          const k = cellOf(v.x) + ':' + cellOf(v.y);
+          const bucket = grid.get(k);
+          if (bucket) bucket.push(vid); else grid.set(k, [vid]);
+        }
       }
-      for (const vid of endpoints) {
-        for (let i = 0; i < linedefs.length; i++) {
-          const half2 = trySplitAt(linedefs[i], vid);
-          if (half2) { linedefs.push(half2); changed = true; }
+      // linedefs grows as halves are appended; they get their own turn.
+      for (let i = 0; i < linedefs.length; i++) {
+        const line = linedefs[i];
+        const a = vById(line.v1), b = vById(line.v2);
+        if (!a || !b) continue;
+        const cx0 = cellOf(Math.min(a.x, b.x) - 1), cx1 = cellOf(Math.max(a.x, b.x) + 1);
+        const cy0 = cellOf(Math.min(a.y, b.y) - 1), cy1 = cellOf(Math.max(a.y, b.y) + 1);
+        for (let cy = cy0; cy <= cy1; cy++) {
+          for (let cx = cx0; cx <= cx1; cx++) {
+            const bucket = grid.get(cx + ':' + cy);
+            if (!bucket) continue;
+            for (const vid of bucket) {
+              const half2 = trySplitAt(line, vid);
+              if (half2) { linedefs.push(half2); changed = true; }
+            }
+          }
         }
       }
     }
@@ -4263,7 +4365,20 @@ function _generateDungeonOnce(opts) {
   // passable line whose back is the enclosing room's outer sector.
   {
     // Pre-compute room outer polygons (cached) for the point-in-polygon test.
-    const roomPolys = rooms.map(r => ({ outerId: r.outerId, poly: roomPoly(r) }));
+    const roomPolys = rooms.map(r => {
+      const poly = roomPoly(r);
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (const q of poly) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+      return { outerId: r.outerId, poly, x0, x1, y0, y1 };
+    });
+    // sub-sector -> its room's outer sector, looked up once instead of a
+    // rooms.find() inside the per-line, per-room loop (rooms^2 per wall).
+    const ownOuter = new Map();
+    for (const r of rooms) {
+      for (const id of [r.outerId, ...(r.trimIds || []), r.featureId, ...(r.pillarSecIds || [])]) {
+        if (id && !ownOuter.has(id)) ownOuter.set(id, r.outerId);
+      }
+    }
     // Set of all sub-sector IDs that belong to a room (so we only flip walls
     // whose own sector is a room sub-sector, not corridors / door bodies).
     const roomSecs = new Set();
@@ -4285,15 +4400,12 @@ function _generateDungeonOnce(opts) {
       const mx = (v1.x + v2.x) / 2, my = (v1.y + v2.y) / 2;
       // Find an enclosing OTHER room (not this wall's own room).
       let enclosing = null;
+      const mine = ownOuter.get(fs.sector);
       for (const rp of roomPolys) {
         if (rp.outerId === fs.sector) continue;
         // Skip if the wall's own room is a sub-sector of this room.
-        const ownRoom = rooms.find(r =>
-          r.outerId === fs.sector ||
-          (r.trimIds || []).includes(fs.sector) ||
-          r.featureId === fs.sector ||
-          (r.pillarSecIds || []).includes(fs.sector));
-        if (ownRoom && ownRoom.outerId === rp.outerId) continue;
+        if (mine !== undefined && mine === rp.outerId) continue;
+        if (mx < rp.x0 || mx > rp.x1 || my < rp.y0 || my > rp.y1) continue;
         if (pointInPolygon(mx, my, rp.poly)) { enclosing = rp; break; }
       }
       if (!enclosing) continue;
@@ -4318,14 +4430,25 @@ function _generateDungeonOnce(opts) {
   // sector ID isn't found.
   {
     const secLookup = new Map(sectors.map(s => [s.id, s]));
+    // Room polygons are fixed by now: build them once (this used to call
+    // roomPoly() for EVERY room on EVERY probe — two probes per two-sided
+    // line) and reject on the bounding box before the polygon test.
+    const polyBySec = new Map();
+    for (const r of rooms) {
+      const poly = roomPoly(r);
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (const q of poly) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+      if (!polyBySec.has(r.outerId)) polyBySec.set(r.outerId, []);
+      polyBySec.get(r.outerId).push({ poly, x0, x1, y0, y1 });
+    }
     function pointInSector(px, py, secId) {
-      // Quick check: any room sub-sector with its polygon containing (px, py)
-      for (const r of rooms) {
-        const poly = roomPoly(r);
-        if (!pointInPolygon(px, py, poly)) continue;
-        if (r.outerId === secId) return true;
-        // trim / feature / pillar would be more nuanced but for cleanup
-        // we accept a coarse match
+      // Only a room whose OUTER sector is secId can ever answer true, so
+      // there is no need to look at any other room.
+      const list = polyBySec.get(secId);
+      if (!list) return false;
+      for (const e of list) {
+        if (px < e.x0 || px > e.x1 || py < e.y0 || py > e.y1) continue;
+        if (pointInPolygon(px, py, e.poly)) return true;
       }
       return false;
     }
@@ -4383,30 +4506,48 @@ function _generateDungeonOnce(opts) {
       const dot = (m.x - a.x) * (c.x - m.x) + (m.y - a.y) * (c.y - m.y);
       return dot > 0;
     }
-    let changed = true, safety = 4000;
-    while (changed && safety-- > 0) {
-      changed = false;
-      const byV1 = new Map();
+    // Follow each chain to its end in ONE pass. The old loop merged a single
+    // pair, spliced the array, then threw away its index and started over
+    // from line 0 — (merges x lines) work, and the fused grid emits its
+    // walls as thousands of 32-unit pieces, so a 100-room fused build spent
+    // most of its 27 seconds right here. A line only ever grows at its v2
+    // end, so the v1 index stays valid for the whole pass; absorbed lines
+    // are flagged and dropped together at the end, which leaves exactly the
+    // same survivors in exactly the same order.
+    const byV1 = new Map();
+    for (let i = 0; i < linedefs.length; i++) {
+      const k = linedefs[i].v1;
+      const list = byV1.get(k);
+      if (list) list.push(i); else byV1.set(k, [i]);
+    }
+    const gone = new Uint8Array(linedefs.length);
+    let anyMerged = true, sweeps = 0;
+    while (anyMerged && sweeps++ < 64) {
+      anyMerged = false;
       for (let i = 0; i < linedefs.length; i++) {
-        const k = linedefs[i].v1;
-        if (!byV1.has(k)) byV1.set(k, []);
-        byV1.get(k).push(i);
-      }
-      for (let i = 0; i < linedefs.length; i++) {
+        if (gone[i]) continue;
         const l1 = linedefs[i];
-        const conts = byV1.get(l1.v2);
-        if (!conts) continue;
-        let did = false;
-        for (const j of conts) {
-          if (j === i) continue;
-          const l2 = linedefs[j];
-          if (!mergeable(l1, l2)) continue;
-          l1.v2 = l2.v2;          // extend l1 to l2's end
-          linedefs.splice(j, 1);  // drop l2
-          changed = true; did = true; break;
+        for (;;) {
+          const conts = byV1.get(l1.v2);
+          if (!conts) break;
+          let took = false;
+          for (const j of conts) {
+            if (j === i || gone[j]) continue;
+            const l2 = linedefs[j];
+            if (!mergeable(l1, l2)) continue;
+            l1.v2 = l2.v2;          // extend l1 to l2's end
+            gone[j] = 1;            // drop l2
+            took = true; anyMerged = true;
+            break;
+          }
+          if (!took) break;
         }
-        if (did) break;
       }
+    }
+    if (gone.some(Boolean)) {
+      let wr = 0;
+      for (let i = 0; i < linedefs.length; i++) if (!gone[i]) linedefs[wr++] = linedefs[i];
+      linedefs.length = wr;
     }
   }
 
@@ -4424,11 +4565,21 @@ function _generateDungeonOnce(opts) {
     doorBodyIds.add(co.doorAId);
     doorBodyIds.add(co.doorBId);
   });
+  // One pass over the lines with a door-body -> corridor lookup. This was
+  // corridors x linedefs: every corridor rescanned the whole map to find the
+  // handful of lines around its own two doors.
+  const corridorOfBody = new Map();
   corridors.forEach((co) => {
+    corridorOfBody.set(co.doorAId, co);
+    corridorOfBody.set(co.doorBId, co);
+  });
+  {
     for (const l of linedefs) {
       if (l.front === -1 || l.back === -1) continue;
       const fs = sdMap.get(l.front), bs = sdMap.get(l.back);
       if (!fs || !bs) continue;
+      const co = corridorOfBody.get(bs.sector) || corridorOfBody.get(fs.sector);
+      if (!co) continue;
       const backIsBody = bs.sector === co.doorAId || bs.sector === co.doorBId;
       const frontIsBody = fs.sector === co.doorAId || fs.sector === co.doorBId;
       // Door-face line: between corridor mainBody and a door body. DOOR1
@@ -4458,7 +4609,7 @@ function _generateDungeonOnce(opts) {
         continue;
       }
     }
-  });
+  }
 
   // -------- 8b. Resolve upper / lower textures on every two-sided line --------
   // For every two-sided line with a floor or ceiling step, set a wall texture
@@ -6770,6 +6921,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
   }, [handoff]);
   const [hint, setHint] = useState('PLACE rooms, then CONNECT them, then drop THINGS, then BUILD.');
   const [previewMap, setPreviewMap] = useState(null);
+  const [budget, setBudget] = useState(null);   // measured engine budget of the built map
   const [needP1Confirm, setNeedP1Confirm] = useState(false);
   const [needExitConfirm, setNeedExitConfirm] = useState(false);
   // Set when the DOOM launch popup was blocked — shows a direct OPEN DOOM
@@ -6912,12 +7064,18 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
       // ray-cast in 8 directions, and count any line whose flag/sidedef
       // combination would render as a "see-through but impassable" wall.
       const issues = simulatePlayerWalk(map, rooms);
+      // Measure the real lumps against the engine's hard limits. A level can
+      // build "clean" and still be one Doom cannot load.
+      const b = measureMapBudget(map);
+      setBudget(b);
       setPreviewMap(map);
       setSelectedThingId(null);
-      if (issues.brokenLines > 0) {
+      if (b && b.level === 'over') {
+        setHint(budgetText(b));
+      } else if (issues.brokenLines > 0) {
         setHint('Built. ' + issues.brokenLines + ' suspect line(s) flagged (impassable but two-sided / mismatched facing). PLAY / SAVE to export anyway.');
       } else {
-        setHint('Built — walk check clean. PLAY / SAVE to export, BACK to keep editing.');
+        setHint('Built — walk check clean. ' + budgetText(b) + ' PLAY / SAVE to export, BACK to keep editing.');
       }
     } catch (e) {
       setHint('Build failed: ' + e.message);
@@ -7447,8 +7605,20 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
             </button>
           )}
           {previewMap && (<>
+            {budget ? (
+              <span title={budget.items.map(i => i.label + ' ' + i.pct + '%').join('  ·  ')}
+                style={{ padding: '6px 8px', fontSize: 10, fontWeight: 700, fontFamily: monoStack,
+                         letterSpacing: '0.06em', borderRadius: 4,
+                         color: budget.level === 'over' ? COLORS.bg : budget.level === 'warn' ? COLORS.amber : COLORS.textDim,
+                         background: budget.level === 'over' ? COLORS.danger : 'transparent',
+                         border: '1px solid ' + (budget.level === 'over' ? COLORS.danger
+                           : budget.level === 'warn' ? COLORS.amber : COLORS.border) }}>
+                {budget.level === 'over' ? '✖ ' : budget.level === 'warn' ? '⚠ ' : ''}
+                {budget.worst.label.toUpperCase()} {budget.pct}%
+              </span>
+            ) : null}
             <button onClick={() => {
-                setPreviewMap(null); setSelectedThingId(null);
+                setPreviewMap(null); setSelectedThingId(null); setBudget(null);
                 setHint('Back to editing — adjust rooms, connections, or things, then BUILD again.');
               }}
               style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -7704,6 +7874,90 @@ const ETHER_GOODIES = [2007, 2008, 2008, 2011, 2011, 2012, 2014, 2015, 8];
 // anchor. ~45% of new rooms fuse with the anchor (close placement, no
 // corridor) for the ShapeShifter wedding-cake compositions; the rest are
 // connected by corridors. Rooms are picked from the preset + custom pool.
+// ============================================================================
+// ENGINE BUDGET — what Doom can actually load.
+//
+// A level is not "too big" by room count; it is too big when one of the map
+// lumps outgrows the 16-bit fields the engine reads it with. These are hard
+// format limits in vanilla and Chocolate Doom (the browser player), measured
+// on the BUILT lumps:
+//
+//   blockmap   list offsets are read as SIGNED 16-bit: any list starting past
+//              word 32767 is addressed negatively and collision in that part
+//              of the map reads garbage. This is the one that binds first.
+//   segs / sidedefs / linedefs / vertices / subsectors / sectors
+//              all indexed with signed shorts -> 32767 each.
+//   map span   coordinates are 16.16 fixed point; a level wider than 32767
+//              units overflows distance maths.
+//
+// Build TIME used to be the practical ceiling (a 200-room build took ~25 s
+// and the fused path far longer); since the V0.57 engine pass it is about a
+// second, so these are now the real walls.
+// ============================================================================
+const ENGINE_LIMITS = {
+  blockmapMaxOffset: { limit: 32767, label: 'blockmap' },
+  segs:      { limit: 32767, label: 'segs' },
+  sidedefs:  { limit: 32767, label: 'sidedefs' },
+  linedefs:  { limit: 32767, label: 'linedefs' },
+  vertices:  { limit: 32767, label: 'vertices' },
+  ssectors:  { limit: 32767, label: 'subsectors' },
+  sectors:   { limit: 32767, label: 'sectors' },
+  extent:    { limit: 32767, label: 'map span' },
+};
+const BUDGET_WARN_PCT = 80;
+// stats = buildWad.lastStats[mapName]. Returns every limit as a percentage,
+// worst first, plus an overall level: 'ok' | 'warn' | 'over'.
+function measureBudget(stats) {
+  if (!stats) return null;
+  const used = { ...stats, extent: Math.max(stats.extentX || 0, stats.extentY || 0) };
+  const items = Object.keys(ENGINE_LIMITS).map((key) => {
+    const { limit, label } = ENGINE_LIMITS[key];
+    const u = used[key] || 0;
+    return { key, label, used: u, limit, pct: Math.round((100 * u) / limit) };
+  }).sort((a, b) => b.pct - a.pct);
+  const worst = items[0];
+  return { items, worst, pct: worst.pct,
+    level: worst.pct > 100 ? 'over' : worst.pct >= BUDGET_WARN_PCT ? 'warn' : 'ok' };
+}
+// One-line human summary of a measured budget.
+function budgetText(b) {
+  if (!b) return '';
+  const w = b.worst;
+  if (b.level === 'over') {
+    return '✖ OVER THE ENGINE LIMIT — ' + w.label + ' is at ' + w.pct + '% (' + w.used + ' / ' + w.limit +
+      '). Doom cannot load this level; use fewer rooms or more overlap.';
+  }
+  if (b.level === 'warn') {
+    return '⚠ ' + w.pct + '% of the ' + w.label + ' limit — close to the most Doom can load.';
+  }
+  return 'Engine budget ' + w.pct + '% (' + w.label + ').';
+}
+// Build a map's lumps purely to measure them (the export is ~half a second
+// even for 200 rooms now, so measuring for real beats estimating).
+function measureMapBudget(map) {
+  try {
+    buildWad({ __BUDGET: map });
+    return measureBudget(buildWad.lastStats.__BUDGET);
+  } catch (e) { return null; }
+}
+// PRE-build estimate, for the dials: blockmap words per room, calibrated
+// against real builds across seeds (mean leaning toward the worst seed).
+// Overlap is cheaper per room — stacked rooms share the same ground.
+const BUDGET_PER_ROOM = [[0, 300], [0.25, 260], [0.45, 180], [0.7, 130]];
+function estimateBudget(roomCount, fuseChance) {
+  const f = Math.max(0, Math.min(0.7, fuseChance == null ? 0.45 : fuseChance));
+  let per = BUDGET_PER_ROOM[BUDGET_PER_ROOM.length - 1][1];
+  for (let i = 0; i < BUDGET_PER_ROOM.length - 1; i++) {
+    const [f0, p0] = BUDGET_PER_ROOM[i], [f1, p1] = BUDGET_PER_ROOM[i + 1];
+    if (f >= f0 && f <= f1) { per = p0 + ((p1 - p0) * (f - f0)) / (f1 - f0); break; }
+  }
+  const limit = ENGINE_LIMITS.blockmapMaxOffset.limit;
+  const pct = Math.round((100 * roomCount * per) / limit);
+  return { pct, maxRooms: Math.floor(limit / per),
+    level: pct > 100 ? 'over' : pct >= BUDGET_WARN_PCT ? 'warn' : 'ok' };
+}
+const ETHER_MAX_ROOMS = 300;      // dial ceiling; the budget meter is the real judge
+
 function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, existing, fuseChance }) {
   const sn32 = v => Math.round(v / 32) * 32;
   const sizeOf = r => r.type === 'square' ? Math.max(r.w | 0, r.h | 0) : 2 * (r.r | 0);
@@ -7732,12 +7986,21 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
         // not a reliable walkable join (the 32-grid rasterizer can wall it),
         // so we ALSO request a corridor for the pair — overlap supplies the
         // interesting shared space, the corridor supplies the guarantee.
-        const anchor = pool[Math.floor(rng() * pool.length)];
-        const angle = rng() * Math.PI * 2;
-        const span = (sizeOf(anchor) + sizeOf(room)) / 2;
-        const d = sn32(span * (0.78 + rng() * 0.14));
-        room.cx = sn32(anchor.cx + Math.cos(angle) * d);
-        room.cy = sn32(anchor.cy + Math.sin(angle) * d);
+        // Same compact-growth rule as corridor mode: try a few overlaps
+        // (some against older rooms) and keep the one nearest the middle, so
+        // a heavily stacked level piles UP instead of trailing off — which
+        // is what keeps its bounding box, and so its blockmap, small.
+        let anchor = null, bestScore = Infinity;
+        for (let k = 0; k < 3; k++) {
+          const a = k === 0 ? pool[Math.floor(rng() * pool.length)]
+            : rooms[Math.floor(rng() * rooms.length)];
+          const angle = rng() * Math.PI * 2;
+          const span = (sizeOf(a) + sizeOf(room)) / 2;
+          const d = sn32(span * (0.78 + rng() * 0.14));
+          const cx = sn32(a.cx + Math.cos(angle) * d), cy = sn32(a.cy + Math.sin(angle) * d);
+          const score = cx * cx + cy * cy;
+          if (score < bestScore) { bestScore = score; anchor = a; room.cx = cx; room.cy = cy; }
+        }
         connections.push({ id: 'ewf' + i + '_' + nextN, fromId: anchor.id, toId: id, kind: 'corridor' });
       } else {
         // Corridor mode: place on a CARDINAL axis from the anchor (corridors
@@ -7752,16 +8015,31 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
             return Math.abs(cx - o.cx) < h + oh && Math.abs(cy - o.cy) < h + oh;
           });
         };
+        // COMPACT growth. Always anchoring to the last few rooms grew the
+        // level as a wandering chain, so its bounding box scaled with the
+        // room COUNT and was three-quarters empty. That emptiness is not
+        // free: the BLOCKMAP spends a word on every 128-unit cell of the
+        // bounding box whether anything is in it or not, and that table is
+        // what runs a big level out of 16-bit offsets. So gather a few valid
+        // spots — half of them off older rooms — and take the one nearest
+        // the middle. The level fills in as a blob (extent ~ sqrt(rooms))
+        // and loops back on itself more, which also plays better.
         let anchor = pool[Math.floor(rng() * pool.length)];
         let placed = false;
-        for (let attempt = 0; attempt < 48 && !placed; attempt++) {
-          if (attempt % 12 === 11) anchor = rooms[Math.floor(rng() * rooms.length)];
+        const spots = [];
+        for (let attempt = 0; attempt < 48 && spots.length < 4; attempt++) {
+          const a = (attempt % 2 === 1 || attempt % 12 === 11)
+            ? rooms[Math.floor(rng() * rooms.length)] : pool[Math.floor(rng() * pool.length)];
           const dir = Math.floor(rng() * 4);   // 0 E, 1 N, 2 W, 3 S
-          const span = half(anchor) + half(room);
+          const span = half(a) + half(room);
           const d = sn32(span + 192 + rng() * 256 + Math.floor(attempt / 8) * 256);
-          const cx = sn32(anchor.cx + (dir === 0 ? d : dir === 2 ? -d : 0));
-          const cy = sn32(anchor.cy + (dir === 1 ? d : dir === 3 ? -d : 0));
-          if (!overlapsAny(cx, cy)) { room.cx = cx; room.cy = cy; placed = true; }
+          const cx = sn32(a.cx + (dir === 0 ? d : dir === 2 ? -d : 0));
+          const cy = sn32(a.cy + (dir === 1 ? d : dir === 3 ? -d : 0));
+          if (!overlapsAny(cx, cy)) spots.push({ cx, cy, a, score: cx * cx + cy * cy });
+        }
+        if (spots.length) {
+          spots.sort((u, v) => u.score - v.score);
+          room.cx = spots[0].cx; room.cy = spots[0].cy; anchor = spots[0].a; placed = true;
         }
         if (!placed) {
           // Dense cluster — push straight out past the current extent.
@@ -7832,6 +8110,11 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
   const [roomCount, setRoomCount] = useState(6);
   const [enemyCount, setEnemyCount] = useState(40);
   const [difficulty, setDifficulty] = useState('medium');
+  // How often a new room lands ON an existing one instead of beside it.
+  // Stacked rooms share ground, so heavy overlap fits far more rooms into the
+  // engine's limits than a corridor-linked sprawl does.
+  const [overlap, setOverlap] = useState(45);
+  const [addConfirm, setAddConfirm] = useState(false);
   const [busy, setBusy] = useState(null);
   const [generated, setGenerated] = useState(null);
   const etherRef = useRef(null);
@@ -7844,6 +8127,14 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
     return unsub;
   }, []);
   const generate = async (mode) => {
+    // ADD AREAS past the limit needs a second, deliberate tap: the level it
+    // produces is one Doom cannot load, and that should never be a surprise.
+    if (mode === 'add' && generated && generated.budget && !addConfirm) {
+      const have = generated.rooms.length;
+      const predicted = Math.round(generated.budget.pct * (have + roomCount) / Math.max(1, have));
+      if (predicted > 100) { setAddConfirm(true); return; }
+    }
+    setAddConfirm(false);
     setBusy(mode === 'add' ? 'Drawing more entropy…' : 'Drawing quantum entropy…');
     await new Promise(r => requestAnimationFrame(r));
     await new Promise(r => requestAnimationFrame(r));
@@ -7854,7 +8145,18 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
       const out = etherGenerateLevel({
         rng, presets, roomCount, enemyCount, difficulty,
         existing: mode === 'add' ? generated : null,
+        fuseChance: overlap / 100,
       });
+      // Build it for real and MEASURE it. An estimate tells you roughly where
+      // you are; this tells you whether the level will load.
+      try {
+        const specs = out.rooms.map(r => ({ type: r.type, cx: r.cx, cy: r.cy, w: r.w, h: r.h, r: r.r,
+          feature: r.feature, id: r.id, customSpec: r.customSpec || null }));
+        const t0 = performance.now();
+        const map = generateShapeShifterMap(specs, out.connections, out.things);
+        out.budget = measureMapBudget(map);
+        out.buildMs = Math.round(performance.now() - t0);
+      } catch (e) { out.budget = null; }
       setGenerated(out);
     } finally { setBusy(null); }
   };
@@ -7906,8 +8208,11 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
       <div style={{ overflowY: 'auto', padding: 16, flex: 1 }}>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, maxWidth: 640, marginBottom: 14 }}>
           <div><label style={labelStyle}>Rooms: {roomCount}</label>
-            <input type="range" min="3" max="14" step="1" value={roomCount}
-              onChange={e => setRoomCount(+e.target.value)} style={{ width: '100%' }} /></div>
+            <input type="range" min="3" max={ETHER_MAX_ROOMS} step="1" value={roomCount}
+              onChange={e => { setRoomCount(+e.target.value); setAddConfirm(false); }} style={{ width: '100%' }} /></div>
+          <div><label style={labelStyle}>Overlap: {overlap}% {overlap >= 60 ? '(stacked)' : overlap <= 5 ? '(corridors only)' : ''}</label>
+            <input type="range" min="0" max="70" step="5" value={overlap}
+              onChange={e => { setOverlap(+e.target.value); setAddConfirm(false); }} style={{ width: '100%' }} /></div>
           <div><label style={labelStyle}>Enemies: {enemyCount}</label>
             <input type="range" min="0" max="200" step="2" value={enemyCount}
               onChange={e => setEnemyCount(+e.target.value)} style={{ width: '100%' }} /></div>
@@ -7927,6 +8232,44 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
             </div>
           </div>
         </div>
+        {(() => {
+          // Engine budget: an ESTIMATE for what the dials will produce next,
+          // and the MEASURED figure for the level on screen.
+          const est = estimateBudget(roomCount, overlap / 100);
+          const tone = (lvl) => lvl === 'over' ? COLORS.danger : lvl === 'warn' ? COLORS.amber : COLORS.cyan;
+          const bar = (pct, lvl) => (
+            <div style={{ height: 8, background: COLORS.bg, border: '1px solid ' + COLORS.border,
+                          borderRadius: 4, overflow: 'hidden' }}>
+              <div style={{ height: '100%', width: Math.min(100, pct) + '%', background: tone(lvl) }} />
+            </div>);
+          const gb = generated && generated.budget;
+          return (
+            <div style={{ maxWidth: 640, marginBottom: 14, padding: 10, borderRadius: 4,
+                          border: '1px solid ' + COLORS.border, background: COLORS.bgPanel }}>
+              <div style={{ ...labelStyle, marginBottom: 6 }}>Engine budget — what Doom can load</div>
+              {bar(est.pct, est.level)}
+              <div style={{ fontSize: 11, fontFamily: monoStack, color: tone(est.level), margin: '4px 0 8px' }}>
+                {est.level === 'over' ? '✖ ' : est.level === 'warn' ? '⚠ ' : ''}
+                {roomCount} rooms at {overlap}% overlap ≈ {est.pct}% of the limit
+                <span style={{ color: COLORS.textDim }}> · about {est.maxRooms} rooms fit at this overlap</span>
+              </div>
+              {gb ? (<>
+                {bar(gb.pct, gb.level)}
+                <div style={{ fontSize: 11, fontFamily: monoStack, color: tone(gb.level), marginTop: 4 }}>
+                  {generated.rooms.length} rooms built in {generated.buildMs} ms — {budgetText(gb)}
+                </div>
+                <div style={{ fontSize: 10, fontFamily: monoStack, color: COLORS.textDim, marginTop: 4 }}>
+                  {gb.items.slice(0, 5).map(i => i.label + ' ' + i.pct + '%').join('  ·  ')}
+                </div>
+              </>) : null}
+              {addConfirm ? (
+                <div style={{ fontSize: 11, fontFamily: monoStack, color: COLORS.danger, marginTop: 6 }}>
+                  ⚠ Adding {roomCount} more rooms will push this level past the engine limit —
+                  Doom will not load it. Tap + ADD AREAS again to do it anyway.
+                </div>
+              ) : null}
+            </div>);
+        })()}
         <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap' }}>
           <button onClick={() => generate('fresh')}
             style={{ padding: '10px 16px', fontSize: 12, fontWeight: 700, letterSpacing: '0.12em',

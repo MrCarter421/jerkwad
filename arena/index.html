@@ -55,7 +55,7 @@
     <div class="grid">
       <div>
         <label class="lbl">Rooms: <span id="roomsv">12</span></label>
-        <input type="range" id="rooms" min="3" max="60" value="12">
+        <input type="range" id="rooms" min="3" max="100" value="12">
       </div>
       <div>
         <label class="lbl">Enemies: <span id="enemiesv">30</span></label>
@@ -307,10 +307,18 @@ function generate(seed) {
   }
   const wadBuf = E.buildWad({ MAP01: map });
   const ms = Math.round(performance.now() - t0);
-  current = { seed, roomCount, enemyCount, map, wadBuf };
+  // Measure the built lumps against the engine's hard 16-bit limits. The
+  // blockmap is the one that binds: past 100% the level builds and exports
+  // perfectly and then Doom's collision reads garbage in the far end of it.
+  const budget = E.measureBudget ? E.measureBudget(E.buildWad.lastStats.MAP01) : null;
+  current = { seed, roomCount, enemyCount, map, wadBuf, budget };
   $('genstat').textContent = 'seed ' + seed + ' · ' + map.sectors.length + ' sectors · '
-    + map.linedefs.length + ' lines · ' + (wadBuf.byteLength >> 10) + ' KB · ' + ms + ' ms';
-  $('play').disabled = false;
+    + map.linedefs.length + ' lines · ' + (wadBuf.byteLength >> 10) + ' KB · ' + ms + ' ms'
+    + (budget ? ' · engine budget ' + budget.pct + '% (' + budget.worst.label + ')' : '');
+  const over = !!(budget && budget.level === 'over');
+  $('genstat').style.color = over ? '#ff5c5c' : (budget && budget.level === 'warn') ? '#ff9d3d' : '';
+  if (over) $('hint').textContent = E.budgetText(budget) + ' Lower ROOMS and generate again.';
+  $('play').disabled = over;
   drawMap(map);
   return current;
 }
@@ -391,7 +399,9 @@ async function checkRelay() {
 }
 
 $('generate').onclick = () => {
-  try { generate(); $('hint').textContent = ''; }
+  // generate() writes its own hint when the level is over the engine limit;
+  // only clear the line when there is nothing to say.
+  try { $('hint').textContent = ''; generate(); }
   catch (e) { $('hint').textContent = 'generation failed: ' + e.message; }
 };
 

@@ -21,6 +21,7 @@ window.JerkwadEngine = {
   ENGINE_LIMITS: (typeof ENGINE_LIMITS !== 'undefined') ? ENGINE_LIMITS : null,
   measureBudget: (typeof measureBudget !== 'undefined') ? measureBudget : null,
   estimateBudget: (typeof estimateBudget !== 'undefined') ? estimateBudget : null,
+  budgetText: (typeof budgetText !== 'undefined') ? budgetText : null,
 };
 `;
 const out = esbuild.transformSync(src, { loader: 'jsx', minify: true, target: 'es2017' });

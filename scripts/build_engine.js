@@ -16,7 +16,11 @@ src += `
 window.JerkwadEngine = {
   generateShapeShifterMap, buildWad, etherGenerateLevel,
   SHAPESHIFTER_PRESETS, ETHER_MONSTERS, ETHER_GOODIES,
-  buildSectorLoops,
+  buildSectorLoops, sectorAt, SHORT_TEX_H,
+  // optional surface — present from V0.57 on
+  ENGINE_LIMITS: (typeof ENGINE_LIMITS !== 'undefined') ? ENGINE_LIMITS : null,
+  measureBudget: (typeof measureBudget !== 'undefined') ? measureBudget : null,
+  estimateBudget: (typeof estimateBudget !== 'undefined') ? estimateBudget : null,
 };
 `;
 const out = esbuild.transformSync(src, { loader: 'jsx', minify: true, target: 'es2017' });

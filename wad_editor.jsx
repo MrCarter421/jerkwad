@@ -953,6 +953,43 @@ function generateDungeon() {
 // ShapeShifter: drive the dungeon generator from user-placed rooms +
 // user-drawn corridor pairs + (optional) user-placed things. Returns a
 // full map in the same shape as generateDungeon().
+// ============================================================================
+// WALL TEXTURE HEIGHTS — the "tutti-frutti" guard.
+//
+// Vanilla Doom (and Chocolate Doom, which the browser player runs) only tiles
+// a wall texture vertically at 128. Paint a texture SHORTER than 128 onto a
+// span TALLER than the texture and everything below its last row is garbage.
+// The classic victim is the step riser: STEP1 is 16 tall, so on a 24-unit
+// stair the top two thirds draw and the bottom third is noise — "stairs with
+// the bottom texture missing". GZDoom tiles any height, which is how this
+// hid for so long.
+//
+// Every wall texture in the IWAD that is shorter than 128, with its height.
+// Generated from freedoom2.wad's TEXTURE1 (dimensions match the commercial
+// IWADs by design); scripts/check-tutti.js re-derives it and fails on drift.
+// ============================================================================
+const SHORT_TEX_H = {
+  'A-POIS': 64, 'A-RAIL1': 32, 'A-YELLOW': 8, AASHITTY: 64, AASTINKY: 72, AQMETL29: 64, AQMETL31: 64,
+  BIGDOOR1: 96, BIGDOOR6: 112, BRNSMAL1: 64, BRNSMAL2: 64, BRNSMALC: 64, BRNSMALL: 64,
+  BRNSMALR: 64, BROWN96: 96, BROWNWEL: 72, COMPUTE2: 56, CR128LB: 64, CR128LG: 64, CR64LB: 64,
+  CRATINY: 16, CRBWLBP: 64, CRLWDS6: 32, CRLWDT3: 16, DOOR1: 72, DOOR3: 72, DOOR3L: 72,
+  DOWINDOW: 68, DRTOPFR: 65, DRTOPSID: 65, EXITDOOR: 72, EXITSGN2: 16, EXITSIGN: 16,
+  FIREWALA: 112, FIREWALB: 112, FIREWALL: 112, GRAY2: 72, GRAYPOIS: 72, ICKDOOR1: 72,
+  LITEBLU2: 72, MIDBARS3: 72, MIDBRN1: 112, MIDSPCSM: 72, NUKE24: 24, SHAWN3: 72, SKINLOW: 104,
+  SKIRTING: 43, SKSPINE2: 96, SP_FACE1: 96, STEP1: 16, STEP2: 16, STEP3: 16, STEP4: 16,
+  STEP5: 16, STEP6: 16, STEPLAD1: 16, STEPTOP: 16, SW1COMM: 72, SW1EXIT: 72, SW1PSKUL: 64,
+  SW2COMM: 72, SW2EXIT: 72, SW2PSKUL: 64, TEKWALL3: 112, TYIRONSM: 72, TYUNDER1: 64,
+  TYWHEEL1: 64,
+};
+const texHeight = (name) => (name && SHORT_TEX_H[name]) || 128;
+// True when `tex` can be painted on a `span`-unit wall without garbage.
+const texFitsSpan = (tex, span) => !tex || tex === '-' || span <= texHeight(tex);
+// Door-family textures keep reading as doors when they have to be swapped.
+const TALL_DOOR_TEX = 'BIGDOOR2';
+const tallSubstitute = (tex, fallback) => (
+  /DOOR/.test(tex || '') ? TALL_DOOR_TEX
+    : (fallback && texHeight(fallback) >= 128 ? fallback : 'METAL'));
+
 function generateShapeShifterMap(roomSpecs, connectionSpecs, thingSpecs, genOpts) {
   const rooms = roomSpecs.map((s) => ({
     type: s.type,
@@ -1842,8 +1879,11 @@ function _generateDungeonOnce(opts) {
       // The Lake — a deep recessed pool of water at the centre. Islands
       // (small raised platforms) and a 4-pillar temple are added below
       // via r.islands and r.pillars.
+      // 24 deep, not 32: these centre pools follow the room's polygon, so
+      // they cannot take a rectangular escape stair. 24 is the deepest a
+      // player can still step straight back out of.
       r.featureId = allocSec({
-        floorH: deepestFloor - 32, ceilH: deepestCeil,
+        floorH: deepestFloor - 24, ceilH: deepestCeil,
         floorTex: 'FWATER1', ceilTex: r.palette.ceil,
         light: Math.max(96, r.light - 32), special: 0,
       });
@@ -1911,8 +1951,9 @@ function _generateDungeonOnce(opts) {
       });
     } else if (r.feature === 'sewer') {
       // Sunken slime channel running through the room.
+      // 24 deep (was 32) — a damaging channel you could not climb out of.
       r.featureId = allocSec({
-        floorH: deepestFloor - 32, ceilH: deepestCeil,
+        floorH: deepestFloor - 24, ceilH: deepestCeil,
         floorTex: pick(['SLIME09', 'NUKAGE1']),
         ceilTex: r.palette.ceil,
         light: Math.max(80, r.light - 32), special: 7,
@@ -2300,24 +2341,39 @@ function _generateDungeonOnce(opts) {
           light: Math.min(255, r.light + 16), special: 0 }) });
     }
     if (r.feature === 'chasm' && minDim >= 768) {
-      // Chasm — a deep central pit (liquid floor, damaging) crossed by a
-      // single grated walkway on the long axis. The bridge is a non-sunken
-      // strip emitted ON TOP via the V0.50 nested-terrain enclosing logic.
+      // Chasm — a deep damaging pit crossed by a walkway on the long axis.
+      //
+      // The walkway is the ROOM FLOOR ITSELF, left standing between two
+      // separate pits. It used to be a "bridge" terrain nested inside one
+      // big pit and stopping 16 units short of each rim, which made it an
+      // island: line-adjacent to nothing but lava. A player spawned at the
+      // room centre stood on it with no honest way off, and anyone who went
+      // over the side was 48 units down with no way back up. Each pit now
+      // gets an escape stair from the generic pass below.
       const sn = v => Math.round(v / 32) * 32;
       const pitHalf = sn(minDim * 0.32);
-      const bridgeHalf = 48;
+      const walkHalf = 64;                       // 128-wide walkway
+      const half = (pitHalf - walkHalf) / 2;     // half-thickness of each pit
       const liquid = pick(['LAVA1', 'NUKAGE1', 'BLOOD1']);
-      r.terrains.push({ cx: sn(r.cx), cy: sn(r.cy), hw: pitHalf, hh: pitHalf, kind: 'pit',
-        secId: allocSec({ floorH: r.floorH - 48, ceilH: r.ceilH,
-          floorTex: liquid, ceilTex: r.palette.ceil,
-          light: Math.max(64, r.light - 48), special: liquid === 'LAVA1' ? 5 : 7 }) });
-      // Walkway on the room's longer axis — straddles the pit so the player
-      // crosses it instead of dropping in.
       const longX = (r.w || 0) >= (r.h || 0);
+      const cxs = sn(r.cx), cys = sn(r.cy);
+      const pitSec = allocSec({ floorH: r.floorH - 48, ceilH: r.ceilH,
+        floorTex: liquid, ceilTex: r.palette.ceil,
+        light: Math.max(64, r.light - 48), special: liquid === 'LAVA1' ? 5 : 7 });
+      for (const sgn of [-1, 1]) {
+        const off = sgn * (walkHalf + half);
+        r.terrains.push({
+          cx: cxs + (longX ? 0 : off), cy: cys + (longX ? off : 0),
+          hw: longX ? pitHalf : half, hh: longX ? half : pitHalf,
+          kind: 'pit', secId: pitSec });
+      }
+      // Grating inlay down the middle of the walkway — flush, purely a
+      // floor-texture change, kept 16 clear of both pits so it shares no
+      // edge with them.
       r.terrains.push({
-        cx: sn(r.cx), cy: sn(r.cy),
-        hw: longX ? pitHalf - 16 : bridgeHalf,
-        hh: longX ? bridgeHalf : pitHalf - 16,
+        cx: cxs, cy: cys,
+        hw: longX ? pitHalf - 16 : walkHalf - 16,
+        hh: longX ? walkHalf - 16 : pitHalf - 16,
         kind: 'bridge',
         secId: allocSec({ floorH: r.floorH, ceilH: r.ceilH,
           floorTex: pick(['CEIL5_2', 'FLOOR4_8', 'FLOOR0_3', 'FLOOR3_3']),
@@ -2376,6 +2432,79 @@ function _generateDungeonOnce(opts) {
               light: Math.min(255, r.light + 16), special: 0 }) });
           placed++;
         }
+      }
+    }
+    // ---- ESCAPE STAIRS -----------------------------------------------------
+    // Doom's step-up limit is 24. Any pit deeper than that is a one-way drop:
+    // fall in (or spawn in) and you are there for good, with a damage floor
+    // ticking if it is lava or nukage. So every terrain pit deeper than 24
+    // below its rim gets a small staircase cut into one edge — 64 wide,
+    // 16-unit risers, 32-deep treads.
+    //
+    // The steps are NESTED rectangles that all share the pit's rim edge
+    // (biggest and lowest first), which the terrain emit understands: an
+    // edge lying on the parent's boundary borders whatever is OUTSIDE the
+    // parent. A pit too small to take a staircase is made shallow instead.
+    {
+      const MAX_CLIMB = 24, RISE = 16, TREAD = 32, STAIR_HALF = 32;
+      const secOfId = (id) => sectors[+id.slice(1)];
+      const contains = (o, t) =>
+        (t.cx - t.hw) >= (o.cx - o.hw) && (t.cx + t.hw) <= (o.cx + o.hw) &&
+        (t.cy - t.hh) >= (o.cy - o.hh) && (t.cy + t.hh) <= (o.cy + o.hh);
+      const base = r.terrains.slice();
+      for (const t of base) {
+        let enc = null, encArea = Infinity;
+        for (const o of base) {
+          if (o === t || !contains(o, t)) continue;
+          const area = o.hw * o.hh;
+          if (area > t.hw * t.hh && area < encArea) { enc = o; encArea = area; }
+        }
+        const pit = secOfId(t.secId);
+        const rimH = enc ? secOfId(enc.secId).floorH : r.floorH;
+        const depth = rimH - pit.floorH;
+        if (depth <= MAX_CLIMB) continue;
+        const n = Math.ceil(depth / RISE) - 1;          // steps below the rim
+        // Prefer the edge facing the room centre so the stairs lead back
+        // into the room; fall through the other three if that one is blocked.
+        const dx = t.cx - r.cx, dy = t.cy - r.cy;
+        const first = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'W' : 'E')
+          : (dy > 0 ? 'S' : dy < 0 ? 'N' : 'S');
+        const order = [first, ...['S', 'N', 'W', 'E'].filter(k => k !== first)];
+        const kids = base.filter(o => o !== t && contains(t, o));
+        let built = false;
+        for (const side of order) {
+          const horiz = side === 'N' || side === 'S';   // stair runs along x
+          const across = horiz ? t.hh : t.hw, along = horiz ? t.hw : t.hh;
+          if (across * 2 < n * TREAD + 32 || along < STAIR_HALF) continue;
+          // Stair centre along the edge, snapped so the steps stay on the
+          // 32 grid (the fused rasterizer samples cell centres).
+          const mid = Math.round((horiz ? t.cx : t.cy) / 32) * 32;
+          const rects = [];
+          for (let k = 1; k <= n; k++) {
+            const reach = (n - k + 1) * TREAD;          // how far into the pit
+            const edge = side === 'S' ? t.cy - t.hh : side === 'N' ? t.cy + t.hh
+              : side === 'W' ? t.cx - t.hw : t.cx + t.hw;
+            const inward = (side === 'S' || side === 'W') ? 1 : -1;
+            const c = edge + inward * reach / 2;
+            rects.push(horiz
+              ? { cx: mid, cy: c, hw: STAIR_HALF, hh: reach / 2 }
+              : { cx: c, cy: mid, hw: reach / 2, hh: STAIR_HALF });
+          }
+          // Keep clear of anything else already standing in this pit.
+          const big = rects[0];
+          const blocked = kids.some(o =>
+            Math.abs(o.cx - big.cx) < o.hw + big.hw + 16 &&
+            Math.abs(o.cy - big.cy) < o.hh + big.hh + 16);
+          if (blocked) continue;
+          rects.forEach((rc, i) => r.terrains.push({ ...rc, kind: 'step',
+            secId: allocSec({ floorH: pit.floorH + (i + 1) * RISE, ceilH: pit.ceilH,
+              floorTex: r.palette.trim || 'FLOOR4_8', ceilTex: pit.ceilTex,
+              light: Math.min(255, pit.light + 16), special: 0 }) }));
+          built = true;
+          break;
+        }
+        // No room for stairs anywhere: bring the floor up until it is climbable.
+        if (!built) pit.floorH = rimH - MAX_CLIMB;
       }
     }
     // 'cathedral', 'crusher', 'colonnade' have no centre sub-sector — the
@@ -2600,7 +2729,13 @@ function _generateDungeonOnce(opts) {
         r.pillars.push({ cx: r.cx, cy: r.cy, radius: 40 });
       }
     } else if (minDim >= 1024 && r.type === 'square' &&
-               r.feature !== 'courtyard' && r.feature !== 'lift' && r.feature !== 'ziggurat') {
+               r.feature !== 'courtyard' && r.feature !== 'lift' && r.feature !== 'ziggurat' &&
+               // Rooms that lay out their own floor with terrains (chasm
+               // walkway, canal crossing…) are self-managing too: these two
+               // columns land on the long axis, which is exactly where the
+               // chasm's 128-wide walkway runs — and an 80-wide column in a
+               // 128-wide walkway leaves 24 either side of a 32-wide player.
+               !(r.terrains && r.terrains.length)) {
       // Big square room with a central feature: two side pillars on the
       // room's longer axis, far enough out that they don't crowd the
       // feature ring. Skipped for self-managing yards (courtyard buildings,
@@ -3379,8 +3514,10 @@ function _generateDungeonOnce(opts) {
     // floor — otherwise its border would claim the wrong outside sector
     // and break the loop topology.
     const roomTerrains = !room._fused && room.terrains ? room.terrains : [];
+    // Smallest terrain that contains each terrain (touching edges count).
+    const encT = new Map();
     for (const t of roomTerrains) {
-      let enclosing = room.outerId, enclosingArea = Infinity;
+      let enc = null, enclosingArea = Infinity;
       for (const o of roomTerrains) {
         if (o === t) continue;
         const contains = (t.cx - t.hw) >= (o.cx - o.hw) && (t.cx + t.hw) <= (o.cx + o.hw) &&
@@ -3388,13 +3525,61 @@ function _generateDungeonOnce(opts) {
         const area = o.hw * o.hh;
         // Strictly larger only — identical twins are user error, not nesting.
         if (contains && area > t.hw * t.hh && area < enclosingArea) {
-          enclosing = o.secId; enclosingArea = area;
+          enc = o; enclosingArea = area;
         }
       }
+      encT.set(t, enc);
+    }
+    // What lies OUTSIDE one edge of a terrain. Normally its enclosing
+    // terrain — but an edge that sits ON the parent's own boundary (escape
+    // stairs share the pit's rim) borders whatever is outside the PARENT
+    // there, and so on up the chain.
+    const edgeOutside = (t, horiz, ortho) => {
+      let cur = t;
+      for (;;) {
+        const p = encT.get(cur);
+        if (!p) return room.outerId;
+        const onParent = horiz
+          ? (Math.abs(ortho - (p.cy - p.hh)) < 0.5 || Math.abs(ortho - (p.cy + p.hh)) < 0.5)
+          : (Math.abs(ortho - (p.cx - p.hw)) < 0.5 || Math.abs(ortho - (p.cx + p.hw)) < 0.5);
+        if (!onParent) return p.secId;
+        cur = p;
+      }
+    };
+    for (const t of roomTerrains) {
+      const kids = roomTerrains.filter(o => encT.get(o) === t);
       const poly = squarePoly(t.cx, t.cy, t.hw * 2, t.hh * 2);
       for (let j = 0; j < poly.length; j++) {
         const q1 = poly[j], q2 = poly[(j + 1) % poly.length];
-        emitWall(q1.x, q1.y, q2.x, q2.y, enclosing, t.secId);
+        const horiz = Math.abs(q2.y - q1.y) < 0.5;
+        const ortho = horiz ? q1.y : q1.x;
+        const outside = edgeOutside(t, horiz, ortho);
+        // A child sharing this edge already owns its stretch of it (as
+        // child <-> outside). Emitting ours across the top would lay two
+        // lines over the same span — the trim-ring / door-header bug again.
+        const cuts = [];
+        for (const k of kids) {
+          const kOn = horiz
+            ? (Math.abs(ortho - (k.cy - k.hh)) < 0.5 || Math.abs(ortho - (k.cy + k.hh)) < 0.5)
+            : (Math.abs(ortho - (k.cx - k.hw)) < 0.5 || Math.abs(ortho - (k.cx + k.hw)) < 0.5);
+          if (kOn) cuts.push(horiz ? { lo: k.cx - k.hw, hi: k.cx + k.hw }
+                                   : { lo: k.cy - k.hh, hi: k.cy + k.hh });
+        }
+        if (!cuts.length) { emitWall(q1.x, q1.y, q2.x, q2.y, outside, t.secId); continue; }
+        const dir = Math.sign(horiz ? q2.x - q1.x : q2.y - q1.y);
+        cuts.sort((u, v) => (u.lo - v.lo) * dir);
+        let cur = horiz ? q1.x : q1.y;
+        const end = horiz ? q2.x : q2.y;
+        const seg = (from, to) => {
+          if (Math.abs(to - from) < 0.5) return;
+          if (horiz) emitWall(from, ortho, to, ortho, outside, t.secId);
+          else emitWall(ortho, from, ortho, to, outside, t.secId);
+        };
+        for (const cut of cuts) {
+          seg(cur, dir > 0 ? cut.lo : cut.hi);
+          cur = dir > 0 ? cut.hi : cut.lo;
+        }
+        seg(cur, end);
       }
     }
     // Courtyard compound — each building is a SOLID skyline structure built
@@ -3746,9 +3931,16 @@ function _generateDungeonOnce(opts) {
       const room = rooms[idx];
       if (!room.terrains || !room.terrains.length) continue;
       for (const t of room.terrains) {
+        // A nested terrain (an escape step inside its pit) may repaint
+        // cells its containing terrain already claimed.
+        const parents = new Set(room.terrains.filter(o => o !== t &&
+          o.hw * o.hh > t.hw * t.hh &&
+          (t.cx - t.hw) >= (o.cx - o.hw) && (t.cx + t.hw) <= (o.cx + o.hw) &&
+          (t.cy - t.hh) >= (o.cy - o.hh) && (t.cy + t.hh) <= (o.cy + o.hh)).map(o => o.secId));
         for (let gy = 0; gy < H; gy++) {
           for (let gx = 0; gx < W; gx++) {
-            if (cellSec[gy * W + gx] !== room.outerId) continue;
+            const cur = cellSec[gy * W + gx];
+            if (cur !== room.outerId && !parents.has(cur)) continue;
             const cx = minX + (gx + 0.5) * CELL;
             const cy = minY + (gy + 0.5) * CELL;
             if (Math.abs(cx - t.cx) < t.hw && Math.abs(cy - t.cy) < t.hh) {
@@ -4308,10 +4500,17 @@ function _generateDungeonOnce(opts) {
         const delta = Math.abs(fsec.floorH - bsec.floorH);
         // A rasterized fused-grid building silhouette carries its own facade.
         const riser = highSec && gridRiserTex.get(highSec.id);
+        // STEP1 is only 16 tall: fine for an 8/16 riser, garbage below row
+        // 16 on anything taller (see SHORT_TEX_H). Taller steps take the
+        // surrounding room's wall texture, which is how hand-built Doom
+        // stairs are usually dressed anyway.
+        const lowSec = fsec.floorH < bsec.floorH ? fsec : bsec;
+        const roomWall = wallTexBySector.get(highSec.id) || wallTexBySector.get(lowSec.id);
         if (riser) lowSide.lower = riser;
         else if (isPillar) lowSide.lower = 'SUPPORT2';
         else if (delta >= 72) lowSide.lower = 'STARTAN2';
-        else lowSide.lower = 'STEP1';
+        else if (delta <= texHeight('STEP1')) lowSide.lower = 'STEP1';
+        else lowSide.lower = tallSubstitute(null, roomWall);
       }
     }
     // Upper texture: on the side adjacent to the HIGHER ceiling (visible from there).
@@ -4632,6 +4831,73 @@ function _generateDungeonOnce(opts) {
   }
   const prunedSectors = sectors.filter(s => aliveSecRefs.has(s.id));
   const prunedLinedefs = linedefs.filter(l => l.v1 !== l.v2);
+
+  // -------- FINAL: wall-texture sanity (tutti-frutti + moving floors) --------
+  // Last word on every lower/upper/middle, after all the explicit per-feature
+  // textures and the resolve pass have had theirs:
+  //   1. no texture shorter than 128 on a span taller than itself;
+  //   2. a LIFT's faces are painted for where the floor GOES, not only where
+  //      it rests. The resolve pass only sees resting heights, so the seam
+  //      between a raised lift and its landing had no lower at all — a hole
+  //      the moment the lift came down.
+  {
+    const secOf = new Map(prunedSectors.map(s => [s.id, s]));
+    // Floor-lowering specials in use (SR/WR/S1/W1 lifts) -> tagged sectors.
+    const LIFT_SPECIALS = new Set([10, 21, 62, 88, 120, 121, 122, 123]);
+    const liftTags = new Set();
+    for (const l of prunedLinedefs) if (LIFT_SPECIALS.has(l.special) && l.tag) liftTags.add(l.tag);
+    const lowRest = new Map();     // lift sector id -> lowest floor it travels to
+    if (liftTags.size) {
+      for (const s of prunedSectors) if (s.tag && liftTags.has(s.tag)) lowRest.set(s.id, s.floorH);
+      for (const l of prunedLinedefs) {
+        if (l.back === -1) continue;
+        const a = sdById(l.front), b = sdById(l.back);
+        if (!a || !b) continue;
+        for (const [m, o] of [[a.sector, b.sector], [b.sector, a.sector]]) {
+          if (!lowRest.has(m)) continue;
+          const os = secOf.get(o);
+          if (os && os.floorH < lowRest.get(m)) lowRest.set(m, os.floorH);
+        }
+      }
+    }
+    for (const l of prunedLinedefs) {
+      const fsd = sdById(l.front);
+      if (!fsd) continue;
+      const fsec = secOf.get(fsd.sector);
+      if (!fsec) continue;
+      if (l.back === -1) {
+        const span = fsec.ceilH - fsec.floorH;
+        if (!texFitsSpan(fsd.middle, span)) {
+          fsd.middle = tallSubstitute(fsd.middle, wallTexBySector.get(fsec.id));
+        }
+        continue;
+      }
+      const bsd = sdById(l.back);
+      const bsec = bsd && secOf.get(bsd.sector);
+      if (!bsec) continue;
+      // Each side sees a riser when the OTHER floor is above its own — taking
+      // the lowest point of a lift's travel as "its own" floor.
+      for (const [me, meSec, otherSec] of [[fsd, fsec, bsec], [bsd, bsec, fsec]]) {
+        const myLow = lowRest.has(meSec.id) ? lowRest.get(meSec.id) : meSec.floorH;
+        const span = otherSec.floorH - myLow;
+        if (span <= 0) continue;
+        const room = wallTexBySector.get(otherSec.id) || wallTexBySector.get(meSec.id);
+        if (!me.lower || me.lower === '-') {
+          // Only a lift can still be bare here (statically-stepped lines were
+          // dressed by the resolve pass).
+          me.lower = span <= texHeight('STEP1') ? 'STEP1' : tallSubstitute(null, room || 'SUPPORT3');
+        } else if (!texFitsSpan(me.lower, span)) {
+          me.lower = tallSubstitute(me.lower, room);
+        }
+      }
+      const cd = Math.abs(fsec.ceilH - bsec.ceilH);
+      if (cd > 0) {
+        const hi = fsec.ceilH > bsec.ceilH ? fsd : bsd;
+        const hiSec = fsec.ceilH > bsec.ceilH ? fsec : bsec;
+        if (!texFitsSpan(hi.upper, cd)) hi.upper = tallSubstitute(hi.upper, wallTexBySector.get(hiSec.id));
+      }
+    }
+  }
 
   return { vertices: verts, linedefs: prunedLinedefs, sidedefs, sectors: prunedSectors, things };
 }

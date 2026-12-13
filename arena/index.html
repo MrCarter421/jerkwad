@@ -185,6 +185,9 @@ function relocateUnsafeSpawns(map, things, rooms) {
     const s = inner.sec;
     if (s.ceilH <= s.floorH) return false;     // inside solid geometry
     if (s.ceilH - s.floorH < PLAYER_HEIGHT) return false;   // no headroom
+    // Never start a player standing in lava / nukage / blood (damage floors).
+    if (s.special === 4 || s.special === 5 || s.special === 7 ||
+        s.special === 11 || s.special === 16) return false;
     // No solid column jammed into the player's cylinder.
     for (const c of boundsArr) {
       if (c.sec.ceilH > c.sec.floorH) continue;             // not solid

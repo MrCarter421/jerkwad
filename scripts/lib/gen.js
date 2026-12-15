@@ -34,7 +34,7 @@ function arenaBuild(E, opts = {}) {
     roomCount: opts.rooms || 14, enemyCount: opts.enemies == null ? 30 : opts.enemies,
     difficulty: opts.difficulty || 'medium', fuseChance: opts.fuse || 0 };
   if (E.etherBuildLevel) {
-    const b = E.etherBuildLevel({ ...base, seed, mode: opts.mode || 'arena' });
+    const b = E.etherBuildLevel({ ...base, seed, mode: opts.mode || 'arena', mood: opts.mood });
     return { lvl: { rooms: b.rooms, connections: b.connections, things: b.things },
       map: b.map, things: b.things, report: b.report, seed };
   }

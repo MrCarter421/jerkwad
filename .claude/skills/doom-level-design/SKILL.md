@@ -100,10 +100,36 @@ so skills 1–2 see 60 % and 4–5 see 140 % — exactly, level-wide. Pickups ar
 - Height is advantage; make reaching it a choice. Low cover (≈ 40) stops shots without
   hiding a standing player. Never cover dead centre — that is where a start lands.
 - Risk and reward: the good ground sits behind a hazard.
-- Landmarks by contrast in light and height.
+- Landmarks by contrast in light and height (the light half is §7b).
 - Never a place you can enter and not leave: any pit deeper than 24 gets stairs.
 - Every wall must face the sector it names. Carving one structure over another still
   closes into loops and still passes a topology check; `scripts/check-void.js` is the guard.
+
+## 7b. Light (built in V0.59 — pass 5d and the final pass of the generator)
+
+Doom draws light in 16 bands (`light >> 4`): a step under 16 is invisible, a step of 16
+reads as a change, 32+ reads as a different place. A sector has ONE special, so a
+damaging floor can never also flicker. A wall is lit by the sector it faces — a closed
+post's own light is never seen.
+
+| Rule | Number | Why |
+|---|---|---|
+| Sky | open sky 192–224, never under 176 | daylight is the reference everything else is read against |
+| Depth | roofed rooms lose 8 per quarter of the way to the exit (`classic`) | the level tightens as you go; the walk from the start is the measure, not distance |
+| Start / exit | start room ≥ 160 and never flickers; exit room ≥ 192 | you can read the first room; the way out is the brightest roofed place |
+| Contrast | two rooms joined by a door within 16 of each other → the deeper drops 16 | a doorway should be a change of place |
+| Continuity | rooms that share floor or an open wall stay within 48 | one space must not have a hard line across its floor |
+| Corridors | 32 under the dimmer end, 96–160; door bodies darker still | corridors are the dark between rooms |
+| Doorways | lintel strip = room + 32; a key door's lintel is 255 and glows (special 8) | you find the way out of a room by its lit doorways, and the lock by its pulse |
+| Teleporter pads | 255, glow (8) | same language as the lock: pulsing = go here |
+| Trim rings | step evenly from the wall's light to the centre feature's | a lit dais spills outward; a pit draws the gloom in |
+| Hazards | lava ≥ 216, nukage/slime ≥ 184 | damaging floors must be seen; they cannot blink (one special) |
+| Floor | nothing you can stand in under 96 | dark for tension, never black — monsters must be shootable |
+| Effects | fire flicker (17) in torch-lit stone, likelier with depth; faulty blink (1) in deep corridors; never strobes, never the start | flicker is seasoning: under 60% of rooms |
+
+`mood` (`bright` / `classic` / `dark`) shifts roofed rooms, changes the depth slope and
+scales how often a light is faulty. It never touches sky, the exit, hazards or geometry:
+the plan draws from its own RNG, so a seed builds the same walls at every mood.
 
 ## 8. Where it lives, and what proves it
 
@@ -115,6 +141,8 @@ so skills 1–2 see 60 % and 4–5 see 140 % — exactly, level-wide. Pickups ar
 | Lock planning / proof | `dirPlanLocks`, `dirKeyProgress` | `check-design.js` D |
 | Key doors in geometry | `KEY_DOORS`, pass 8d lintels | `check-textures.js`, `check-design.js` D |
 | Wall labelling | pillar / pad / exit-post host lookup | `check-void.js`, `check-structures.js` |
+| Light plan | pass 5d (`MOODS`, `lightDepth`, `seamPairs`), final pass, `map.lightPlan` | `check-light.js` (and `MOOD=dark`, `FUSE=0.45`) |
+| What survives fusion | `fusedFeatureFate`, `FUSE_ISLAND`, `FUSE_RING` | `check-fusion.js` |
 | Real engine | — | `MODE=sp node scripts/check-engine-boot.js 24` |
 
 Negative control for any of them: `JERKWAD_ENGINE=<old bundle> node scripts/check-….js`.
@@ -126,10 +154,9 @@ Negative control for any of them: `JERKWAD_ENGINE=<old bundle> node scripts/chec
   W1 trigger; a "vault" preset is the natural home.
 - **Secrets** (sector special 9) — deliberately off since V0.52; dead-end prizes are the
   stand-in.
-- **A light plan** — outdoors ≈ 192–208, lit interiors ≈ 144–160, dark for tension.
-  Themes set their own light today; nothing balances neighbouring rooms.
-- **Overlapped levels** are placed conservatively (rooms the walk cannot reach are left
-  empty and reported) because fused seams can still seal a room off.
+- **Light as a gameplay signal** — the plan (§7b) sets ambience. Not built: lights that
+  go out when you take the key, a dark room that lights when its ambush fires, light
+  that leads to a secret. All need tagged sectors and triggers, like closets.
 
 ## Sources
 

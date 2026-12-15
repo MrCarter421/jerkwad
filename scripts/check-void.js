@@ -25,8 +25,9 @@
 //   - plaza planters dropped on top of each other
 //
 //   node scripts/check-void.js [numSeeds] [rooms]
-//   FUSE=0.45 node scripts/check-void.js      # report only: fused seams are
-//                                             # a known open issue (CLAUDE.md)
+//   FUSE=0.45 node scripts/check-void.js      # overlapped levels — a hard
+//                                             # failure since V0.59 (was ~7
+//                                             # lines a level, report only)
 //   JERKWAD_ENGINE=<path> …                   # negative control
 // ============================================================================
 const G = require('./lib/gen.js');
@@ -54,9 +55,5 @@ for (let i = 1; i <= SEEDS; i++) {
   }
 }
 console.log(`\n  levels with mislabelled lines: ${badLevels}/${levels}   lines: ${badLines} of ${lines}`);
-if (FUSE > 0) {
-  console.log('\nREPORT ONLY (overlapping rooms) — fused seams are a known open issue.');
-  process.exit(0);
-}
 if (badLines) { console.log('\nFAIL — some walls face a sector other than the one they name'); process.exit(1); }
 console.log('\nOK — every wall faces the sector it names');

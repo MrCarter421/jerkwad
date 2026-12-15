@@ -187,13 +187,20 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
         ['spawn safety',         ['scripts/check-spawns.js']],
         ['thing placement / keys / economy', ['scripts/check-design.js', '4']],
         ['room reachability',    ['scripts/check-reachability.js']],
+        ['light plan',           ['scripts/check-light.js', '16', '14']],
+        ['fused pairs, every preset', ['scripts/check-fusion.js']],
+        // the editor's overlapped path: a third element is extra environment
+        ['overlapped: walls + sectors', ['scripts/check-void.js', '10', '20'], { FUSE: '0.45' }],
+        ['overlapped: cracks',   ['scripts/check-tjunctions.js', '6', '20'], { FUSE: '0.45' }],
+        ['overlapped: reachability', ['scripts/check-reachability.js'], { FUSE: '0.45' }],
+        ['overlapped: light',    ['scripts/check-light.js', '10', '20'], { FUSE: '0.45' }],
         ['player layout + audio', ['scripts/check-player-layout.js']],
         ['real engine loads a level', ['scripts/check-engine-boot.js', '30']],
       ];
       let bad = 0;
-      for (const [label, args] of CHECKS) {
+      for (const [label, args, extraEnv] of CHECKS) {
         if (!fs.existsSync(path.join(ROOT, args[0]))) { warn(`${label} — script missing, skipped`); continue; }
-        const r = run(process.execPath, args);
+        const r = run(process.execPath, args, extraEnv ? { env: { ...process.env, ...extraEnv } } : {});
         // exit 2 means the check could not run here (e.g. no browser). Say so
         // plainly rather than counting it as a pass.
         if (r.code === 2) warn(label + ' — ' + (r.out.trim().split('\n').pop() || 'skipped'));

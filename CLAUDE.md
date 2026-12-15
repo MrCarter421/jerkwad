@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.58** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.59** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -76,10 +76,11 @@ The heart of everything. Single deterministic pass (own seeded `rand()`), roughl
 
 1. **Room setup** — palette/zone, feature assignment (user `feature` wins, else random),
    per-feature overrides (ceiling height, light, palette).
-2. **Fusion detection** — rooms whose bboxes overlap form `fusedGroups`. Fused rooms get
-   `_fused=true`, floors equalized, `trimLayers=0`. Features in `ISLAND_FUSE`
-   (canal, plaza, depot, bunker, courtyard, cityblock, **custom**) keep their island
-   features; all others are stripped to `'none'`.
+2. **Fusion detection (5b)** — two rooms fuse when their OUTLINES overlap
+   (`convexOverlapDepth >= 1`, a separating-axis test), not their bounding boxes: two
+   octagons whose boxes cross at the corners stay separate rooms. Fused rooms get
+   `_fused=true`, floors equalized, `trimLayers=0`. What happens to the feature is
+   decided by `fusedFeatureFate` — see "Fusion" below.
 3. **Sector allocation** — `allocSec` per room: outer, trim rings, feature sector,
    buildings (plinth/cap/roof/tiers/bay shelter/interior/throat/lift/mezz),
    terrains, pillars.
@@ -91,6 +92,9 @@ The heart of everything. Single deterministic pass (own seeded `rand()`), roughl
      "Precise" buildings (footprint fully owned, checked at exact cell centers) instead
      punch a `PRECISE` hole and get the full detailed facade emit.
    - Touching rooms (7b): shared wall segments split + merged into two-sided passable lines.
+   - **Final compaction**: unused vertices and sidedefs are dropped and everything is
+     renumbered. The collinear merge (7e) leaves the vertices it merged away; before
+     V0.59 they stayed in the map and every one was a T-junction.
 5. **Resolve pass (8b)** — assigns lower/upper textures from floor/ceiling deltas
    (STEP1 / STARTAN2 / SUPPORT2 / per-sector riser overrides via `gridRiserTex`).
    Sky-to-sky uppers suppressed. Two-sided middles stripped (8c) except DOORTRAK/SW1EXIT.
@@ -172,6 +176,71 @@ QUAD PITS, ZIGGURAT nested tiers). Saved presets appear as amber chips in PLACE 
 - **ADD AREAS extends geometry only** — existing monsters/goodies are preserved, only
   the P1/Exit markers are re-stamped to the new extremes (V0.54).
 
+## Fusion (reworked in V0.59)
+
+Dragging rooms over each other is ShapeShifter's signature move, and until V0.59 it
+was the least trustworthy path: every one of 280 preset pairs failed a geometry check.
+What it does now:
+
+- **Later room wins the floor.** A grid cell belongs to the LATEST room whose outline
+  contains its centre. Everything else follows from that one rule.
+- **What survives** (`fusedFeatureFate(room, laterOutlines)`, shared by the generator
+  and the editor canvas):
+  - `FUSE_ISLAND` (canal, plaza, depot, bunker, courtyard, cityblock, custom, chasm,
+    amphitheater, crossfire, keep, catacombs, library, colonnade, cathedral) — kept;
+    islands a later room covers are simply not stamped. A room with a pit deeper than
+    24 keeps its terrain whole or not at all (half a pit has no stairs).
+  - `FUSE_RING` (platform, sky, pit, altar, pool, crypt, lake, reactor, gallery,
+    liminal, garden, throne, mausoleum, foundry, observatory, sewer) — the centre ring
+    is kept if it clears every later room, shrinking in 32s (`_featInset`) down to a
+    128-wide centre. Otherwise the room is built plain.
+  - ziggurat, lift, terrain, crusher — still stripped.
+  The canvas says which: a dashed cyan ring = kept, "feature shrunk to fit",
+  or red "overlap too deep: built plain".
+- **Connectivity is by group, not by pair.** A union-find over corridors, teleporters
+  and WALKABLE fusions (`convexOverlapIsWalkable`: the shared area is at least 96 wide
+  somewhere) drives both corridor rescue and the guarantee. A failed corridor between
+  two rooms already in one group needs nothing; otherwise any member of one group may
+  reach any member of the other.
+- **Teleporter pads are reserved when the link is promised** (`holdTeleporter`), so the
+  guarantee never counts a teleporter that later has nowhere to stand. Fused rooms may
+  hold pads, on floor they still own.
+- **Corridors meet a fused room at its GRID wall** (`gridWall`) — a slanted wall
+  rasterizes up to 32 away from the outline, and a corridor that stopped at the outline
+  ended 2 units short of the room.
+- 7c (phantom walls) skips fused rooms and probes behind the wall, not on it; the
+  precise-building test looks one cell further out so a facade on the seam names the
+  right yard.
+
+Measured, 24 rooms, 30–40 levels each at 25 / 45 / 70% overlap: mislabelled walls
+~7 a level -> **0**; levels with an unclosed sector 18/30 -> **0**; T-junctions ~400 a
+level -> **0**; rooms reachable 93% (worst level 78%) -> **100%**; inescapable pits 0.
+Vertex count on a 70% level: 1410 -> 560. `scripts/check-fusion.js` fuses every preset
+with a plain room from every side (298 pairs) and is the guard; the V0.58 engine fails
+288 of 288.
+
+## The light plan (V0.59)
+
+Rules and numbers are in SKILL.md §7b. In the generator:
+
+- **5d, before sector allocation** — one light per ROOM: sky rooms 192–224; roofed
+  rooms fall with `lightDepth` (BFS steps from the P1 room, 0..1); start >= 160,
+  exit >= 192; contrast across doors; then continuity across `seamPairs` (any two rooms
+  whose outlines come within 32 — fused, touching, or a slanted wall the grid closed
+  up), which runs LAST because a hard line across one floor is the thing the eye will
+  not forgive. Torch-lit themes may get fire flicker.
+- **During emit** — trim rings step from wall to centre; corridors are 32 under the
+  dimmer end and may blink; lintels are room + 32 (key doors 255 + glow); pads glow.
+- **Final pass** — hazards glow, open sky >= 176, nothing walkable under 96.
+- `opts.mood` (`bright` / `classic` / `dark`) -> `MOODS` (shift, depth slope, effect
+  rate). EtherWad has a Light select, ShapeShifter a cycling button before BUILD; the
+  handoff carries it. **The arena never sets it** (determinism).
+- The plan draws from its own `lrand()`. Geometry for a seed is identical at every mood
+  — keep it that way: never call `rand()` from light code.
+- The map now returns `lightPlan = { mood, start, exit, rooms: [...] }`; the director
+  summarises it in `report.light`.
+- Pitfall met twice here: `rooms.map(roomBBox)` passes the INDEX as `shrink`.
+
 ## The director (V0.58) — what goes in the rooms
 
 `etherBuildLevel({ rng, presets, roomCount, enemyCount, difficulty, fuseChance, seed,
@@ -228,7 +297,21 @@ node scripts/check-engine-boot.js 100   # the REAL engine loads a generated leve
 MODE=sp node scripts/check-engine-boot.js 24   # ...and a single-player level with key doors
 node scripts/check-spawns.js            # no player start inside solid geometry / without headroom
 node scripts/check-reachability.js      # every room reachable from P1 through doors/teleporters
-FUSE=0.25 node scripts/check-skybleed.js 12 14   # the editor's fused path (arena is corridor-only)
+node scripts/check-fusion.js            # EVERY preset fused with a plain room, from every side
+node scripts/check-light.js 30 14       # the light plan: doorways, depth, seams, hazards, effects
+MOOD=dark node scripts/check-light.js 30 14      # ...and the other two moods (bright | dark)
+# the editor's overlapped path — every check takes FUSE=<0..1>, and all are hard failures now
+FUSE=0.45 node scripts/check-void.js 20 24
+FUSE=0.45 node scripts/check-tjunctions.js 8 24
+FUSE=0.45 node scripts/check-reachability.js
+FUSE=0.45 node scripts/check-light.js 30 24
+FUSE=0.25 node scripts/check-skybleed.js 12 14
+```
+
+`check-tjunctions.js` counts every vertex in the map, so a vertex nothing uses is
+reported as a crack. That is deliberate — it is how the orphan vertices were found.
+
+```
 ```
 
 Deploying: **`node scripts/deploy.js`** runs the whole pipeline (build → validate →
@@ -280,6 +363,18 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.59: **fusion you can trust, a light plan, and a player that fits the phone.**
+  - *Fusion*: real-outline overlap test; ring and island features survive a clip;
+    group-aware corridor rescue; reserved teleporter pads; corridors snap to the grid
+    wall; orphan vertices compacted away. 280/280 fused preset pairs failing -> 298/298
+    clean; overlapped levels 93% -> 100% reachable. See "Fusion".
+  - *Light*: one plan for the whole level instead of each theme picking a number —
+    daylight, depth falloff, lit doorways, pulsing locks and pads, hazard glow, torch
+    flicker, a Bright / Classic / Dark dial. See "The light plan".
+  - *Player (build P13)*: the engine makes one drawing surface the size of the window
+    at boot; the page crops the letterbox bars with `--bx/--by`. FIT / WIDE / FILL.
+  - *Validators*: `check-fusion.js`, `check-light.js`; `check-void.js` is a hard
+    failure under `FUSE=` now; the deploy gate runs the overlapped path too.
 - V0.58: **the director — levels designed by the classic rules, on the built map.**
   - *Research*: the Doom Level Design FAQ, the Deathmatch Level Design Guidelines, the
     WAD Designers' Handbook, Doom Metrics and ~35 doomwiki articles, distilled into
@@ -383,29 +478,17 @@ Classic Doom combat-space ideas, applied when adding a structure:
 
 ## Known issues / next ideas
 
-- **Overlap is not a reachability guarantee.** Corridor-only levels are 100% reachable;
-  at 45% overlap ~93% of rooms are (worst level 78%), at 70% ~97%. Fused seams can still
-  wall a room off. The EtherWad panel says so, and the director leaves such rooms empty.
+- **Fusion still drops some things.** ziggurat, lift, terrain and crusher features are
+  stripped when fused; an amphitheater loses its bowl (deep terrain is all-or-nothing);
+  a building that straddles the seam falls back to a block or is not stamped. A room
+  buried entirely under later rooms contributes nothing.
 
-- **Overlapped levels are not geometrically clean.** At 45% overlap, 24 rooms: 18 of 30
-  levels have a sector whose loop does not close and 29 of 30 have a few walls naming
-  the wrong sector (~7 lines a level; `FUSE=0.45 node scripts/check-void.js` reports
-  it). Same rate on V0.57 — it is the fused rasterizer, not the director. Corridor-only
-  is 0 on both counts, which is why the arena stays at `fuseChance: 0`. The director
-  will not stand anything where the west and east rays disagree about the sector.
+- **The arena stays corridor-only** (`fuseChance: 0`). Not for cleanliness any more —
+  overlap is clean — but because corridor levels spread players out and that is what
+  the deathmatch rules want. Turning overlap on there is now a design choice.
 
-- **No monster closets, no secrets, no light plan** — researched, not built. See SKILL.md §9.
+- **No monster closets, no secrets** — researched, not built. See SKILL.md §9.
 
-- **The FUSED path still has T-junctions** (`FUSE=0.25 node scripts/check-tjunctions.js`
-  reports ~2400 over 6 levels). The 32-unit grid rasterizer emits one wall per cell
-  boundary while an abutting non-fused polygon emits a single long line, so vertices
-  land mid-line every 32 units. This is pre-existing — it measured 2525 before the
-  V0.56 work and 2443 after — and it is why the arena runs `fuseChance: 0`. Corridor-only
-  is clean at 0. Fixing it means splitting long lines at the grid pitch wherever they
-  abut a fused group, in the most intricate part of the generator, so it is deliberately
-  not bundled with a small fix.
-
-- Fused buildings that straddle room overlaps still fall back to blocky silhouettes.
 - Designer is form+preview; a drag-to-place visual canvas is the natural next step.
 - Web Worker build, incremental rebuilds, typed-array rasterization are planned engine
   work (see V0.46 commit for the profile).

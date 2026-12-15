@@ -1093,7 +1093,7 @@ function generateShapeShifterMap(roomSpecs, connectionSpecs, thingSpecs, genOpts
   }
   const userThings = thingSpecs && thingSpecs.length ? thingSpecs : null;
   return _generateDungeonOnce({ rooms, corridors, teleporters, userThings,
-    seed: genOpts && genOpts.seed });
+    seed: genOpts && genOpts.seed, mood: genOpts && genOpts.mood });
 }
 
 // Room presets — the predefined "library" the user picks from in
@@ -1150,6 +1150,11 @@ function _generateDungeonOnce(opts) {
     ? ((opts.seed | 0) & 0x7fffffff) || 1
     : (((Math.floor(Math.random() * 0x7fffffff) ^ (Date.now() & 0x7fffffff)) | 0) || 1);
   const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >>> 8) / 0x800000; };
+  // The light plan rolls its own dice, seeded from the same seed. It decides
+  // nothing about geometry and must not disturb the stream that does: a seed
+  // builds the same walls whether or not the plan runs.
+  let lseed = ((seed ^ 0x2545F491) & 0x7fffffff) || 7;
+  const lrand = () => { lseed = (lseed * 1103515245 + 12345) & 0x7fffffff; return (lseed >>> 8) / 0x800000; };
   const pick = (arr) => arr[Math.floor(rand() * arr.length)];
   const sn = v => Math.round(v / 32) * 32;
 
@@ -1694,7 +1699,7 @@ function _generateDungeonOnce(opts) {
       if (cs.palette) r.palette = { ...r.palette, ...cs.palette };
       if (typeof cs.floorH === 'number') r.floorH = cs.floorH;
       if (typeof cs.ceilH === 'number') r.ceilH = cs.ceilH;
-      if (typeof cs.light === 'number') r.light = cs.light;
+      if (typeof cs.light === 'number') { r.light = cs.light; r._lightPinned = true; }
       if (cs.hasSky) { r.hasSky = true; r.palette = { ...r.palette, ceil: 'F_SKY1' }; }
     }
     // Per-feature room-level overrides — ceiling height, palette swaps and
@@ -1878,7 +1883,10 @@ function _generateDungeonOnce(opts) {
       r.ceilH = r.floorH + 256;
       r.light = pick([160, 176, 192]);
     }
-    r.special = rand() < 0.15 ? 8 : (rand() < 0.06 ? 17 : 0);
+    // (These two rolls used to make 15% of rooms pulse and 6% flicker at
+    // random, whatever they were. The rolls stay so the stream is unchanged;
+    // the light plan below decides which rooms get a light effect, and why.)
+    r.special = 0; if (!(rand() < 0.15)) rand();
   });
 
   // -------- 5. constrain heights for traversal --------
@@ -1959,8 +1967,147 @@ function _generateDungeonOnce(opts) {
     }
   }
 
+  // -------- 5d. THE LIGHT PLAN, part one: how bright each room is --------
+  // Rules, with where they come from (see SKILL.md, "Light"):
+  //   SOURCE    Light has to come from somewhere. Open sky is the brightest
+  //             thing in a level (192-224); a roofed room is lit by its own
+  //             fittings (112-192) and never outshines the sky.
+  //   DEPTH     The further from the start, the darker the interiors: the
+  //             level tightens as you go in. The start is always readable
+  //             and the exit is always lit - the goal is the light at the end.
+  //   CONTRAST  Going through a door should change the mood. Two rooms that
+  //             share a door are never left at the same level.
+  //   CONTINUITY Two rooms fused into one space have no door to hide a jump
+  //             behind, so their levels are pulled to within 48 of each other.
+  //   EFFECTS   Flicker and glow mean something: torch-lit stone flickers,
+  //             and it does so more the deeper you are. Never the start room.
+  // Everything a room contains takes its level from the room, so this runs
+  // before any sector exists. Part two (door lintels, corridors, teleporter
+  // pads, liquids) runs at the end, on the sectors.
+  // The one dial. `shift` moves every roofed room, `slope` is how many 8-unit
+  // steps the far end of the level drops by, `fx` scales how often a light
+  // is faulty or a room is torch-lit.
+  const MOODS = { bright: { shift: 24, slope: 2, fx: 0.4 }, classic: { shift: 0, slope: 4, fx: 1 }, dark: { shift: -16, slope: 6, fx: 1.3 } };
+  const moodName = MOODS[opts && opts.mood] ? opts.mood : 'classic';
+  const MOOD = MOODS[moodName].shift, MOOD_SLOPE = MOODS[moodName].slope, MOOD_FX = MOODS[moodName].fx;
+  const LIGHT_FLOOR = 96;           // nothing you fight in is darker than this
+  const roomIsOutdoor = (r) => !!(r.palette && r.palette.ceil === 'F_SKY1');
+  const snap8 = (v) => Math.max(0, Math.min(255, Math.round(v / 8) * 8));
+  const lightDepth = rooms.map(() => null);   // 0 at the start .. 1 at the far end
+  let lightStart = -1, lightExit = -1;
+  {
+    // Which room holds a point (the later room where two overlap, as the grid has it).
+    const roomAt = (x, y) => {
+      for (let i = rooms.length - 1; i >= 0; i--) {
+        const bb = roomBBox(rooms[i]);
+        if (x < bb.minX || x > bb.maxX || y < bb.minY || y > bb.maxY) continue;
+        if (pointInPolygon(x, y, roomPoly(rooms[i]))) return i;
+      }
+      return -1;
+    };
+    const uThings = (opts && opts.userThings) || [];
+    const p1 = uThings.find(t => t.type === 1);
+    lightStart = p1 ? roomAt(p1.x, p1.y) : -1;
+    if (lightStart < 0 && rooms.length) lightStart = 0;
+    const ex = uThings.find(t => t.type === 32000);
+    lightExit = ex ? roomAt(ex.x, ex.y) : -1;
+    // Depth: steps from the start through corridors, teleporters and fusions.
+    const nb = rooms.map(() => []);
+    const link = (a, b, door) => { if (a == null || b == null || a === b || !rooms[a] || !rooms[b]) return; nb[a].push([b, door]); nb[b].push([a, door]); };
+    for (const co of corridors) { const [a, b] = ends(co); link(a, b, true); }
+    for (const t of userTeleporters) link(t.a, t.b, true);
+    // Fused rooms: a walkable overlap is a step in the depth walk. For the
+    // CONTINUITY rule any two rooms of a group whose floors can meet count,
+    // however thin the overlap — the eye sees the seam whether or not the
+    // player fits through it.
+    const seamPairs = [];
+    for (const g of fusedGroups) { const arr = [...g]; for (let i = 0; i < arr.length; i++) for (let j = i + 1; j < arr.length; j++) {
+      const A = arr[i], B = arr[j];
+      if (!bboxOverlap(roomBBox(rooms[A]), roomBBox(rooms[B]), 4)) continue;
+      if (convexOverlapIsWalkable(roomPoly(rooms[A]), roomPoly(rooms[B]))) link(A, B, false);
+    } }
+    // An open seam is any two rooms that share floor OR a wall: rooms that
+    // only touch are not fused, but 7b opens the wall between them all the
+    // same, and a slanted wall rasterized on the 32 grid can meet a neighbour
+    // its outline stops just short of. So: outlines within 32 of each other
+    // (each grown by 16). Two square rooms a full cell apart do not count.
+    {
+      const boxes = rooms.map(r => roomBBox(r)), grown = rooms.map(() => null);
+      const gp = (i) => grown[i] || (grown[i] = roomPoly(rooms[i], -16));
+      for (let A = 0; A < rooms.length; A++) for (let B = A + 1; B < rooms.length; B++) {
+        if (!bboxOverlap(boxes[A], boxes[B], 34)) continue;
+        if (convexOverlapDepth(gp(A), gp(B)) > 0) seamPairs.push([A, B]);
+      }
+    }
+    const steps = rooms.map(() => -1);
+    if (lightStart >= 0) {
+      steps[lightStart] = 0;
+      const q = [lightStart];
+      for (let h = 0; h < q.length; h++) for (const [n] of nb[q[h]]) if (steps[n] < 0) { steps[n] = steps[q[h]] + 1; q.push(n); }
+    }
+    const far = Math.max(1, ...steps);
+    rooms.forEach((r, i) => { lightDepth[i] = steps[i] < 0 ? 0.5 : steps[i] / far; });
+
+    rooms.forEach((r, i) => {
+      if (r._lightPinned) return;                 // the Room Designer said so
+      let L = r.light;
+      if (roomIsOutdoor(r)) {
+        L = Math.max(192, Math.min(224, L)) + Math.round(MOOD / 3);
+      } else {
+        // 'liminal' is meant to be blown-out fluorescent; leave it its glare.
+        const cap = r.feature === 'liminal' ? 240 : 208;
+        L = Math.min(cap, L) - Math.round(lightDepth[i] * MOOD_SLOPE) * 8 + MOOD;
+        L = Math.max(LIGHT_FLOOR + 16, L);
+      }
+      if (i === lightStart) L = Math.max(L, 160);
+      if (i === lightExit) L = Math.max(L, 192);
+      r.light = snap8(L);
+    });
+    // CONTRAST across doors: the deeper of two equal rooms steps down.
+    rooms.forEach((r, i) => {
+      for (const [n, door] of nb[i]) {
+        if (!door || n < i) continue;
+        const o = rooms[n];
+        if (Math.abs(r.light - o.light) >= 16) continue;
+        const deeper = lightDepth[i] >= lightDepth[n] ? i : n, d = rooms[deeper];
+        if (d._lightPinned || roomIsOutdoor(d) || deeper === lightStart || deeper === lightExit) continue;
+        if (d.light - 16 >= LIGHT_FLOOR + 16) d.light = snap8(d.light - 16);
+      }
+    });
+    // CONTINUITY across open seams — last, because it is the one the eye
+    // cannot forgive. Daylight, the exit's light and a pinned level do not
+    // give way: the room next to them comes up (or down) to within 48.
+    const fixed = (i) => rooms[i]._lightPinned || roomIsOutdoor(rooms[i]) || i === lightExit;
+    for (let pass = 0; pass < 32; pass++) {
+      let moved = false;
+      for (const [i, n] of seamPairs) {
+        {
+          const r = rooms[i], o = rooms[n], d = r.light - o.light;
+          if (Math.abs(d) <= 48) continue;
+          const excess = Math.abs(d) - 48;
+          const hiI = d > 0 ? i : n, loI = d > 0 ? n : i, hi = rooms[hiI], lo = rooms[loI];
+          const hiMoves = !fixed(hiI) && !(hiI === lightStart && hi.light - excess < 160), loMoves = !fixed(loI);
+          if (hiMoves && loMoves) { hi.light = snap8(hi.light - excess / 2); lo.light = snap8(lo.light + excess / 2); }
+          else if (loMoves) lo.light = snap8(lo.light + excess);
+          else if (hiMoves) hi.light = snap8(hi.light - excess);
+          else continue;
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    // EFFECTS. Torch-lit stone: fire flicker (17), likelier the deeper it is.
+    const TORCHLIT = new Set(['crypt', 'catacombs', 'mausoleum', 'cathedral', 'throne', 'altar', 'library']);
+    rooms.forEach((r, i) => {
+      if (i === lightStart || roomIsOutdoor(r) || r._lightPinned) return;
+      const roll = lrand();
+      if (TORCHLIT.has(r.feature) && roll < (0.35 + 0.4 * lightDepth[i]) * MOOD_FX) r.special = 17;
+    });
+  }
+
   // -------- 6. allocate sectors --------
   const sectors = [];
+  const secOf2 = (id) => sectors[+id.slice(1)];
   let tagCounter = 1; // unique sector tags for lifts etc.
   const allocSec = (props) => {
     const id = 's' + sectors.length;
@@ -2156,6 +2303,25 @@ function _generateDungeonOnce(opts) {
         floorTex: pick(['SLIME09', 'NUKAGE1']),
         ceilTex: r.palette.ceil,
         light: Math.max(80, r.light - 32), special: 7,
+      });
+    }
+    // LIGHT PLAN: the trim rings are the falloff between the wall and the
+    // centre. A bright centre (a dais under a skylight, a glowing reactor)
+    // spills outward ring by ring; a dark one (a crypt, a pit) draws the
+    // gloom in. They used to step down by 6 a ring whatever stood in the
+    // middle, which is less than the 16 it takes for Doom to draw a change.
+    if (r.featureId && r.trimIds.length && r.feature !== 'terrain') {
+      const F = secOf2(r.featureId).light, B = r.light, n = r.trimIds.length;
+      r.trimIds.forEach((id, k) => {
+        secOf2(id).light = Math.max(LIGHT_FLOOR - 16, snap8(B + (F - B) * (k + 1) / (n + 1)));
+      });
+    }
+    // The first thing the player sees is where they stand. A start that
+    // lands on a sunken crypt floor or a dim dais still reads as lit.
+    if (r === rooms[lightStart]) {
+      [r.featureId, ...(r.trimIds || [])].forEach(id => {
+        const sc = id != null && secOf2(id);
+        if (sc && sc.light < 144) sc.light = 144;
       });
     }
     // Courtyard — a compound of 1–4 enterable buildings (houses / towers)
@@ -3522,7 +3688,8 @@ function _generateDungeonOnce(opts) {
       return allocSec({
         floorH: host.floorH, ceilH: host.ceilH,
         floorTex: 'GATE1', ceilTex: host.ceilTex,
-        light: 255, special: 0, tag,
+        // full brightness, glowing down to the floor around it and back
+        light: 255, special: 8, tag,
       });
     };
     padA.padSecId = padFloor(ra, padA, tagA);
@@ -3540,13 +3707,22 @@ function _generateDungeonOnce(opts) {
     const [ai, bi] = ends(co);
     const ra = rooms[ai], rb = rooms[bi];
     const fh = Math.max(ra.floorH, rb.floorH);
-    const baseLight = Math.max(ra.light, rb.light);
+    // LIGHT PLAN: a corridor is the dim stretch between two lit places —
+    // darker than the darker of its rooms, so every room is an arrival. A
+    // share of them have a failing light (special 1: mostly on, blinking
+    // out), more often the deeper they are, never off the start room. The
+    // blink drops to the darkest neighbour, which is the door: when the
+    // light is faulty the doors are set darker so it actually shows.
+    const corLight = Math.max(LIGHT_FLOOR, Math.min(160, Math.min(ra.light, rb.light) - 32));
+    const corDepth = Math.max(lightDepth[ai] || 0, lightDepth[bi] || 0);
+    const faulty = ai !== lightStart && bi !== lightStart && lrand() < (0.06 + 0.24 * corDepth) * MOOD_FX;
+    const doorLight = Math.max(64, corLight - (faulty ? 48 : 16));
     // Main corridor body — 72 tall so the DOOR1 panel image (64×72) fits
     // exactly with no vertical tiling and no UPPER_UNPEGGED slide.
     co.mainBodyId = allocSec({
       floorH: fh, ceilH: fh + 72,
       floorTex: 'FLOOR4_8', ceilTex: 'CEIL3_5',
-      light: Math.max(96, baseLight - 48), special: 0,
+      light: corLight, special: faulty ? 1 : 0,
     });
     // Two door body sectors, one at each end, 16 units thick. Closed state:
     // ceil = floor. Player triggers DR-1 on the corridor-side face; door
@@ -3554,12 +3730,12 @@ function _generateDungeonOnce(opts) {
     co.doorAId = allocSec({
       floorH: fh, ceilH: fh,
       floorTex: ra.palette.floor, ceilTex: 'CEIL3_5',
-      light: Math.max(80, baseLight - 64), special: 0,
+      light: doorLight, special: 0,
     });
     co.doorBId = allocSec({
       floorH: fh, ceilH: fh,
       floorTex: rb.palette.floor, ceilTex: 'CEIL3_5',
-      light: Math.max(80, baseLight - 64), special: 0,
+      light: doorLight, special: 0,
     });
     // Header sectors: a 16-deep "lintel strip" inside each room at the
     // doorway. Ceiling = fh + 72 (NOT ra.floor + 72) — this guarantees
@@ -3574,17 +3750,23 @@ function _generateDungeonOnce(opts) {
     // sectors), so you saw sky through the strip above the door. Force a
     // real flat whenever the room is skylit.
     const lintelCeil = (p) => (p.ceil === 'F_SKY1' ? 'CEIL3_5' : p.ceil);
+    // LIGHT PLAN: the way out of a room is where the light is. The strip
+    // under each lintel is lit a step above its room, and it is that strip
+    // which lights the door's face — so doors stand out from the wall they
+    // are in. A KEY door's strip is at full brightness and pulses (special
+    // 8, glow): the thing you cannot open yet is the thing you notice.
+    const lintelLight = (r) => co.key ? 255 : Math.min(255, r.light + 32);
     co.headerAId = allocSec({
       floorH: ra.floorH, ceilH: fh + 72,
       floorTex: ra.palette.floor,
       ceilTex: lintelCeil(ra.palette),
-      light: ra.light, special: 0,
+      light: lintelLight(ra), special: co.key ? 8 : 0,
     });
     co.headerBId = allocSec({
       floorH: rb.floorH, ceilH: fh + 72,
       floorTex: rb.palette.floor,
       ceilTex: lintelCeil(rb.palette),
-      light: rb.light, special: 0,
+      light: lintelLight(rb), special: co.key ? 8 : 0,
     });
   });
 
@@ -5600,7 +5782,35 @@ function _generateDungeonOnce(opts) {
     ...l, id: 'l' + i, v1: keepV(l.v1), v2: keepV(l.v2), front: keepSd(l.front), back: keepSd(l.back),
   }));
 
-  return { vertices: outVerts, linedefs: outLines, sidedefs: outSides, sectors: prunedSectors, things };
+  // -------- THE LIGHT PLAN, part two: the sectors --------
+  //   HAZARD   Liquid that hurts gives off its own light: lava is the
+  //            brightest thing indoors, nukage and slime glow. You see the
+  //            danger before you are in it. (A damaging sector cannot also
+  //            carry a light effect — one special each — so this is level only.)
+  //   FLOOR    Nothing you can stand in is darker than LIGHT_FLOOR. A dark
+  //            room is tense; a black one is just unplayable on a phone.
+  const DAMAGING = new Set([4, 5, 7, 11, 16]);
+  for (const sc of prunedSectors) {
+    if (sc.ceilH <= sc.floorH) continue;          // doors, columns: never seen from inside
+    const ft = sc.floorTex || '';
+    if (DAMAGING.has(sc.special)) {
+      if (ft.startsWith('LAVA')) sc.light = Math.max(sc.light, 216);
+      else if (ft.startsWith('NUKAGE') || ft.startsWith('SLIME')) sc.light = Math.max(sc.light, 184);
+    }
+    // SOURCE, again: wherever the ceiling is sky, daylight is coming in.
+    if (sc.ceilTex === 'F_SKY1' && sc.light < 176) sc.light = 176;
+    if (sc.light < LIGHT_FLOOR) sc.light = LIGHT_FLOOR;
+    if (sc.light > 255) sc.light = 255;
+  }
+  // What was decided, for the validators and the stats panel. Geometry does
+  // not read this.
+  const lightPlan = {
+    mood: moodName, start: lightStart, exit: lightExit,
+    rooms: rooms.map((r, i) => ({ outer: r.outerId, light: r.light, depth: lightDepth[i],
+      outdoor: roomIsOutdoor(r), pinned: !!r._lightPinned, feature: r.feature })),
+  };
+
+  return { vertices: outVerts, linedefs: outLines, sidedefs: outSides, sectors: prunedSectors, things, lightPlan };
 }
 
 // ============================================================================
@@ -7542,6 +7752,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
   const [selectedThingId, setSelectedThingId] = useState(null); // selected THING
   const [pendingConnect, setPendingConnect] = useState(null);
   const [connKind, setConnKind] = useState('corridor'); // 'corridor' | 'teleporter'
+  const [mood, setMood] = useState('classic');           // light plan: bright | classic | dark
   const [thingCat, setThingCat] = useState('PLAYER');
   const [pickedThingType, setPickedThingType] = useState(1);
   const [view, setView] = useState({ x: 0, y: 0, zoom: 0.15 });
@@ -7580,6 +7791,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
     setRooms(handoff.rooms || []);
     setConnections(handoff.connections || []);
     setThingsList(handoff.things || []);
+    if (handoff.mood) setMood(handoff.mood);
     setPreviewMap(null);
     setSelectedId(null);
     setSelectedThingId(null);
@@ -7726,7 +7938,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
       const thingSpecs = thingsList.map(t => ({
         type: t.type, x: t.x, y: t.y, angle: t.angle | 0, flags: t.flags == null ? 7 : t.flags,
       }));
-      const map = generateShapeShifterMap(specs, connections, thingSpecs);
+      const map = generateShapeShifterMap(specs, connections, thingSpecs, { mood });
       // Doom-character walk check: sample several points across each room,
       // ray-cast in 8 directions, and count any line whose flag/sidedef
       // combination would render as a "see-through but impassable" wall.
@@ -8272,7 +8484,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
           paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div className="text-xs font-bold tracking-widest flex items-center gap-1.5"
           style={{ color: COLORS.amber, letterSpacing: '0.18em' }}>
-          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.58</span>
+          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.59</span>
         </div>
         <div className="flex gap-1.5">
           {onOpenEther && !previewMap && (
@@ -8281,6 +8493,15 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
                        background: COLORS.bgPanel, color: '#9966ff',
                        border: '1px solid #9966ff', borderRadius: 4 }}>
               ETHER
+            </button>
+          )}
+          {!previewMap && (
+            <button onClick={() => setMood(m => m === 'bright' ? 'classic' : m === 'classic' ? 'dark' : 'bright')}
+              title="Light plan: how bright the level is lit when you BUILD"
+              style={{ padding: '6px 8px', fontSize: 10, fontWeight: 700, letterSpacing: '0.08em',
+                       background: COLORS.bgPanel, color: mood === 'dark' ? COLORS.textDim : mood === 'bright' ? '#ffe680' : COLORS.cyan,
+                       border: '1px solid ' + COLORS.border, borderRadius: 4 }}>
+              {mood === 'bright' ? '☀ BRIGHT' : mood === 'dark' ? '☾ DARK' : '◐ CLASSIC'}
             </button>
           )}
           {!previewMap && (
@@ -9837,7 +10058,10 @@ function dirApplyThings(map, things) {
 // Returns { rooms, connections, things, map, report }.
 function etherBuildLevel(opts) {
   const mode = opts.mode === 'arena' ? 'arena' : 'sp';
-  const genOpts = opts.seed != null ? { seed: opts.seed } : undefined;
+  // mood: 'bright' | 'classic' | 'dark' — the light plan's one dial. The
+  // arena never sets it (its level is a pure function of seed and sliders).
+  const genOpts = (opts.seed != null || opts.mood)
+    ? { seed: opts.seed != null ? opts.seed : undefined, mood: opts.mood } : undefined;
   const lvl = etherGenerateLevel(opts);
   const extending = !!(opts.existing && opts.existing.things);
   const rooms = lvl.rooms, connections = lvl.connections;
@@ -9975,6 +10199,19 @@ function etherBuildLevel(opts) {
   dirApplyThings(map, things);
   report.rooms = rooms.length;
   report.unreachableRooms = unreachable;
+  // What the light plan did, read back off the built sectors.
+  if (map.lightPlan) {
+    const open = map.sectors.filter(sc => sc.ceilH > sc.floorH);
+    const indoor = map.lightPlan.rooms.filter(r => !r.outdoor).map(r => r.light);
+    report.light = {
+      mood: map.lightPlan.mood,
+      outdoor: map.lightPlan.rooms.filter(r => r.outdoor).length,
+      darkest: indoor.length ? Math.min(...indoor) : null,
+      brightest: indoor.length ? Math.max(...indoor) : null,
+      flicker: open.filter(sc => sc.special === 1 || sc.special === 17).length,
+      pulse: open.filter(sc => sc.special === 8).length,
+    };
+  }
   return { rooms, connections, things, map, report };
 }
 // One line for the UI.
@@ -9986,6 +10223,11 @@ function directorText(rep) {
   if (rep.weapons.length) parts.push(rep.weapons.join(', '));
   if (rep.locks.length) parts.push(rep.locks.length + ' key door' + (rep.locks.length > 1 ? 's' : '') + ' (' + rep.locks.join(', ') + ')');
   if (rep.dmStarts) parts.push(rep.dmStarts + ' deathmatch starts');
+  if (rep.light && rep.light.darkest != null) {
+    parts.push(rep.light.mood + ' light ' + rep.light.darkest + '–' + rep.light.brightest + ' indoors' +
+      (rep.light.outdoor ? ', ' + rep.light.outdoor + ' under sky' : '') +
+      (rep.light.flicker ? ', ' + rep.light.flicker + ' flickering' : ''));
+  }
   return parts.join(' · ');
 }
 
@@ -9993,6 +10235,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
   const [roomCount, setRoomCount] = useState(6);
   const [enemyCount, setEnemyCount] = useState(40);
   const [difficulty, setDifficulty] = useState('medium');
+  const [mood, setMood] = useState('classic');   // the light plan's dial
   // How often a new room lands ON an existing one instead of beside it.
   // Stacked rooms share ground, so heavy overlap fits far more rooms into the
   // engine's limits than a corridor-linked sprawl does.
@@ -10031,11 +10274,11 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
       // where you are; this tells you whether the level will load.
       const t0 = performance.now();
       const built = etherBuildLevel({
-        rng, presets, roomCount, enemyCount, difficulty, mode: 'sp',
+        rng, presets, roomCount, enemyCount, difficulty, mode: 'sp', mood,
         existing: mode === 'add' ? generated : null,
         fuseChance: overlap / 100,
       });
-      const out = { rooms: built.rooms, connections: built.connections, things: built.things,
+      const out = { rooms: built.rooms, connections: built.connections, things: built.things, mood,
         report: mode === 'add' && generated ? (generated.report || null) : built.report,
         notes: built.report.notes || [] };
       try { out.budget = measureMapBudget(built.map); } catch (e) { out.budget = null; }
@@ -10086,7 +10329,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         padding: '6px 8px', borderBottom: '1px solid ' + COLORS.border, background: COLORS.bgPanel,
         paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div style={{ color: '#9966ff', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>
-          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.58</span>
+          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.59</span>
         </div>
         <button onClick={onBack}
           style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -10111,6 +10354,12 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
               <option value="medium">Medium (+ chaingunners, pinkies, cacos)</option>
               <option value="hard">Hard (+ knights, revenants, mancubi)</option>
               <option value="nightmare">Nightmare (barons, archviles, cyber)</option>
+            </select></div>
+          <div><label style={labelStyle}>Light</label>
+            <select value={mood} onChange={e => setMood(e.target.value)} style={inputStyle}>
+              <option value="bright">Bright (easy to read)</option>
+              <option value="classic">Classic (darker as you go deeper)</option>
+              <option value="dark">Dark (tense; flicker and gloom)</option>
             </select></div>
           <div><label style={labelStyle}>Quantum entropy</label>
             <div style={{ ...inputStyle, color: info.status === 'ok' ? COLORS.cyan : info.status === 'error' ? COLORS.danger : COLORS.amber }}>
@@ -10153,8 +10402,8 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
               </>) : null}
               {overlap > 0 ? (
                 <div style={{ fontSize: 10, fontFamily: monoStack, color: COLORS.textDim, marginTop: 6 }}>
-                  Overlapped rooms pack more into the limit, but a few (2–7%) can end up sealed
-                  off behind a fused wall. 0% overlap is the mode where every room is guaranteed reachable.
+                  Overlapped rooms pack more into the limit and merge into one space. A room
+                  buried under its neighbours is built plain; one that only clips them keeps its centrepiece.
                 </div>
               ) : null}
               {addConfirm ? (

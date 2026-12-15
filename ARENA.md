@@ -29,6 +29,11 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
   the power weapons far from each other in defensible rooms with one box of
   ammo each, small ammo along the routes, sparse health, armour and a single
   soulsphere far apart, no backpacks, and the exit in the deepest room.
+- Every level is lit by the **light plan** (V0.59): daylight under sky,
+  roofed rooms dimmer the further they are from the start, dark corridors
+  with lit doorways, glowing teleporter pads, torch flicker in the crypts.
+  The arena always uses the `classic` mood — it is not a setting, because a
+  joiner has to rebuild the same bytes from `{seed, rooms, enemies}` alone.
 - The page renders a classic **automap image** of the real generated
   geometry (bright walls, faint passable lines, color-coded things).
 - **Determinism is the multiplayer trick**: the whole pipeline is seeded,

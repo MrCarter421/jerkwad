@@ -15,28 +15,51 @@
     font-family: system-ui, sans-serif; touch-action: none; }
   #stage { position: fixed; inset: 0; display: flex;
     align-items: center; justify-content: center; overflow: hidden; }
-  /* Desktop: centred at natural size. */
-  canvas { background: #000; max-width: 100vw; max-height: 100vh;
-    image-rendering: pixelated; display: block; }
-  /* Touch devices: the earlier build read canvas.width/height in JS to size
-     the frame, but the engine sets the backing store to a FIXED Doom
-     resolution independent of the screen — so that math produced a tiny box
-     on real phones. Instead let the canvas box fill the viewport and let the
-     browser's object-fit preserve the picture's aspect. object-fit reads the
-     canvas backing store as the intrinsic size, so `contain` letterboxes the
-     game at the largest UNDISTORTED size no matter what resolution the engine
-     picked — no JS, nothing to get wrong.
+  /* THE PICTURE (build P13).
+     What the engine really does, measured on the real WASM build: when it
+     starts it makes ONE drawing surface the size of the browser window (x
+     devicePixelRatio) and draws the 4:3 picture centred inside it, black
+     bars either side. It never looks again — not on rotation, not when the
+     address bar hides, not on FULLSCREEN.
+       So the surface is shaped like the screen was AT BOOT. The old layout
+     fitted that whole surface, bars included, into the viewport: load in
+     portrait, rotate, and you got a portrait surface squeezed into a
+     landscape screen — a postage stamp on FIT, a smear on FILL.
+       Now the layout is about the PICTURE, not the surface. JS measures the
+     surface once it exists and publishes how much bigger it is than the
+     picture inside it (--bx, --by; 1 = no bars). The canvas is then sized so
+     the picture alone lands on the largest 4:3 rectangle in the visible
+     viewport, and #stage (overflow: hidden) crops the bars off. Everything
+     after that one measurement is CSS, so the browser re-fits on every
+     rotation and resize by itself.
        dvw/dvh track the viewport actually visible under the mobile browser
-     chrome (the address bar); vw/vh are the fallback for older engines.
-       !important beats the inline width/height SDL writes on the canvas. */
-  @media (pointer: coarse) {
-    canvas {
-      width: 100vw !important;  height: 100vh !important;
-      width: 100dvw !important; height: 100dvh !important;
-      max-width: none !important; max-height: none !important;
-      object-fit: contain;                /* FIT: keep aspect, letterbox */
+     chrome; the vw/vh lines are the fallback for engines without them.
+       !important beats any inline width/height SDL writes on the canvas. */
+  canvas { background: #000; display: block; flex: none;
+    width: calc(min(100vw, 133.334vh) * var(--bx, 1)) !important;
+    height: calc(min(100vh, 75vw) * var(--by, 1)) !important;
+    width: calc(min(100dvw, 133.334dvh) * var(--bx, 1)) !important;
+    height: calc(min(100dvh, 75dvw) * var(--by, 1)) !important;
+    max-width: none !important; max-height: none !important;
+    object-fit: fill; }
+  /* Landscape only — in portrait the picture is already as wide as the
+     screen and stretching it taller helps nobody.
+       WIDE = 16:10: Doom's 320x200 with square pixels, 20% wider than 4:3.
+              Plenty of people played it this way in 1993 without noticing.
+       FILL = edge to edge, whatever that does to the proportions. */
+  @media (orientation: landscape) {
+    body.wide canvas {
+      /* FIT's height, up to 16:10 wide — never smaller than FIT (on a 4:3
+         tablet it simply IS FIT). */
+      width: calc(min(100vw, 160vh) * var(--bx, 1)) !important;
+      height: calc(min(100vh, 75vw) * var(--by, 1)) !important;
+      width: calc(min(100dvw, 160dvh) * var(--bx, 1)) !important;
+      height: calc(min(100dvh, 75dvw) * var(--by, 1)) !important;
     }
-    body.fill canvas { object-fit: fill; } /* FILL: stretch edge to edge */
+    body.fill canvas {
+      width: calc(100vw * var(--bx, 1)) !important;   height: calc(100vh * var(--by, 1)) !important;
+      width: calc(100dvw * var(--bx, 1)) !important;  height: calc(100dvh * var(--by, 1)) !important;
+    }
   }
   #boot { position: fixed; inset: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 12px; z-index: 50;
@@ -85,7 +108,7 @@
   <h1>JERKWAD PLAYER</h1>
   <div class="bar"><div id="bootbar"></div></div>
   <div class="msg" id="bootmsg">loading engine…</div>
-  <div class="msg" style="opacity:0.5">player build P12</div>
+  <div class="msg" style="opacity:0.5">player build P13</div>
 </div>
 <div id="stage"><canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas></div>
 <div id="hint"></div>
@@ -489,23 +512,39 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) resu
 if (audioCtx) audioCtx.onstatechange = updateSoundHint;
 
 // ---------------------------------------------------------------------------
-// LAYOUT is CSS now (see the `pointer: coarse` block). The canvas box fills
-// the visible viewport (100dvw x 100dvh) and object-fit does the aspect work:
-//   FIT  = object-fit: contain — largest UNDISTORTED size, letterboxed
-//   FILL = object-fit: fill    — stretched edge to edge
-// object-fit reads the engine's real backing store, so nothing here needs to
-// know or guess the resolution. The only JS is the toggle.
+// LAYOUT is CSS (see "THE PICTURE" in the stylesheet). The only JS is:
+//   - measuring the engine's surface once it exists (below), and
+//   - the mode toggle: FIT (4:3) -> WIDE (16:10) -> FILL (edge to edge),
+//     the last two in landscape only.
 // ---------------------------------------------------------------------------
+const FIT_MODES = ['fit', 'wide', 'fill'];
 let fitMode = 'fit';
 try { fitMode = localStorage.getItem('jerkwadFit') || 'fit'; } catch (e) {}
-function applyFit() { document.body.classList.toggle('fill', fitMode === 'fill'); }
+if (!FIT_MODES.includes(fitMode)) fitMode = 'fit';
+function applyFit() {
+  document.body.classList.toggle('wide', fitMode === 'wide');
+  document.body.classList.toggle('fill', fitMode === 'fill');
+}
 applyFit();
 
-// Hide the boot screen the moment the canvas starts rendering.
-const bootHider = setInterval(() => {
+// The engine draws a 4:3 picture centred in a surface shaped like the window
+// was when it booted. Publish surface / picture on each axis so the CSS can
+// size the canvas by the picture and let #stage crop the bars.
+//   A fresh canvas is 300x150; the first time it is anything else the engine
+// has made its surface (and the boot screen can go). It is polled rather
+// than read once in case a browser's engine build does resize it later.
+let surfW = 0, surfH = 0;
+function syncSurface() {
   const c = Module.canvas;
-  if (c.width > 64) { bootEl.classList.add('hidden'); clearInterval(bootHider); }
-}, 500);
+  if (!c || (c.width === 300 && c.height === 150)) return;
+  if (c.width === surfW && c.height === surfH) return;
+  surfW = c.width; surfH = c.height;
+  const picW = Math.min(surfW, surfH * 4 / 3), picH = Math.min(surfH, surfW * 3 / 4);
+  document.documentElement.style.setProperty('--bx', (surfW / picW).toFixed(5));
+  document.documentElement.style.setProperty('--by', (surfH / picH).toFixed(5));
+  bootEl.classList.add('hidden');
+}
+setInterval(syncSurface, 250);
 
 // Build the final argument list, then inject the engine script.
 (async function boot() {
@@ -677,21 +716,29 @@ document.getElementById('btn-wpn').addEventListener('click', () => {
 });
 document.getElementById('btn-fs').addEventListener('click', () => {
   const el = document.documentElement;
-  if (document.fullscreenElement) document.exitFullscreen();
-  else {
+  const req = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  } else if (req) {
     // No orientation lock: portrait is playable now, and forcing landscape
     // took the choice away from the player.
-    const p = (el.requestFullscreen || el.webkitRequestFullscreen || function(){}).call(el);
+    const p = req.call(el);
     if (p && p.then) p.catch(() => {});
+  } else {
+    // iPhone Safari has no fullscreen API for pages at all. Say what works
+    // instead of a button that does nothing.
+    const h = document.getElementById('hint');
+    h.textContent = 'Full screen on iPhone: Share → Add to Home Screen, then open it from there.';
+    setTimeout(() => { if (h.textContent.startsWith('Full screen on iPhone')) h.textContent = ''; }, 8000);
   }
 });
-// FIT keeps the picture's real proportions (default); FILL stretches it edge
-// to edge. Both are just an object-fit swap via the body.fill class.
+// FIT keeps the picture's real proportions (default); WIDE is 16:10; FILL
+// stretches it edge to edge. All three are body classes — see the CSS.
 const fitBtn = document.getElementById('btn-fit');
-function paintFitBtn() { fitBtn.textContent = fitMode === 'fit' ? 'FIT' : 'FILL'; }
+function paintFitBtn() { fitBtn.textContent = fitMode.toUpperCase(); }
 paintFitBtn();
 fitBtn.addEventListener('click', () => {
-  fitMode = fitMode === 'fit' ? 'fill' : 'fit';
+  fitMode = FIT_MODES[(FIT_MODES.indexOf(fitMode) + 1) % FIT_MODES.length];
   try { localStorage.setItem('jerkwadFit', fitMode); } catch (e) {}
   paintFitBtn();
   applyFit();

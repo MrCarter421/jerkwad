@@ -3,17 +3,23 @@
 // play/index.html layout + audio wiring test.
 //
 // Loads the real player page at real phone viewports with touch emulation
-// (so `pointer: coarse` matches) and measures the ACTUAL canvas box against
-// the visible viewport. A stub engine stands in for the 30 MB WASM boot and
-// mimics the one behaviour that matters here: SDL rewriting the canvas's
-// inline width/height/backing store, which the page has to survive.
+// and measures where the PICTURE lands on the screen. A stub engine stands in
+// for the 30 MB WASM boot and mimics what the real one was measured to do
+// (scripts: boot it in an emulated phone and read canvas.width/height):
+//   - at start it makes ONE surface the size of the window x devicePixelRatio
+//   - it draws the 4:3 picture centred inside that surface, bars either side
+//   - it never resizes the surface again, whatever the screen does later
 //
-// Asserts, per viewport:
-//   - nothing full-screen covers the game (the old rotate-hint blocked
-//     portrait play entirely)
-//   - the canvas box fills the visible viewport (not a tiny letterbox)
-//   - FIT = object-fit: contain (browser-guaranteed no distortion),
-//     FILL = object-fit: fill (edge-to-edge stretch)
+// The earlier stub used a fixed 640x400 surface. The real engine never does
+// that, so the test passed for three builds while a phone that was rotated
+// after loading showed a postage stamp (FIT) or a smear (FILL). The stub now
+// behaves like the engine and every viewport is ALSO rotated after boot.
+//
+// Asserts, per viewport, before and after rotating:
+//   - nothing full-screen covers the game
+//   - FIT: the picture is 4:3 and is the largest 4:3 rectangle that fits
+//   - landscape WIDE: FIT's height, up to 16:10 wide; FILL: the whole screen
+//   - portrait: WIDE / FILL leave the picture alone
 //   - the canvas survives SDL rewriting its inline styles
 //   - an AudioContext exists before the engine loads and SDL adopts it
 //   - the resume handler is persistent, not emscripten's one-shot listenOnce
@@ -67,7 +73,10 @@ const STUB_ENGINE = `
     Module.removeRunDependency = function () {};
     window.FS = { createDataFile: function () {} };
     var c = Module.canvas;
-    c.width = 640; c.height = 400;                 // backing store
+    // The real engine: one surface, window-sized, at boot. Never again.
+    var dpr = window.devicePixelRatio || 1;
+    c.width = Math.round(window.innerWidth * dpr);
+    c.height = Math.round(window.innerHeight * dpr);
     try { (Module.preRun || []).forEach(function (f) { f(); }); } catch (e) {
       window.__stubError = String(e && e.message || e);
     }
@@ -136,11 +145,14 @@ const near = (a, b, tol) => Math.abs(a - b) <= tol;
     await page.goto(`http://localhost:${PORT}/play/`, { waitUntil: 'networkidle2' });
     await new Promise(r => setTimeout(r, 900));
 
-    const m = await page.evaluate(() => {
+    // Where the picture is on screen: the engine centres a 4:3 picture in
+    // its surface, and the canvas box maps the surface onto the page.
+    const measure = () => page.evaluate(() => {
       const c = document.getElementById('canvas');
       const r = c.getBoundingClientRect();
-      // Anything covering the middle of the screen blocks play. Walk up from
-      // the centre point and find the topmost full-screen opaque element.
+      const W = c.width, H = c.height, pw = Math.min(W, H * 4 / 3), ph = Math.min(H, W * 3 / 4);
+      const sx = r.width / W, sy = r.height / H;
+      const pic = { x: r.left + (W - pw) / 2 * sx, y: r.top + (H - ph) / 2 * sy, w: pw * sx, h: ph * sy };
       const cx = window.innerWidth / 2, cy = window.innerHeight / 2;
       const top = document.elementFromPoint(cx, cy);
       const blockers = [...document.querySelectorAll('body *')].filter(el => {
@@ -148,58 +160,75 @@ const near = (a, b, tol) => Math.abs(a - b) <= tol;
         return s.display !== 'none' && s.visibility !== 'hidden' &&
           +s.opacity > 0.05 && s.pointerEvents !== 'none' &&
           b.width >= window.innerWidth * 0.9 && b.height >= window.innerHeight * 0.9 &&
-          !['CANVAS', 'DIV#stage'].includes(el.tagName) && el.id !== 'stage';
+          el.tagName !== 'CANVAS' && el.id !== 'stage';
       }).map(el => el.tagName + (el.id ? '#' + el.id : ''));
       return {
-        cw: r.width, ch: r.height, cx: r.x, cy: r.y,
-        vw: window.innerWidth, vh: window.innerHeight,
+        pic, vw: window.innerWidth, vh: window.innerHeight,
+        surface: W + 'x' + H,
         topAtCentre: top ? top.tagName + (top.id ? '#' + top.id : '') : null,
         blockers,
-        backingW: c.width, backingH: c.height,
-        objectFit: getComputedStyle(c).objectFit,
-        bodyFill: document.body.classList.contains('fill'),
         sdlRewrote: !!window.__sdlRewroteCanvas,
         stubError: window.__stubError || null,
         hasAudioCtx: !!(window.Module && Module.SDL2 && Module.SDL2.audioContext),
         audioState: (window.Module && Module.SDL2 && Module.SDL2.audioContext)
           ? Module.SDL2.audioContext.state : null,
-        fitLabel: (document.getElementById('btn-fit') || {}).textContent,
+        label: (document.getElementById('btn-fit') || {}).textContent,
       };
     });
+    // The picture should be the largest rectangle of `aspect` in the
+    // viewport, centred. `aspect` null = the whole viewport (FILL).
+    // 'wide' = FIT's height, stretched to at most 16:10 (never smaller than FIT).
+    const expectPicture = (m, aspect, label) => {
+      const ew = aspect === 'wide' ? Math.min(m.vw, m.vh * 1.6) : aspect ? Math.min(m.vw, m.vh * aspect) : m.vw;
+      const eh = aspect === 'wide' ? Math.min(m.vh, m.vw * 0.75) : aspect ? Math.min(m.vh, m.vw / aspect) : m.vh;
+      const p = m.pic;
+      const okSize = near(p.w, ew, 2) && near(p.h, eh, 2);
+      const okPos = near(p.x, (m.vw - ew) / 2, 2) && near(p.y, (m.vh - eh) / 2, 2);
+      report(okSize && okPos, label,
+        `picture ${Math.round(p.w)}x${Math.round(p.h)} @${Math.round(p.x)},${Math.round(p.y)}` +
+        ` want ${Math.round(ew)}x${Math.round(eh)}  (screen ${m.vw}x${m.vh}, surface ${m.surface})`);
+    };
+    const clickMode = async () => {
+      try { await page.click('#btn-fit'); await new Promise(r => setTimeout(r, 300)); return true; }
+      catch (e) { return false; }
+    };
 
+    let m = await measure();
     report(m.blockers.length === 0, 'no full-screen overlay blocking the game',
       m.blockers.length ? 'blocked by ' + m.blockers.join(', ') : 'centre shows ' + m.topAtCentre);
     report(m.sdlRewrote && !m.stubError, 'stub engine ran and rewrote the canvas inline size',
       m.stubError ? 'stub threw: ' + m.stubError : '');
-    // The canvas box fills the visible viewport on both axes; object-fit does
-    // the aspect work, so the ELEMENT should be viewport-sized, not tiny.
-    report(near(m.cw, m.vw, 2) && near(m.ch, m.vh, 2), 'canvas fills the visible viewport',
-      `${Math.round(m.cw)}x${Math.round(m.ch)} vs ${m.vw}x${m.vh}`);
-    // FIT = object-fit: contain -> the browser guarantees no distortion,
-    // whatever resolution the engine chose. This is the property that was
-    // broken before (the old code stretched with object-fit: fill).
-    report(m.objectFit === 'contain' && !m.bodyFill,
-      'FIT uses object-fit: contain (no distortion, largest undistorted size)',
-      'object-fit=' + m.objectFit);
     report(m.hasAudioCtx, 'AudioContext handed to SDL before engine load',
       'state=' + m.audioState);
+    expectPicture(m, DOOM_ASPECT, 'FIT: the picture is the largest 4:3 that fits');
 
-    // FILL toggles to object-fit: fill (edge to edge). Tolerate the button
-    // being absent so the negative control still produces a full report.
-    let f = null;
-    try {
-      await page.click('#btn-fit');
-      await new Promise(r => setTimeout(r, 300));
-      f = await page.evaluate(() => {
-        const c = document.getElementById('canvas');
-        return { fit: getComputedStyle(c).objectFit,
-          label: document.getElementById('btn-fit').textContent,
-          bodyFill: document.body.classList.contains('fill') };
-      });
-    } catch (e) { f = null; }
-    report(!!f && f.fit === 'fill' && f.label === 'FILL' && f.bodyFill,
-      'FILL toggles to object-fit: fill (edge to edge)',
-      f ? 'object-fit=' + f.fit + ' label=' + f.label : 'no FIT/FILL control on the page');
+    // Turn the phone AFTER the engine has made its surface. This is the case
+    // that was broken: the surface keeps its boot-time shape for good.
+    await page.setViewport({ width: vp.height, height: vp.width, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await new Promise(r => setTimeout(r, 500));
+    m = await measure();
+    expectPicture(m, DOOM_ASPECT, 'FIT after rotating: still the largest 4:3 that fits');
+
+    // The other modes, in whichever orientation is landscape, then check
+    // that portrait ignores them.
+    const landscapeNow = m.vw > m.vh;
+    if (!landscapeNow) {
+      await page.setViewport({ width: vp.width, height: vp.height, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+      await new Promise(r => setTimeout(r, 500));
+    }
+    const hasBtn = await clickMode();
+    m = await measure();
+    report(hasBtn && m.label === 'WIDE', 'mode button cycles FIT -> WIDE', 'label=' + m.label);
+    expectPicture(m, 'wide', 'WIDE (landscape): full height, up to 16:10 wide');
+    await clickMode();
+    m = await measure();
+    report(m.label === 'FILL', 'mode button cycles WIDE -> FILL', 'label=' + m.label);
+    expectPicture(m, null, 'FILL (landscape): edge to edge');
+    await page.setViewport({ width: Math.min(vp.width, vp.height), height: Math.max(vp.width, vp.height),
+      isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    await new Promise(r => setTimeout(r, 500));
+    m = await measure();
+    expectPicture(m, DOOM_ASPECT, 'FILL in portrait: the picture is left 4:3');
 
     await page.close();
     await ctx.close();

@@ -81,22 +81,39 @@ Note the arena's **Players dropdown defaults to 2**, so pressing PLAY without
 changing it starts a two-player netgame that waits for someone else. The
 waiting screen always offers **PLAY SOLO INSTEAD** for exactly that case.
 
-**Sizing (build P9).** The canvas box fills the visible viewport (`100dvw`
-x `100dvh`, which track the area under the mobile browser chrome), and CSS
-`object-fit` does the aspect work:
+**Sizing (build P13).** What the engine really does, measured by booting the
+real WASM build in an emulated phone: at start it makes ONE drawing surface
+the size of the browser window (x devicePixelRatio), draws the 4:3 picture
+centred inside it with bars either side, and never resizes it again — not on
+rotation, not when the address bar hides, not on FULLSCREEN.
 
-- **FIT** (default) = `object-fit: contain` — the browser letterboxes the
-  engine's framebuffer at the largest UNDISTORTED size. The browser reads the
-  canvas backing store as the intrinsic aspect, so this is correct no matter
-  what resolution the engine picked.
-- **FILL** = `object-fit: fill` — stretched edge to edge for anyone who
-  prefers no black bars over correct proportions. Persisted in localStorage.
+So the layout is about the PICTURE, not the surface. A 250 ms poll reads
+`canvas.width/height` and publishes surface / picture per axis as CSS
+variables (`--bx`, `--by`); the stylesheet sizes the canvas so the picture
+alone lands on the target rectangle and `#stage` crops the bars. Everything
+after that measurement is CSS, so rotation and resize re-fit by themselves.
 
-Build P8 tried to compute the pixel size in JS from `canvas.width/height`, but
-the engine sets the backing store to a FIXED Doom resolution independent of the
-screen, so that math produced a tiny box on real phones. Letting `object-fit`
-read the backing store removes the guesswork entirely — there is no JS layout
-code left to get wrong.
+- **FIT** (default) — the largest 4:3 rectangle in the visible viewport.
+- **WIDE** — landscape only: FIT's height, up to 16:10 wide (20% wider than
+  4:3; Doom's 320x200 with square pixels). Never smaller than FIT.
+- **FILL** — landscape only: edge to edge, proportions be damned.
+
+The mode button cycles the three and the choice persists in localStorage.
+In portrait WIDE/FILL do nothing: the picture is already screen-wide.
+
+History, because it took three tries. P8 computed the size in JS from the
+surface and got a tiny box. P9 made the canvas the whole viewport and let
+`object-fit` handle aspect, on the belief that the surface was a fixed Doom
+resolution — it is not; it is window-shaped, so a phone loaded in portrait
+and then rotated showed a portrait surface squeezed into a landscape screen:
+a postage stamp on FIT (844x135 of an 844x390 screen), a smear on FILL. The
+test passed throughout because its stub engine used a fixed 640x400 surface.
+`scripts/check-player-layout.js` now stubs what the engine actually does and
+rotates every viewport after boot; `PLAY_PAGE=<old page>` is the negative
+control.
+
+iPhone Safari has no fullscreen API for pages; the FULLSCREEN button says so
+and points at Add to Home Screen, which does give a chromeless window.
 
 **Audio** is initialised before the engine loads: the page creates the
 AudioContext itself and hands it to SDL (the glue adopts it via

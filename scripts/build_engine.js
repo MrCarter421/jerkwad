@@ -20,6 +20,7 @@ window.JerkwadEngine = {
   etherBuildLevel, dirPlaceThings, dirProbe, dirWalk, dirKeyProgress, directorText,
   DIR_MONSTERS, DIR_AMMO, DIR_WEAPONS, KEY_DOORS,
   buildSectorLoops, sectorAt, SHORT_TEX_H,
+  fusedFeatureFate, roomOutline, FUSE_RING, FUSE_ISLAND,
   // optional surface — present from V0.57 on
   ENGINE_LIMITS: (typeof ENGINE_LIMITS !== 'undefined') ? ENGINE_LIMITS : null,
   measureBudget: (typeof measureBudget !== 'undefined') ? measureBudget : null,

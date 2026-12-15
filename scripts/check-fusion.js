@@ -51,7 +51,12 @@ function arrangements(preset) {
   out.push(['deep', plain(hx, 0)]);
   // itself, a third of its width overlapped
   out.push(['itself', { ...preset, id: 'twin', cx: sn(2 * hx * 0.67), cy: 0 }]);
-  return out.map(([name, other, apart]) => ({ name, other, half, apart: !!apart }));
+  // shallow: 64 of overlap. A centre feature has to SURVIVE this — it is
+  // 96 in from the wall, the seam stops 32 short of it.
+  if (E.FUSE_RING && E.FUSE_RING.has(preset.feature) && preset.type === 'square') {
+    out.push(['shallow', plain(hx + 256 - 64, 0), false, true]);
+  }
+  return out.map(([name, other, apart, keeps]) => ({ name, other, half, apart: !!apart, keeps: !!keeps }));
 }
 
 function inspect(preset, arr, seed) {
@@ -127,6 +132,21 @@ function inspect(preset, arr, seed) {
 
   const vl = G.voidLines(map);
   if (vl.length) problems.push(`${vl.length} mislabelled wall(s) (first near ${vl[0].x},${vl[0].y})`);
+
+  if (arr.keeps) {
+    // The ring must be IN the map: a two-sided line along the first edge of
+    // the outline the engine says it kept.
+    const fate = E.fusedFeatureFate(main, [E.roomOutline(other)]);
+    if (fate.keep !== 'ring') problems.push('a 64-unit overlap cost the room its centre feature (' + fate.keep + ')');
+    else {
+      const ring = E.roomOutline(main, fate.inset), a = ring[0], b = ring[1];
+      const on = (p) => Math.abs((p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)) < 1 &&
+        p.x >= Math.min(a.x, b.x) - 1 && p.x <= Math.max(a.x, b.x) + 1 && p.y >= Math.min(a.y, b.y) - 1 && p.y <= Math.max(a.y, b.y) + 1;
+      const found = map.linedefs.some(l => l.back !== -1 && on(V.get(l.v1)) && on(V.get(l.v2)) &&
+        sd.get(l.front).sector !== sd.get(l.back).sector);
+      if (!found) problems.push('the centre feature was promised but is not in the map');
+    }
+  }
 
   // walk graph
   const liftTags = new Set(map.linedefs.filter(l => LIFTS.has(l.special) && l.tag).map(l => l.tag));

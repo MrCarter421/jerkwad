@@ -1158,6 +1158,9 @@ function _generateDungeonOnce(opts) {
   const TRIM_W = 16;       // perimeter trim ring width
   const DOOR_THICK = 16;   // depth of the door body sector at each corridor end
   const INNER_INSET = 96;  // inner-feature inset from trim's inner edge
+  // A fused room that keeps its centre feature may have had to pull it in
+  // further than this to stay clear of the seam (see 5b).
+  const featInset = (r) => r._featInset || INNER_INSET;
 
   // -------- polygon helpers --------
   function squarePoly(cx, cy, w, h) {
@@ -1464,9 +1467,9 @@ function _generateDungeonOnce(opts) {
       const bi = roomBBox(rooms[i]);
       let pi = null;
       for (let j = i + 1; j < rooms.length; j++) {
-        if (!bboxOverlap(bi, roomBBox(rooms[j]), -FUSE_WALK_DEPTH)) continue;
+        if (!bboxOverlap(bi, roomBBox(rooms[j]), 0)) continue;
         if (!pi) pi = roomPoly(rooms[i]);
-        if (convexOverlapDepth(pi, roomPoly(rooms[j])) >= FUSE_WALK_DEPTH) join(i, j);
+        if (convexOverlapIsWalkable(pi, roomPoly(rooms[j]))) join(i, j);
       }
     }
     for (const pair of unlinked) {
@@ -1928,10 +1931,10 @@ function _generateDungeonOnce(opts) {
     // Terrain/cover ISLAND features survive fusion — their sunken channels/
     // basins/terraces and pillar cover get rasterized into the fusion grid
     // below, so a fused canal still has its waterway, a fused plaza its
-    // basin, a fused depot its crates, etc. Concentric/shell features
-    // (centre daises, oculus shafts, trim rings, buildings) still need a
-    // clean convex room, so those are stripped to 'none'.
-    const ISLAND_FUSE = new Set(['canal', 'plaza', 'depot', 'bunker', 'courtyard', 'cityblock', 'custom']);
+    // basin, a fused depot its crates, etc. CENTRE features (a dais, a pool,
+    // an oculus) survive when the seam leaves them alone: they keep their
+    // exact unfused shape, standing in a stretch of this room's own floor
+    // that the grid draws no lines across. Trim rings never survive.
     for (const g of fusedGroups) {
       // Equalize FLOOR only — so the player walks between fused rooms with
       // no step. Preserve each room's own height (so kept island features
@@ -1944,7 +1947,11 @@ function _generateDungeonOnce(opts) {
         rm.floorH = fh;
         rm.ceilH = fh + Math.max(128, gap);
         rm.trimLayers = 0;  // concentric rings don't fit a fused shape
-        if (!ISLAND_FUSE.has(rm.feature)) rm.feature = 'none';
+        // What survives: see fusedFeatureFate(). Only LATER rooms of the
+        // group take cells from this one.
+        const fate = fusedFeatureFate(rm, [...g].filter(j => j > idx).map(j => roomPoly(rooms[j])));
+        if (fate.keep === 'ring') { rm._featInset = fate.inset; rm._keepRing = true; }
+        else if (fate.keep !== 'island') rm.feature = 'none';
         rm._fused = true;
         // Pillars AND island terrain are kept — they get rasterized into the
         // fusion grid below, so fused rooms still have cover / waterways.
@@ -2014,7 +2021,7 @@ function _generateDungeonOnce(opts) {
     }
     // Skip the centre feature if it wouldn't fit inside the innermost trim
     // (negative-size polygon = inverted winding = broken topology).
-    const featureMinSize = 2 * (TRIM_W * r.trimLayers + INNER_INSET) + 64;
+    const featureMinSize = 2 * (TRIM_W * r.trimLayers + featInset(r)) + 64;
     if (minDim < featureMinSize) r.feature = 'none';
     // Centre feature, sits inside the deepest (lowest) trim layer.
     const deepestFloor = r.floorH - r.trimLayers * 8;
@@ -3050,7 +3057,7 @@ function _generateDungeonOnce(opts) {
       // lift platform, ziggurat stairs) whose own structures fill the floor.
       const longAxisX = r.w >= r.h;
       const off = Math.floor((longAxisX ? r.w : r.h) * 0.32 / 32) * 32;
-      const innerRadius = TRIM_W * r.trimLayers + INNER_INSET;
+      const innerRadius = TRIM_W * r.trimLayers + featInset(r);
       if (off - 48 > innerRadius + 64) {
         const dx = longAxisX ? off : 0;
         const dy = longAxisX ? 0 : off;
@@ -3206,7 +3213,7 @@ function _generateDungeonOnce(opts) {
   const roomRegionOf = (room) => {
     const layerIds = [room.outerId, ...room.trimIds];
     const featRing = (room.feature !== 'none' && room.featureId)
-      ? roomPoly(room, TRIM_W * room.trimLayers + INNER_INSET) : null;
+      ? roomPoly(room, TRIM_W * room.trimLayers + featInset(room)) : null;
     const featPoly = featRing && featRing.length >= 3 ? featRing : null;
     const bandPolys = layerIds.map((id, i) => roomPoly(room, TRIM_W * i));
     return (x, y) => {
@@ -3286,6 +3293,17 @@ function _generateDungeonOnce(opts) {
     // grid floor, which the grid draws no lines across. Without this a fused
     // cluster that no corridor could reach had no rescue at all.
     if (r.feature === 'ziggurat') return null;
+    // Floor only ever gets taken, never given back, so a room that could not
+    // fit a pad once never will. (The guarantee asks about every pair of
+    // rooms across two groups; without this a crowded level re-scanned the
+    // same full rooms thousands of times.)
+    if (padless.has(r)) return null;
+    const found = placePadScan(r, towardX, towardY);
+    if (!found) padless.add(r);
+    return found;
+  };
+  const padless = new Set();
+  const placePadScan = (r, towardX, towardY) => {
     // 64 x 64, the size of the GATE flat. Flats are pinned to the 64-unit
     // world grid, so a pad that fills one grid cell shows the whole gate
     // exactly once; anything else shows it sliced. Try those cells first,
@@ -3298,7 +3316,10 @@ function _generateDungeonOnce(opts) {
       const g = fusedGroups.find(q => q.has(ri));
       const later = g ? [...g].filter(j => j > ri).map(j => roomPoly(rooms[j])) : [];
       const mine = roomPoly(r);
-      regionOf = (x, y) => (pointInPolygon(x, y, mine) && !later.some(q => pointInPolygon(x, y, q))) ? r.outerId : null;
+      // ...and a kept centre feature is its own region: on it or off it,
+      // never across its ring.
+      const base = regionOf;
+      regionOf = (x, y) => (pointInPolygon(x, y, mine) && !later.some(q => pointInPolygon(x, y, q))) ? base(x, y) : null;
     }
     const bb = roomBBox(r, 24 + half + TRIM_W * (r.trimLayers || 0));
     if (bb.maxX < bb.minX || bb.maxY < bb.minY) return null;
@@ -3359,12 +3380,12 @@ function _generateDungeonOnce(opts) {
         const bi = roomBBox(rooms[i]), bj = roomBBox(rooms[j]);
         const ox = Math.min(bi.maxX, bj.maxX) - Math.max(bi.minX, bj.minX);
         const oy = Math.min(bi.maxY, bj.maxY) - Math.max(bi.minY, bj.minY);
-        if (ox < FUSE_WALK_DEPTH || oy < FUSE_WALK_DEPTH) continue;   // graze, not a join
+        if (ox <= 0 || oy <= 0) continue;
         // The OUTLINES have to overlap, not the boxes round them: a square
         // in the cut-off corner of an octagon overlaps its box by a hundred
         // units and does not touch it. Counting that as joined is what left
         // a fused cluster with no way in.
-        if (convexOverlapDepth(roomPoly(rooms[i]), roomPoly(rooms[j])) < FUSE_WALK_DEPTH) continue;
+        if (!convexOverlapIsWalkable(roomPoly(rooms[i]), roomPoly(rooms[j]))) continue;
         if (Math.abs(rooms[i].floorH - rooms[j].floorH) > MAX_STEP) continue;
         union(i, j);
       }
@@ -3903,8 +3924,8 @@ function _generateDungeonOnce(opts) {
     }
     // Non-fused rooms emit their centre feature + smooth octagon pillars.
     // Fused rooms get their pillars rasterized into the grid pass instead.
-    if (!room._fused && room.feature !== 'none' && room.featureId) {
-      const ringPoly = roomPoly(room, TRIM_W * room.trimLayers + INNER_INSET);
+    if ((!room._fused || room._keepRing) && room.feature !== 'none' && room.featureId) {
+      const ringPoly = roomPoly(room, TRIM_W * room.trimLayers + featInset(room));
       if (ringPoly.length >= 3) {
         const innerMost = layerIds[layerIds.length - 1];
         for (let j = 0; j < ringPoly.length; j++) {
@@ -3913,12 +3934,28 @@ function _generateDungeonOnce(opts) {
         }
       }
     }
-    if (!room._fused && room.pillars && room.pillars.length) {
+    if ((!room._fused || room._keepRing) && room.pillars && room.pillars.length) {
       const regionOf = roomRegionOf(room);
       for (let k = 0; k < room.pillars.length; k++) {
         const p = room.pillars[k];
         const pillarSecId = room.pillarSecIds[k];
         const pillarPoly = octagonPoly(p.cx, p.cy, p.radius);
+        if (room._fused) {
+          // A fused room that kept its centre feature: columns standing
+          // wholly ON the feature are drawn here, exactly; the rest go to
+          // the grid — unless they are so close to the ring that a grid
+          // block would cut it, in which case they are left out.
+          const onFeat = (rad) => regionOf(p.cx, p.cy) === room.featureId &&
+            octagonPoly(p.cx, p.cy, rad).every(q => regionOf(q.x, q.y) === room.featureId);
+          if (!room.featureId || !onFeat(p.radius + 2) ||
+              (p.enclosingId && p.enclosingId !== room.featureId)) {
+            const near = room.featureId && (regionOf(p.cx, p.cy) === room.featureId ||
+              octagonPoly(p.cx, p.cy, p.radius + 44).some(q => regionOf(q.x, q.y) === room.featureId));
+            if (near) p._skipped = true;
+            continue;
+          }
+          p._precise = true;
+        }
         // Optional explicit face texture (e.g. crate blocks); otherwise the
         // resolve pass picks a step/wall texture from the height delta.
         const props = p.tex ? { frontSide: { lower: p.tex } } : {};
@@ -4393,6 +4430,26 @@ function _generateDungeonOnce(opts) {
     for (const idx of groupArr) {
       const room = rooms[idx];
       if (!room.terrains || !room.terrains.length) continue;
+      // A room with a DEEP pit keeps its terrain whole or not at all. A pit
+      // deeper than a step is only safe because of the stair built into it;
+      // if another room has taken some of those cells, what is left can be a
+      // moat with no way out. A shallow channel can lose a corner to the seam
+      // and nobody is hurt, so those are still drawn as far as they reach.
+      const deep = room.terrains.some(t => { const ts = secOf(t.secId); return ts && room.floorH - ts.floorH > MAX_STEP; });
+      if (deep) {
+        let whole = true;
+        for (const t of room.terrains) {
+          for (let gy = 0; gy < H && whole; gy++) {
+            for (let gx = 0; gx < W && whole; gx++) {
+              const cx = minX + (gx + 0.5) * CELL, cy = minY + (gy + 0.5) * CELL;
+              if (Math.abs(cx - t.cx) < t.hw + CELL && Math.abs(cy - t.cy) < t.hh + CELL &&
+                  cellSec[gy * W + gx] !== room.outerId) whole = false;
+            }
+          }
+          if (!whole) break;
+        }
+        if (!whole) { room._terrainDropped = true; continue; }
+      }
       for (const t of room.terrains) {
         // A nested terrain (an escape step inside its pit) may repaint
         // cells its containing terrain already claimed.
@@ -4481,6 +4538,7 @@ function _generateDungeonOnce(opts) {
       if (!room.pillars || !room.pillars.length) continue;
       for (let k = 0; k < room.pillars.length; k++) {
         const p = room.pillars[k];
+        if (p._precise || p._skipped) continue;   // drawn exactly, or dropped
         const psec = room.pillarSecIds[k];
         const r2 = (p.radius + 4) * (p.radius + 4);
         for (let gy = 0; gy < H; gy++) {
@@ -5230,7 +5288,7 @@ function _generateDungeonOnce(opts) {
     // ring so they don't clip walls or block centre platforms.
     const dec = DECORATIONS[r.feature];
     if (dec) {
-      const innerR = (TRIM_W * r.trimLayers + INNER_INSET);
+      const innerR = (TRIM_W * r.trimLayers + featInset(r));
       const outerR = r.type === 'octagon' ? r.r * 0.7
                   : r.type === 'hexagon' ? r.r * 0.7
                   : Math.min(r.w, r.h) / 2 - 48;
@@ -5594,12 +5652,89 @@ function pointInPolygon(px, py, pts) {
 // How far two CONVEX polygons reach into each other (separating-axis test):
 // 0 when they are apart or only touch, otherwise the shortest distance one
 // would have to move to pull them apart. Every room outline is convex.
+// ---- What a room keeps when it is fused -----------------------------------
+// One answer, asked by the build (which acts on it) and by the editor (which
+// shows it while you drag), so the preview cannot promise what the build
+// will not do.
+//   island  terrain / cover / buildings: drawn on the fusion grid as far as
+//           this room's own floor reaches
+//   ring    a centre feature (dais, pool, oculus): kept as its exact shape,
+//           pulled in to `inset` if the seam would otherwise touch it
+//   lost    the seam reaches too far in; the room becomes plain floor
+//   plain   nothing to keep
+const FUSE_ISLAND = new Set(['canal', 'plaza', 'depot', 'bunker', 'courtyard', 'cityblock', 'custom',
+  'chasm', 'amphitheater', 'crossfire', 'keep', 'catacombs', 'library', 'colonnade', 'cathedral']);
+const FUSE_RING = new Set(['platform', 'sky', 'pit', 'altar', 'pool', 'crypt', 'lake', 'reactor',
+  'gallery', 'liminal', 'garden', 'throne', 'mausoleum', 'foundry', 'observatory', 'sewer']);
+const FUSE_RING_INSET = 96;     // the generator's INNER_INSET
+// A room's outline, optionally pulled in by `shrink` measured square to its
+// walls. Identical to the generator's roomPoly().
+function roomOutline(room, shrink = 0) {
+  const ring = (n, a0, r) => {
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const a = (a0 + (360 / n) * i) * Math.PI / 180;
+      out.push({ x: Math.round(room.cx + Math.cos(a) * r), y: Math.round(room.cy + Math.sin(a) * r) });
+    }
+    return out;
+  };
+  if (room.type === 'octagon') return ring(8, 22.5, room.r - shrink / Math.cos(Math.PI / 8));
+  if (room.type === 'hexagon') return ring(6, 0, room.r - shrink / Math.cos(Math.PI / 6));
+  const hw = room.w / 2 - shrink, hh = room.h / 2 - shrink;
+  return [{ x: room.cx - hw, y: room.cy - hh }, { x: room.cx + hw, y: room.cy - hh },
+          { x: room.cx + hw, y: room.cy + hh }, { x: room.cx - hw, y: room.cy + hh }];
+}
+// laterPolys: outlines of the rooms of the same fused group placed AFTER this
+// one — those are the ones that take cells from it.
+function fusedFeatureFate(room, laterPolys) {
+  const f = room.feature;
+  if (!f || f === 'none') return { keep: 'plain' };
+  if (FUSE_ISLAND.has(f)) return { keep: 'island' };
+  if (!FUSE_RING.has(f)) return { keep: 'lost' };
+  const minDim = room.type === 'octagon' ? room.r * 2 * 0.924
+               : room.type === 'hexagon' ? room.r * 2 * 0.866 : Math.min(room.w, room.h);
+  // The ring, and a cell of clearance round it, must miss every later room.
+  // If it does not at its usual size, pull it in a cell at a time; give up
+  // when what would be left is too small to read as anything.
+  for (let K = FUSE_RING_INSET; minDim - 2 * K >= 128; K += 32) {
+    const guard = roomOutline(room, K - 32);
+    if (laterPolys.every(q => convexOverlapDepth(guard, q) === 0)) return { keep: 'ring', inset: K };
+  }
+  return { keep: 'lost' };
+}
 // Two rooms fuse when their outlines overlap by at least this much. Anything
 // less is "touching" and is handled as a shared wall.
 const FUSE_MIN_DEPTH = 1;
 // ...and the fusion is trusted as a way THROUGH (no corridor needed between
-// the two) once the overlap is at least this deep: a comfortable doorway.
-const FUSE_WALK_DEPTH = 64;
+// the two) when the shared area is a real opening: at least FUSE_WALK_WIDE
+// across, and deep enough that the two rooms' grid cells are sure to meet.
+// It is the WIDTH of the overlap that makes a doorway, not its depth: a room
+// pushed 57 units into the flat side of an octagon shares a 300-unit opening.
+const FUSE_WALK_WIDE = 96, FUSE_WALK_THIN = 16;
+function convexOverlapIsWalkable(A, B) {
+  // Sutherland-Hodgman: clip A by each edge of B (both convex, either winding).
+  let area2 = 0;
+  for (let i = 0; i < B.length; i++) { const p = B[i], q = B[(i + 1) % B.length]; area2 += p.x * q.y - q.x * p.y; }
+  const sign = area2 >= 0 ? 1 : -1;
+  let out = A;
+  for (let i = 0; i < B.length && out.length; i++) {
+    const p = B[i], q = B[(i + 1) % B.length];
+    const side = (v) => sign * ((q.x - p.x) * (v.y - p.y) - (q.y - p.y) * (v.x - p.x));
+    const next = [];
+    for (let k = 0; k < out.length; k++) {
+      const a = out[k], b = out[(k + 1) % out.length];
+      const da = side(a), db = side(b);
+      if (da >= 0) next.push(a);
+      if ((da >= 0) !== (db >= 0)) { const t = da / (da - db); next.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }); }
+    }
+    out = next;
+  }
+  if (out.length < 3) return false;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const v of out) { if (v.x < x0) x0 = v.x; if (v.x > x1) x1 = v.x; if (v.y < y0) y0 = v.y; if (v.y > y1) y1 = v.y; }
+  const w = x1 - x0, h = y1 - y0;
+  return Math.max(w, h) >= FUSE_WALK_WIDE && Math.min(w, h) >= FUSE_WALK_THIN;
+}
 function convexOverlapDepth(A, B) {
   let depth = Infinity;
   for (const P of [A, B]) {
@@ -7049,6 +7184,14 @@ function computeShapeShifterFusion(rooms) {
   }
   const fusedIdx = new Set();
   for (const g of groups) for (const x of g) fusedIdx.add(x);
+  // What each fused room keeps — the same call the build makes.
+  const fate = new Map();
+  for (const g of groups) {
+    for (const idx of g) {
+      const later = [...g].filter(j => j > idx).map(j => roomOutline(rooms[j]));
+      fate.set(idx, fusedFeatureFate(rooms[idx], later));
+    }
+  }
   // For each group, rasterize to a 32-grid (same as engine) and collect
   // boundary edges.
   const CELL = 32;
@@ -7102,7 +7245,7 @@ function computeShapeShifterFusion(rooms) {
       }
     }
   }
-  return { fusedIdx, segments };
+  return { fusedIdx, segments, fate };
 }
 
 // Find all wall segments where two rooms touch — the engine will merge
@@ -8044,10 +8187,31 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
         ctx.setLineDash([]);
       }
       const c2 = worldToScreen(r.cx, r.cy);
+      // What this room keeps once fused: a centre feature that survives is
+      // drawn as the ring it will be built as (smaller, if the seam pushed
+      // it in); one that does not is said so, here, before BUILD.
+      const fate = fused ? fusion.fate.get(ri) : null;
+      if (fate && fate.keep === 'ring') {
+        const ring = roomOutline(r, fate.inset);
+        ctx.beginPath();
+        ring.forEach((q, i) => { const s2 = worldToScreen(q.x, q.y); if (i === 0) ctx.moveTo(s2.x, s2.y); else ctx.lineTo(s2.x, s2.y); });
+        ctx.closePath();
+        ctx.strokeStyle = COLORS.cyan; ctx.lineWidth = 1.5; ctx.setLineDash([2, 4]);
+        ctx.stroke(); ctx.setLineDash([]);
+      }
       ctx.fillStyle = COLORS.text;
       ctx.font = '12px ui-monospace, monospace';
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(r.label, c2.x, c2.y);
+      if (fate && fate.keep === 'lost') {
+        ctx.fillStyle = COLORS.danger;
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText('overlap too deep: built plain', c2.x, c2.y + 14);
+      } else if (fate && fate.keep === 'ring' && fate.inset > FUSE_RING_INSET) {
+        ctx.fillStyle = COLORS.textDim || COLORS.text;
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText('feature shrunk to fit', c2.x, c2.y + 14);
+      }
       // Resize handle for the selected room (PLACE mode only).
       if (selected && mode === 'place' && !previewMap) {
         const h = roomResizeHandle(r);

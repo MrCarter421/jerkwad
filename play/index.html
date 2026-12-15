@@ -79,11 +79,11 @@
   #dpad { left: calc(env(safe-area-inset-left) + 14px); bottom: calc(env(safe-area-inset-bottom) + 20px);
     width: 180px; height: 180px; }
   #dpad .u { left: 61px; top: 0; }  #dpad .d { left: 61px; bottom: 0; }
-  /* Middle row = STRAFE, top corners = TURN. */
-  #dpad .l { left: 0; top: 61px; font-size: 11px; }
-  #dpad .r { right: 0; top: 61px; font-size: 11px; }
-  #dpad .tl { left: 0; top: 0; }
-  #dpad .tr { right: 0; top: 0; }
+  /* Middle row = TURN, top corners = STRAFE (build P14: strafe above turn). */
+  #dpad .l { left: 0; top: 61px; }
+  #dpad .r { right: 0; top: 61px; }
+  #dpad .tl { left: 0; top: 0; font-size: 11px; }
+  #dpad .tr { right: 0; top: 0; font-size: 11px; }
   #acts { right: calc(env(safe-area-inset-right) + 14px); bottom: calc(env(safe-area-inset-bottom) + 20px);
     width: 190px; height: 200px; }
   #acts .fire { right: 0; bottom: 62px; width: 72px; height: 72px; color: #ff5c5c; border-color: rgba(255,92,92,0.55); }
@@ -108,7 +108,7 @@
   <h1>JERKWAD PLAYER</h1>
   <div class="bar"><div id="bootbar"></div></div>
   <div class="msg" id="bootmsg">loading engine…</div>
-  <div class="msg" style="opacity:0.5">player build P13</div>
+  <div class="msg" style="opacity:0.5">player build P14</div>
 </div>
 <div id="stage"><canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas></div>
 <div id="hint"></div>
@@ -123,12 +123,12 @@
 <div class="pad" id="dpad">
   <button class="u" data-key="38">▲</button>
   <button class="d" data-key="40">▼</button>
-  <!-- Strafe sits on the main left/right (the positions your thumb rests on);
-       turning moved up to the corners. -->
-  <button class="l" data-key="188">⟨STR</button>
-  <button class="r" data-key="190">STR⟩</button>
-  <button class="tl" data-key="37">◀</button>
-  <button class="tr" data-key="39">▶</button>
+  <!-- Turning sits on the main left/right (the positions your thumb rests on);
+       strafe is in the corners above it. -->
+  <button class="l" data-key="37">◀</button>
+  <button class="r" data-key="39">▶</button>
+  <button class="tl" data-key="188">⟨STR</button>
+  <button class="tr" data-key="190">STR⟩</button>
 </div>
 <div class="pad" id="acts">
   <button class="fire" data-key="17">FIRE</button>
@@ -628,8 +628,8 @@ function sendKey(type, keyCode) {
 // it reads them from its own config, which we can't edit from here. So instead
 // of rebinding the engine, translate WASD into the keys it already knows:
 //   W/S -> forward/back (same as up/down arrow)
-//   A/D -> strafe left/right (the modern convention, and it matches the touch
-//          pad, where the main left/right are strafe and the corners turn)
+//   A/D -> strafe left/right (the modern convention). On the touch pad the
+//          main left/right turn and the corners above them strafe.
 // Arrow keys keep working exactly as before, so both schemes are live at once.
 // ---------------------------------------------------------------------------
 const WASD = { KeyW: 38, KeyS: 40, KeyA: 188, KeyD: 190 };

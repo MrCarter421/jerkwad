@@ -373,6 +373,7 @@ actually exist* in the output.
     flicker, a Bright / Classic / Dark dial. See "The light plan".
   - *Player (build P13)*: the engine makes one drawing surface the size of the window
     at boot; the page crops the letterbox bars with `--bx/--by`. FIT / WIDE / FILL.
+    P14: touch pad has turn on the main left/right and strafe in the corners above.
   - *Validators*: `check-fusion.js`, `check-light.js`; `check-void.js` is a hard
     failure under `FUSE=` now; the deploy gate runs the overlapped path too.
 - V0.58: **the director — levels designed by the classic rules, on the built map.**

@@ -47,8 +47,9 @@ keys are passed through untouched, never duplicated or `preventDefault`ed.
 
 Touch (mobile), appearing automatically on touch devices:
 
-- **D-pad** — ▲/▼ forward/back, **strafe on the main left/right** (where your
-  thumb rests), **turn in the top corners**. This mirrors WASD.
+- **D-pad** — ▲/▼ forward/back, **turn on the main left/right** (◀ ▶, where
+  your thumb rests), **strafe in the corners above them** (⟨STR / STR⟩).
+  Build P14 swapped these two rows.
 - **FIRE / USE**, **WPN** cycles weapons, and **RUN** *latches* Doom's Shift
   key: tap once to run permanently, tap again to walk. Latching matters
   because a touchscreen has no spare thumb to hold Shift. The setting is

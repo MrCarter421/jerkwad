@@ -54,18 +54,16 @@ const mul = (a) => () => { a |= 0; a = (a + 0x6D2B79F5) | 0;
   let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const presets = E.SHAPESHIFTER_PRESETS;
-const arenaSrc = fs.readFileSync(path.join(ROOT, 'arena/index.html'), 'utf8');
-const arenaThings = eval('(' + arenaSrc.match(/function arenaThings\(lvl, rng, playerCount\) \{[\s\S]*?\n\}/)[0] + ')');
+const G = require('./lib/gen.js');
 
 const N = +(process.argv[2] || 25), ROOMS = +(process.argv[3] || 14);
 const badFlats = new Map(), badTex = new Map();
 for (let i = 0; i < N; i++) {
   const seed = 1 + i * 7919;
   const rng = mul(seed);
-  const lvl = E.etherGenerateLevel({ rng, presets, roomCount: ROOMS, enemyCount: 30,
-    difficulty: 'medium', fuseChance: 0 });
-  const things = arenaThings(lvl, rng, 4);
-  const map = E.generateShapeShifterMap(lvl.rooms, lvl.connections, things, { seed });
+  // Odd seeds are built as single-player levels so key doors, their trim
+  // and every director-placed thing go through the texture check too.
+  const { map } = G.arenaBuild(E, { seed, rng, presets, rooms: ROOMS, mode: i % 2 ? 'sp' : 'arena' });
   for (const s of map.sectors) {
     for (const f of [s.floorTex, s.ceilTex]) {
       if (!f || f === 'F_SKY1' || f === '-') continue;

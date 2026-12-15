@@ -19,13 +19,16 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
   (worst seed 93%). GENERATE shows the measured budget and PLAY is disabled if a level
   comes out over 100% — it would build and start, then lose collision at the far end.
 
-- **GENERATE** draws a 31-bit seed from `crypto.getRandomValues`, runs the
-  EtherWad generator (rooms slider → room count, enemies slider → monster
-  count; difficulty tier derives from enemy density), then layers the
-  multiplayer loadout on top: P1–P4 co-op starts at mutually-farthest
-  rooms, ≥4 deathmatch starts, shotgun/chaingun/rocket/plasma/chainsaw in
-  the biggest rooms with ammo flanking each, medikits, green + blue armor,
-  a backpack, and the Exit Pillar.
+- **GENERATE** draws a 31-bit seed from `crypto.getRandomValues` and makes one
+  call to the engine's `etherBuildLevel(..., mode: 'arena')` (rooms slider →
+  room count, enemies slider → monster count; difficulty tier derives from
+  enemy density). The director places everything on the built map by the
+  deathmatch rules in `.claude/skills/doom-level-design/SKILL.md`: P1–P4
+  together in the start room, **ten** deathmatch starts spread as far apart
+  as the level allows and kept empty, a shotgun within reach of every start,
+  the power weapons far from each other in defensible rooms with one box of
+  ammo each, small ammo along the routes, sparse health, armour and a single
+  soulsphere far apart, no backpacks, and the exit in the deepest room.
 - The page renders a classic **automap image** of the real generated
   geometry (bright walls, faint passable lines, color-coded things).
 - **Determinism is the multiplayer trick**: the whole pipeline is seeded,

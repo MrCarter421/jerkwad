@@ -205,17 +205,13 @@ module.exports = { loadEngine, mulberry32, analyze };
 if (require.main === module) {
   const E = loadEngine();
   const presets = E.SHAPESHIFTER_PRESETS.filter(p => p.feature !== 'terrain');
-  const arenaSrc = fs.readFileSync(path.join(ROOT, 'arena/index.html'), 'utf8');
-  const arenaThings = eval('(' + arenaSrc.match(/function arenaThings\(lvl, rng, playerCount\) \{[\s\S]*?\n\}/)[0] + ')');
+  const G = require('./lib/gen.js');
   let tot = 0, sum = 0, worst = 100, badDoors = 0, exitFails = 0;
   const N = +(process.argv[2] || 8), ROOMS = +(process.argv[3] || 20);
   for (let i = 0; i < N; i++) {
     const seed = 1000 + i * 7919;
     const rng = mulberry32(seed);
-    const lvl = E.etherGenerateLevel({ rng, presets, roomCount: ROOMS, enemyCount: 30,
-      difficulty: 'medium', fuseChance: 0 });
-    const things = arenaThings(lvl, rng, 4);
-    const map = E.generateShapeShifterMap(lvl.rooms, lvl.connections, things, { seed });
+    const { lvl, map } = G.arenaBuild(E, { seed, rng, presets, rooms: ROOMS, fuse: +(process.env.FUSE || 0) });
     const r = analyze(map, { rooms: lvl.rooms });
     if (r.error) { console.log('seed ' + seed + ': ' + r.error); continue; }
     tot++; sum += r.roomPct; worst = Math.min(worst, r.roomPct); badDoors += r.brokenDoors;

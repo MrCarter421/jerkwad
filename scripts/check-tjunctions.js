@@ -33,8 +33,7 @@ const E = ctx.window.JerkwadEngine;
 const mul = (a) => () => { a |= 0; a = (a + 0x6D2B79F5) | 0;
   let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-const arenaSrc = fs.readFileSync(path.join(ROOT, 'arena/index.html'), 'utf8');
-const arenaThings = eval('(' + arenaSrc.match(/function arenaThings\(lvl, rng, playerCount\) \{[\s\S]*?\n\}/)[0] + ')');
+const G = require('./lib/gen.js');
 
 const EPS = 0.6;   // everything snaps to 32, so anything closer is coincident
 
@@ -69,10 +68,8 @@ let total = 0, bad = 0;
 const samples = [];
 for (let i = 0; i < N; i++) {
   const seed = 1 + i * 7919, rng = mul(seed);
-  const lvl = E.etherGenerateLevel({ rng, presets: E.SHAPESHIFTER_PRESETS,
-    roomCount: ROOMS, enemyCount: 30, difficulty: 'medium', fuseChance: FUSE });
-  const map = E.generateShapeShifterMap(lvl.rooms, lvl.connections,
-    arenaThings(lvl, rng, 4), { seed });
+  // Odd seeds are single-player builds: key doors change the door trim.
+  const { map } = G.arenaBuild(E, { seed, rng, rooms: ROOMS, fuse: FUSE, mode: i % 2 ? 'sp' : 'arena' });
   const h = tjunctions(map);
   if (h.length) { bad++; total += h.length; if (samples.length < 6) samples.push(...h.slice(0, 3)); }
 }

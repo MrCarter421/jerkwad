@@ -1059,6 +1059,15 @@ const texHeight = (name) => (name && SHORT_TEX_H[name]) || 128;
 const texFitsSpan = (tex, span) => !tex || tex === '-' || span <= texHeight(tex);
 // Door-family textures keep reading as doors when they have to be swapped.
 const TALL_DOOR_TEX = 'BIGDOOR2';
+// Locked doors. A connection spec with key: 'blue' | 'yellow' | 'red' builds
+// its corridor doors as DR key doors (linedef types 26 / 27 / 28) trimmed in
+// the matching 8x128 key-light texture, which exists in every Doom IWAD and
+// in Freedoom. `card` is the keycard thing that opens it.
+const KEY_DOORS = {
+  blue:   { special: 26, tex: 'DOORBLU', card: 5 },
+  yellow: { special: 27, tex: 'DOORYEL', card: 6 },
+  red:    { special: 28, tex: 'DOORRED', card: 13 },
+};
 const tallSubstitute = (tex, fallback) => (
   /DOOR/.test(tex || '') ? TALL_DOOR_TEX
     : (fallback && texHeight(fallback) >= 128 ? fallback : 'METAL'));
@@ -1079,7 +1088,7 @@ function generateShapeShifterMap(roomSpecs, connectionSpecs, thingSpecs, genOpts
       const a = idIndex.get(c.fromId), b = idIndex.get(c.toId);
       if (a == null || b == null || a === b) continue;
       if (c.kind === 'teleporter') teleporters.push({ a, b });
-      else corridors.push({ a, b });
+      else corridors.push({ a, b, key: KEY_DOORS[c.key] ? c.key : null });
     }
   }
   const userThings = thingSpecs && thingSpecs.length ? thingSpecs : null;
@@ -1179,8 +1188,13 @@ function _generateDungeonOnce(opts) {
     return out;
   }
   function roomPoly(room, shrink = 0) {
-    if (room.type === 'octagon') return octagonPoly(room.cx, room.cy, room.r - shrink);
-    if (room.type === 'hexagon') return hexagonPoly(room.cx, room.cy, room.r - shrink);
+    // `shrink` is a distance measured square to the WALLS. A polygon's radius
+    // runs to its corners, so pulling the radius in by 16 moves the walls in
+    // by only 16 x cos(pi/n): 14.8 on an octagon, 13.9 on a hexagon. The
+    // door lintels are a true 16 deep, so on round rooms the first trim ring
+    // missed them by a unit or two and ran straight across every doorway.
+    if (room.type === 'octagon') return octagonPoly(room.cx, room.cy, room.r - shrink / Math.cos(Math.PI / 8));
+    if (room.type === 'hexagon') return hexagonPoly(room.cx, room.cy, room.r - shrink / Math.cos(Math.PI / 6));
     return squarePoly(room.cx, room.cy, room.w - 2 * shrink, room.h - 2 * shrink);
   }
   function roomBBox(room, shrink = 0) {
@@ -1375,6 +1389,13 @@ function _generateDungeonOnce(opts) {
 
   // -------- 3. user-specified corridors OR auto spanning tree --------
   const corridors = [];
+  // tryCorridor only keeps a corridor clear of other ROOMS. Two corridors may
+  // not cross, or run closer than a wall's thickness, either: where a north-
+  // south one met an east-west one the four walls simply ran through each
+  // other (about one 40-room level in sixteen).
+  const corridorFree = (co) => !corridors.some(t => t !== co && bboxOverlap(t, co, 16)) &&
+    // (the connectivity guarantee adds corridors after the alcoves exist)
+    !rooms.some(o => (o.alcoves || []).some(a => a.bb && bboxOverlap(a.bb, co, 16)));
   const teleportPads = []; // {roomIdx, cx, cy, half, padSecId, ownTag, destTag}
   const userTeleporters = (opts && opts.teleporters) || [];
   const userCorridors = opts && opts.corridors;
@@ -1386,12 +1407,18 @@ function _generateDungeonOnce(opts) {
     for (const pair of userCorridors) {
       const co = tryCorridor(pair.a, pair.b);
       if (!co) { unlinked.push(pair); continue; }
+      // A locked connection (EtherWad's key progression) — both of this
+      // corridor's doors become key doors. Rescue corridors below never
+      // carry a key: an unplanned route may be open, never locked.
+      if (pair.key) co.key = pair.key;
       const [a, b] = ends(co);
       const dup = corridors.some(t => {
         const [ta, tb] = ends(t);
         return (ta === a && tb === b) || (ta === b && tb === a);
       });
-      if (!dup) corridors.push(co);
+      if (dup) continue;
+      if (!corridorFree(co)) { unlinked.push(pair); continue; }
+      corridors.push(co);
     }
     // A requested connection whose corridor geometry doesn't fit used to be
     // dropped silently — that's what left whole wings of a level walled off
@@ -1414,7 +1441,7 @@ function _generateDungeonOnce(opts) {
             Math.hypot(rooms[y].cx - rooms[stranded].cx, rooms[y].cy - rooms[stranded].cy));
         for (const k of order) {
           const co2 = tryCorridor(stranded, k);
-          if (!co2) continue;
+          if (!co2 || !corridorFree(co2)) continue;
           const [a2, b2] = ends(co2);
           const dup2 = corridors.some(t => {
             const [ta, tb] = ends(t);
@@ -1431,7 +1458,7 @@ function _generateDungeonOnce(opts) {
   while (connected.size < rooms.length && safety-- > 0) {
     const cands = possible.filter(co => {
       const [a, b] = ends(co);
-      return connected.has(a) !== connected.has(b) && !corridors.includes(co);
+      return connected.has(a) !== connected.has(b) && !corridors.includes(co) && corridorFree(co);
     });
     if (!cands.length) break;
     const chosen = cands[Math.floor(rand() * cands.length)];
@@ -1446,7 +1473,7 @@ function _generateDungeonOnce(opts) {
       const [ta, tb] = ends(t);
       return (ta === a && tb === b) || (ta === b && tb === a);
     });
-    if (!dup && rand() < 0.6) corridors.push(co);
+    if (!dup && rand() < 0.6 && corridorFree(co)) corridors.push(co);
   }
   } // end auto-corridor branch
 
@@ -2100,7 +2127,6 @@ function _generateDungeonOnce(opts) {
       // there's room (wide or deep), keeping a square fallback if stretching
       // would collide with an already-placed building. City-block lots stay
       // square so they don't overflow the street grid.
-      const placedFP = [];
       for (const pos of layout) {
         let hx = pos.half, hy = pos.half;
         if (r.feature !== 'cityblock') {
@@ -2108,13 +2134,16 @@ function _generateDungeonOnce(opts) {
           let thx = hx, thy = hy;
           if (roll < 0.3) thx = sn32(hx * 1.35);
           else if (roll < 0.6) thy = sn32(hy * 1.35);
-          const fits = placedFP.every(q => Math.abs(pos.cx - q.cx) >= thx + q.hx + 96 ||
-                                            Math.abs(pos.cy - q.cy) >= thy + q.hy + 96);
+          // Clear of every OTHER lot, not just the ones already sized: the
+          // first building of a pair used to stretch toward the second
+          // before the second existed, and the two plinths met edge to edge.
+          const fits = layout.every(q => q === pos ||
+            Math.abs(pos.cx - q.cx) >= thx + (q.halfX != null ? q.halfX : q.half) + 96 ||
+            Math.abs(pos.cy - q.cy) >= thy + (q.halfY != null ? q.halfY : q.half) + 96);
           if (fits) { hx = thx; hy = thy; }
         }
         pos.halfX = hx; pos.halfY = hy;
         pos.half = Math.max(hx, hy);
-        placedFP.push({ cx: pos.cx, cy: pos.cy, hx, hy });
       }
       // Enterable buildings — courtyard makes ANY large building enterable
       // (50% each, was only the biggest at 75%) so a yard can hold several
@@ -2794,6 +2823,9 @@ function _generateDungeonOnce(opts) {
         const cy = Math.round((r.cy + Math.sin(ang) * dist) / 32) * 32;
         const radius = 40 + Math.floor(rand() * 3) * 16;
         if (!clearOfTerrain(cx, cy, radius)) continue;
+        // ...and clear of each other, with a walkway between: two planters
+        // dropped on the same spot crossed each other's walls.
+        if (!r.pillars.every(p => Math.hypot(cx - p.cx, cy - p.cy) >= p.radius + radius + 64)) continue;
         // Short kiosks/planters (48–80 tall) with open sky above — NOT
         // floor-to-sky monoliths, so they read as low obstacles in the square.
         r.pillars.push({ cx, cy, radius, top: r.floorH + 48 + Math.floor(rand() * 3) * 16 });
@@ -2877,8 +2909,12 @@ function _generateDungeonOnce(opts) {
       // Catacombs — a regular GRID of small marble tomb pillars on a 192-step
       // lattice (3x3 or 5x5 depending on room size). Tight, dim, oppressive.
       const sn = v => Math.round(v / 32) * 32;
-      const step = sn(minDim / 4);
-      const n = minDim >= 1024 ? 2 : minDim >= 640 ? 2 : 1;
+      const n = minDim >= 640 ? 2 : 1;
+      // The lattice has to end one full step short of the walls. It used to
+      // step by minDim / 4, so on a 5x5 grid the outer ring of pillars sat
+      // exactly ON the walls and corners, half of each poking out into the
+      // void (sixteen of the twenty-five, in the stock 768 room).
+      const step = sn(minDim / (2 * n + 2));
       for (let gx = -n; gx <= n; gx++) for (let gy = -n; gy <= n; gy++) {
         r.pillars.push({ cx: sn(r.cx + gx * step), cy: sn(r.cy + gy * step), radius: 28,
           tex: pick(['MARBFAC2', 'MARBFAC3', 'GSTGARG', 'GSTONE1']) });
@@ -2940,6 +2976,9 @@ function _generateDungeonOnce(opts) {
       }
     } else if (minDim >= 1024 && r.type === 'square' &&
                r.feature !== 'courtyard' && r.feature !== 'lift' && r.feature !== 'ziggurat' &&
+               // A city block is a courtyard nine times over: at 1408 wide
+               // these two columns stood INSIDE its west and east buildings.
+               !(r.buildings && r.buildings.length) &&
                // Rooms that lay out their own floor with terrains (chasm
                // walkway, canal crossing…) are self-managing too: these two
                // columns land on the long axis, which is exactly where the
@@ -3068,6 +3107,9 @@ function _generateDungeonOnce(opts) {
         else albb = { minX: axisCoord - ALCOVE_D, maxX: axisCoord, minY: aLow, maxY: aHigh };
         if (rooms.some((o, oi) => oi !== roomIdx && bboxOverlap(roomBBox(o), albb, 16))) continue;
         if (corridors.some(co => bboxOverlap(co, albb, 16))) continue;
+        // ...or into another room's alcove: two rooms 96 apart each pushed a
+        // 56-deep niche into the gap, and the niches ran through each other.
+        if (rooms.some(o => (o.alcoves || []).some(a2 => a2.bb && bboxOverlap(a2.bb, albb, 16)))) continue;
         // Shelf (raised) or nook (recessed). Shelves brighter, nooks dimmer.
         const isShelf = rand() < 0.6;
         const alcSec = allocSec({
@@ -3080,7 +3122,7 @@ function _generateDungeonOnce(opts) {
         });
         r.alcoves.push({
           side, isHoriz, axisCoord, outwardSign,
-          aLow, aHigh, depth: ALCOVE_D,
+          aLow, aHigh, depth: ALCOVE_D, bb: albb,
           sectorId: alcSec,
           wallTex: r.palette.wall,
           isShelf,
@@ -3098,41 +3140,73 @@ function _generateDungeonOnce(opts) {
   // not fused, not ziggurat) so the pad's square loop never crosses a
   // concentric trim ring (which would produce invalid topology). The pad is
   // placed clear of the centre feature, pillars, buildings and lift.
-  const padClear = (r, px, py, half) => {
+  // Which sector really surrounds a point of a (non-fused) room: the centre
+  // feature if it is inside the feature ring, else whichever trim band it
+  // falls in, else null (outside the room altogether). Pillars and teleporter
+  // pads are carved out of exactly one of these, never across a ring.
+  const roomRegionOf = (room) => {
+    const layerIds = [room.outerId, ...room.trimIds];
+    const featRing = (room.feature !== 'none' && room.featureId)
+      ? roomPoly(room, TRIM_W * room.trimLayers + INNER_INSET) : null;
+    const featPoly = featRing && featRing.length >= 3 ? featRing : null;
+    const bandPolys = layerIds.map((id, i) => roomPoly(room, TRIM_W * i));
+    return (x, y) => {
+      if (featPoly && pointInPolygon(x, y, featPoly)) return room.featureId;
+      for (let i = layerIds.length - 1; i >= 0; i--) {
+        if (pointInPolygon(x, y, bandPolys[i])) return layerIds[i];
+      }
+      return null;
+    };
+  };
+  const secOf = (id) => sectors[+id.slice(1)];
+  // A pad must stand wholly in ONE sector of the room (it used to be carved
+  // against the outer floor wherever it landed, so a pad on the centre
+  // feature or across the feature ring claimed the wrong sector on every
+  // side), and that sector has to be somewhere you can walk onto and off
+  // again: no damage, no lift/crusher tag, within a step of the room floor.
+  // Returns the surrounding sector id, or null.
+  const padClear = (r, px, py, half, regionOf) => {
     const m = 8;
-    // fully inside the room (corners within an inset polygon clear of walls)
-    const ip = roomPoly(r, 40 + TRIM_W * (r.trimLayers || 0));
-    if (ip.length < 3) return false;
-    for (const [dx, dy] of [[-half, -half], [half, -half], [half, half], [-half, half], [0, 0]]) {
-      if (!pointInPolygon(px + dx, py + dy, ip)) return false;
+    // clear of the walls and of the door headers just inside them
+    const ip = roomPoly(r, 24 + TRIM_W * (r.trimLayers || 0));
+    if (ip.length < 3) return null;
+    const reg = regionOf(px, py);
+    if (!reg) return null;
+    for (const [dx, dy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      if (!pointInPolygon(px + dx * half, py + dy * half, ip)) return null;
     }
-    // clear of the centre feature ring (trimLayers===0 → ring radius = INNER_INSET)
-    if (r.feature !== 'none' && r.featureId) {
-      const ringR = TRIM_W * (r.trimLayers || 0) + INNER_INSET;
-      if (Math.hypot(px - r.cx, py - r.cy) < ringR + half + m) return false;
+    // Walk the whole outline (a little outside it), not just the corners: the
+    // point of a hexagonal feature ring can poke in between two corners.
+    const e = half + m;
+    for (let t = -e; t <= e; t += 8) {
+      if (regionOf(px + t, py - e) !== reg || regionOf(px + t, py + e) !== reg ||
+          regionOf(px - e, py + t) !== reg || regionOf(px + e, py + t) !== reg) return null;
     }
+    const host = secOf(reg);
+    if (!host || host.special || host.tag) return null;
+    if (Math.abs(host.floorH - r.floorH) > 24 || host.ceilH - host.floorH < 72) return null;
     // clear of pillars / planters
     for (const p of (r.pillars || [])) {
-      if (Math.hypot(px - p.cx, py - p.cy) < p.radius + half + m) return false;
+      if (Math.hypot(px - p.cx, py - p.cy) < p.radius + half + m) return null;
     }
     // clear of compound buildings (including their plinth base ring)
     for (const b of (r.buildings || [])) {
       const bh = b.half + (b.plinthW || 0);
-      if (Math.abs(px - b.cx) < bh + half + m && Math.abs(py - b.cy) < bh + half + m) return false;
+      if (Math.abs(px - b.cx) < bh + half + m && Math.abs(py - b.cy) < bh + half + m) return null;
     }
     // clear of terrain (sunken basins / raised terraces)
     for (const t of (r.terrains || [])) {
-      if (Math.abs(px - t.cx) < t.hw + half + m && Math.abs(py - t.cy) < t.hh + half + m) return false;
+      if (Math.abs(px - t.cx) < t.hw + half + m && Math.abs(py - t.cy) < t.hh + half + m) return null;
     }
     // clear of the lift platform
     if (r.lift && Math.abs(px - r.lift.cx) < r.lift.ph + half + m &&
-        Math.abs(py - r.lift.cy) < r.lift.ph + half + m) return false;
+        Math.abs(py - r.lift.cy) < r.lift.ph + half + m) return null;
     // clear of pads already placed in this room
     for (const q of teleportPads) {
       if (q.roomIdx !== rooms.indexOf(r)) continue;
-      if (Math.abs(px - q.cx) < q.half + half + 32 && Math.abs(py - q.cy) < q.half + half + 32) return false;
+      if (Math.abs(px - q.cx) < q.half + half + 32 && Math.abs(py - q.cy) < q.half + half + 32) return null;
     }
-    return true;
+    return reg;
   };
   // Grid-scan the open floor for a clear pad spot, preferring the cell
   // nearest the partner room so the pad faces the connection.
@@ -3146,19 +3220,29 @@ function _generateDungeonOnce(opts) {
     // (grid-rasterized, no clean floor to carve) and ziggurats (stepped all
     // the way in) still refuse.
     if (r._fused || r.feature === 'ziggurat') return null;
-    const half = 40;
-    // Inset past any trim rings so the pad sits on the innermost flat floor.
-    const bb = roomBBox(r, 48 + TRIM_W * (r.trimLayers || 0));
-    if (bb.maxX - bb.minX < 2 * half || bb.maxY - bb.minY < 2 * half) return null;
-    let best = null, bestD = Infinity;
-    for (let py = Math.ceil(bb.minY / 32) * 32; py <= bb.maxY; py += 32) {
-      for (let px = Math.ceil(bb.minX / 32) * 32; px <= bb.maxX; px += 32) {
-        if (!padClear(r, px, py, half)) continue;
-        const d = Math.hypot(px - towardX, py - towardY);
-        if (d < bestD) { bestD = d; best = { cx: px, cy: py, half }; }
+    // 64 x 64, the size of the GATE flat. Flats are pinned to the 64-unit
+    // world grid, so a pad that fills one grid cell shows the whole gate
+    // exactly once; anything else shows it sliced. Try those cells first,
+    // then the 32 grid, then (for the 96-wide band between a wall and a
+    // centre feature, where the only fit is 8 clear on either side) every 8.
+    const half = 32;
+    const regionOf = roomRegionOf(r);
+    const bb = roomBBox(r, 24 + half + TRIM_W * (r.trimLayers || 0));
+    if (bb.maxX < bb.minX || bb.maxY < bb.minY) return null;
+    for (const [step, off] of [[64, 32], [32, 0], [8, 0]]) {
+      let best = null, bestD = Infinity;
+      const first = (lo) => Math.ceil((lo - off) / step) * step + off;
+      for (let py = first(bb.minY); py <= bb.maxY; py += step) {
+        for (let px = first(bb.minX); px <= bb.maxX; px += step) {
+          const host = padClear(r, px, py, half, regionOf);
+          if (!host) continue;
+          const d = Math.hypot(px - towardX, py - towardY);
+          if (d < bestD) { bestD = d; best = { cx: px, cy: py, half, hostId: host }; }
+        }
       }
+      if (best) return best;
     }
-    return best;
+    return null;
   };
   // ---- CONNECTIVITY GUARANTEE -------------------------------------------
   // Whatever the corridor/fusion outcome, every room must be reachable. Build
@@ -3220,7 +3304,7 @@ function _generateDungeonOnce(opts) {
       let linked = false;
       for (const c of cross) {
         const co = tryCorridor(c.i, c.j);
-        if (co) {
+        if (co && corridorFree(co)) {
           const [a, b] = ends(co);
           const dup = corridors.some(t => {
             const [ta, tb] = ends(t);
@@ -3250,7 +3334,7 @@ function _generateDungeonOnce(opts) {
         for (const c of cross) {
           const ra = rooms[c.i], rb = rooms[c.j];
           const co = tryCorridorRelaxed(c.i, c.j);
-          if (co) {
+          if (co && corridorFree(co)) {
             const [a, b] = ends(co);
             const dup = corridors.some(t => {
               const [ta, tb] = ends(t);
@@ -3272,17 +3356,22 @@ function _generateDungeonOnce(opts) {
     const padB = placePad(rb, ra.cx, ra.cy);
     if (!padA || !padB) continue; // couldn't fit a pad in one of the rooms — skip
     const tagA = tagCounter++, tagB = tagCounter++;
-    const padFloor = (r, pad, tag) => allocSec({
-      floorH: r.floorH, ceilH: r.ceilH,
-      floorTex: 'GATE1', ceilTex: r.palette.ceil,
-      light: 255, special: 0, tag,
-    });
+    // Flush with whatever it was carved out of (a trim band is 8 lower per
+    // ring, a dais 16 higher) and under the same ceiling, sky included.
+    const padFloor = (r, pad, tag) => {
+      const host = secOf(pad.hostId);
+      return allocSec({
+        floorH: host.floorH, ceilH: host.ceilH,
+        floorTex: 'GATE1', ceilTex: host.ceilTex,
+        light: 255, special: 0, tag,
+      });
+    };
     padA.padSecId = padFloor(ra, padA, tagA);
     padB.padSecId = padFloor(rb, padB, tagB);
     teleportPads.push({ roomIdx: tp.a, cx: padA.cx, cy: padA.cy, half: padA.half,
-      padSecId: padA.padSecId, ownTag: tagA, destTag: tagB });
+      hostId: padA.hostId, padSecId: padA.padSecId, ownTag: tagA, destTag: tagB });
     teleportPads.push({ roomIdx: tp.b, cx: padB.cx, cy: padB.cy, half: padB.half,
-      padSecId: padB.padSecId, ownTag: tagB, destTag: tagA });
+      hostId: padB.hostId, padSecId: padB.padSecId, ownTag: tagB, destTag: tagA });
   }
 
   // Corridors: floor = max of two rooms' floors, ceiling = floor + 96 (canon).
@@ -3682,7 +3771,7 @@ function _generateDungeonOnce(opts) {
       }
     }
     if (!room._fused && room.pillars && room.pillars.length) {
-      const defaultEnclosing = layerIds[layerIds.length - 1];
+      const regionOf = roomRegionOf(room);
       for (let k = 0; k < room.pillars.length; k++) {
         const p = room.pillars[k];
         const pillarSecId = room.pillarSecIds[k];
@@ -3695,7 +3784,26 @@ function _generateDungeonOnce(opts) {
         // stepping stone on the water) is enclosed by the FEATURE sector,
         // not the surrounding trim ring, so its riser texture and the floor
         // around it read against the right neighbour.
-        const enclosing = p.enclosingId || defaultEnclosing;
+        // With no explicit override the surrounding sector comes from the
+        // geometry, and a pillar is only built if ALL of it stands in one
+        // sector. The altar column and the observatory telescope used to
+        // claim the trim ring while standing in the centre feature (so their
+        // base was drawn against the wrong floor); pillars that straddled a
+        // ring or a wall crossed its lines. Those are left out.
+        // Two pillars that overlap cross each other's walls whatever they
+        // stand in: the earlier one wins.
+        let clash = false;
+        for (let q = 0; q < k && !clash; q++) {
+          const o = room.pillars[q];
+          clash = !o._skipped && Math.hypot(p.cx - o.cx, p.cy - o.cy) < p.radius + o.radius + 2;
+        }
+        if (clash) { p._skipped = true; continue; }
+        let enclosing = p.enclosingId;
+        if (!enclosing) {
+          enclosing = regionOf(p.cx, p.cy);
+          const probe = octagonPoly(p.cx, p.cy, p.radius + 2);
+          if (!enclosing || probe.some(q => regionOf(q.x, q.y) !== enclosing)) { p._skipped = true; continue; }
+        }
         for (let j = 0; j < pillarPoly.length; j++) {
           const q1 = pillarPoly[j], q2 = pillarPoly[(j + 1) % pillarPoly.length];
           emitWall(q1.x, q1.y, q2.x, q2.y, enclosing, pillarSecId, props);
@@ -3712,7 +3820,7 @@ function _generateDungeonOnce(opts) {
       const poly = squarePoly(pad.cx, pad.cy, pad.half * 2, pad.half * 2);
       for (let j = 0; j < poly.length; j++) {
         const q1 = poly[j], q2 = poly[(j + 1) % poly.length];
-        emitWall(q1.x, q1.y, q2.x, q2.y, room.outerId, pad.padSecId,
+        emitWall(q1.x, q1.y, q2.x, q2.y, pad.hostId, pad.padSecId,
           { special: 97, tag: pad.destTag });
       }
     }
@@ -4321,19 +4429,22 @@ function _generateDungeonOnce(opts) {
   // between mainBody and each doorBody is the door action line (DR-1) with
   // DOOR3 upper as the door image — front is mainBody so the player
   // approaching from the corridor sees the door.
+  // A key door's tracks carry the key colour (DOORBLU / DOORYEL / DOORRED)
+  // instead of DOORTRAK — the id convention for marking a locked door.
+  const trackTex = (co) => (co.key ? KEY_DOORS[co.key].tex : 'DOORTRAK');
   corridors.forEach((co) => {
     if (co.orient === 'H') {
       const A = co.minX, B = co.maxX, C = co.minY, D = co.maxY;
       const aIn = A + DOOR_THICK, bIn = B - DOOR_THICK;
       // doorBodyA (west) tracks
-      emitWall(A, D, aIn, D, co.doorAId, null, { middle: 'DOORTRAK', flags: 16 });
-      emitWall(aIn, C, A, C, co.doorAId, null, { middle: 'DOORTRAK', flags: 16 });
+      emitWall(A, D, aIn, D, co.doorAId, null, { middle: trackTex(co), flags: 16 });
+      emitWall(aIn, C, A, C, co.doorAId, null, { middle: trackTex(co), flags: 16 });
       // mainBody long walls
       emitWall(aIn, D, bIn, D, co.mainBodyId, null, { middle: 'STARTAN2' });
       emitWall(bIn, C, aIn, C, co.mainBodyId, null, { middle: 'STARTAN2' });
       // doorBodyB (east) tracks
-      emitWall(bIn, D, B, D, co.doorBId, null, { middle: 'DOORTRAK', flags: 16 });
-      emitWall(B, C, bIn, C, co.doorBId, null, { middle: 'DOORTRAK', flags: 16 });
+      emitWall(bIn, D, B, D, co.doorBId, null, { middle: trackTex(co), flags: 16 });
+      emitWall(B, C, bIn, C, co.doorBId, null, { middle: trackTex(co), flags: 16 });
       // door A face (between mainBody and doorBodyA). front=mainBody.
       emitWall(aIn, C, aIn, D, co.mainBodyId, co.doorAId);
       // door B face (between mainBody and doorBodyB). front=mainBody.
@@ -4342,14 +4453,14 @@ function _generateDungeonOnce(opts) {
       const A = co.minY, B = co.maxY, C = co.minX, D = co.maxX;
       const aIn = A + DOOR_THICK, bIn = B - DOOR_THICK;
       // doorBodyA (south) tracks (parallel to the corridor's long Y axis)
-      emitWall(C, A, C, aIn, co.doorAId, null, { middle: 'DOORTRAK', flags: 16 });
-      emitWall(D, aIn, D, A, co.doorAId, null, { middle: 'DOORTRAK', flags: 16 });
+      emitWall(C, A, C, aIn, co.doorAId, null, { middle: trackTex(co), flags: 16 });
+      emitWall(D, aIn, D, A, co.doorAId, null, { middle: trackTex(co), flags: 16 });
       // mainBody long walls
       emitWall(C, aIn, C, bIn, co.mainBodyId, null, { middle: 'STARTAN2' });
       emitWall(D, bIn, D, aIn, co.mainBodyId, null, { middle: 'STARTAN2' });
       // doorBodyB (north) tracks
-      emitWall(C, bIn, C, B, co.doorBId, null, { middle: 'DOORTRAK', flags: 16 });
-      emitWall(D, B, D, bIn, co.doorBId, null, { middle: 'DOORTRAK', flags: 16 });
+      emitWall(C, bIn, C, B, co.doorBId, null, { middle: trackTex(co), flags: 16 });
+      emitWall(D, B, D, bIn, co.doorBId, null, { middle: trackTex(co), flags: 16 });
       // door A face (south end). emit so mainBody is on front (north side).
       emitWall(D, aIn, C, aIn, co.mainBodyId, co.doorAId);
       // door B face (north end). emit so mainBody is on front (south side).
@@ -4724,7 +4835,7 @@ function _generateDungeonOnce(opts) {
       // no UPPER_UNPEGGED is needed; the texture stays anchored at the
       // corridor ceiling and the door appears to lift cleanly into it.
       if (fs.sector === co.mainBodyId && backIsBody) {
-        l.special = 1;
+        l.special = co.key ? KEY_DOORS[co.key].special : 1;
         fs.upper = 'DOOR1';
         bs.upper = 'DOOR1';
         continue;
@@ -4732,7 +4843,7 @@ function _generateDungeonOnce(opts) {
       // Room-side line: between a HEADER strip and a door body. Same
       // approach — the header is 72 tall so DOOR1 fits the panel exactly.
       if (backIsBody && fs.sector !== co.mainBodyId && !doorBodyIds.has(fs.sector)) {
-        l.special = 1;
+        l.special = co.key ? KEY_DOORS[co.key].special : 1;
         fs.upper = 'DOOR1';
         bs.upper = 'DOOR1';
         continue;
@@ -4740,7 +4851,7 @@ function _generateDungeonOnce(opts) {
       if (frontIsBody && bs.sector !== co.mainBodyId && !doorBodyIds.has(bs.sector)) {
         const tmp = l.front; l.front = l.back; l.back = tmp;
         const tmpV = l.v1; l.v1 = l.v2; l.v2 = tmpV;
-        l.special = 1;
+        l.special = co.key ? KEY_DOORS[co.key].special : 1;
         fs.upper = 'DOOR1';
         bs.upper = 'DOOR1';
         continue;
@@ -4826,6 +4937,31 @@ function _generateDungeonOnce(opts) {
     for (const sd of [fs, bs]) {
       if (sd && sd.middle && sd.middle !== '-' && sd.middle !== 'DOORTRAK') {
         sd.middle = '-';
+      }
+    }
+  }
+
+  // -------- 8d. Key-door lintels --------
+  // A locked door has to announce its colour BEFORE the player walks up and
+  // gets the "you need a key" message, from whichever room they approach.
+  // The lintel strip over each doorway (the header sector) faces the room,
+  // so its face and cheeks take the key-colour light strip; with the tracks
+  // above, the doorway reads as blue / yellow / red from both sides.
+  {
+    const keyOfHeader = new Map();
+    corridors.forEach((co) => {
+      if (!co.key) return;
+      if (co.headerAId != null) keyOfHeader.set(co.headerAId, co.key);
+      if (co.headerBId != null) keyOfHeader.set(co.headerBId, co.key);
+    });
+    if (keyOfHeader.size) {
+      for (const l of linedefs) {
+        if (l.back === -1) continue;
+        const fs = sdMap.get(l.front), bs = sdMap.get(l.back);
+        if (!fs || !bs) continue;
+        const kf = keyOfHeader.get(fs.sector), kb = keyOfHeader.get(bs.sector);
+        if (kf && !kb && !doorBodyIds.has(bs.sector)) bs.upper = KEY_DOORS[kf].tex;
+        else if (kb && !kf && !doorBodyIds.has(fs.sector)) fs.upper = KEY_DOORS[kb].tex;
       }
     }
   }
@@ -4963,12 +5099,32 @@ function _generateDungeonOnce(opts) {
     }
     if (hostRoomIdx === -1) continue;
     const exRoom = rooms[hostRoomIdx];
-    // Host sector = innermost trim layer if any (for stepped rooms the post
-    // sits on the centre dais), otherwise the outer floor.
-    const hostSecId = (exRoom.trimIds && exRoom.trimIds.length > 0)
-      ? exRoom.trimIds[exRoom.trimIds.length - 1] : exRoom.outerId;
-    const hostSec = sectors.find(s => s.id === hostSecId);
-    if (!hostSec) continue;
+    // The sector the post is carved out of is whichever one it really stands
+    // in, read back from the lines already built. It used to be ASSUMED (the
+    // innermost trim ring), so a post on a room's centre feature — where the
+    // generator puts the exit by default — named the ring on all four sides
+    // while standing on the dais, the pool or the pit.
+    const secAtPoint = (x, y) => {
+      const yy = y + 0.37;                 // never exactly on a vertex row
+      let best = Infinity, hit = null, down = false;
+      for (const ld of linedefs) {
+        const a = vById(ld.v1), b = vById(ld.v2);
+        if (!a || !b || (a.y > yy) === (b.y > yy)) continue;
+        const xi = a.x + (yy - a.y) * (b.x - a.x) / (b.y - a.y);
+        if (xi > x && xi - x < best) { best = xi - x; hit = ld; down = b.y < a.y; }
+      }
+      if (!hit) return null;
+      const sid = down ? hit.front : hit.back;   // front = right of v1->v2
+      const sd = (typeof sid === 'string') ? sdById(sid) : null;
+      return sd ? sd.sector : null;
+    };
+    // Somewhere a player can walk up to and press: open, untagged (not a
+    // lift or a door), not a damaging floor, within a step of the room.
+    const goodHost = (id) => {
+      const h = id ? secOf(id) : null;
+      return !!h && !h.tag && !h.special && h.ceilH - h.floorH >= 72 &&
+        Math.abs(h.floorH - exRoom.floorH) <= 24;
+    };
     const POST_W = 64, POST_D = 32, POST_H = 64;
     // Snap the post's centre to the 8-grid (SW1EXIT alignment), and offset
     // so the marker thing sits on the SOUTH face the player will press.
@@ -5012,32 +5168,36 @@ function _generateDungeonOnce(opts) {
         }
         return true;
       };
-      const reachable = (tx, ty) => {
-        for (const ld of linedefs) {
-          const a = vById(ld.v1), b = vById(ld.v2);
-          if (!a || !b) continue;
-          if (segHit(pcx, pcy, tx, ty, a.x, a.y, b.x, b.y)) return false;
-        }
-        return true;
-      };
-      if (!rectClear(pcx, pcy)) {
+      // A spot is good when nothing crosses the post (so all of it is in one
+      // sector) and that sector is somewhere you can stand. The marker itself
+      // is often neither — the centre of an altar is a solid column — so walk
+      // outward, nearest first.
+      const spotOk = (tx, ty) => rectClear(tx, ty) && goodHost(secAtPoint(tx, ty));
+      if (!spotOk(pcx, pcy)) {
         const poly = roomPoly(exRoom);
-        let best = null;
-        for (let radius = 32; radius <= 192 && !best; radius += 32) {
+        let best = null, fallback = null;
+        for (let radius = 32; radius <= 320 && !best; radius += 32) {
           for (let a = 0; a < 16 && !best; a++) {
             const th = (a / 16) * Math.PI * 2;
             const tx = Math.round((pcx + Math.cos(th) * radius) / 8) * 8;
             const ty = Math.round((pcy + Math.sin(th) * radius) / 8) * 8;
             if (!pointInPolygon(tx, ty, poly)) continue;
             if (!rectClear(tx, ty)) continue;
-            if (!reachable(tx, ty)) continue;   // same sector guaranteed
-            best = { x: tx, y: ty };
+            if (goodHost(secAtPoint(tx, ty))) best = { x: tx, y: ty };
+            else if (!fallback && secAtPoint(tx, ty)) fallback = { x: tx, y: ty };
           }
         }
-        // No clear spot: keep the original rather than lose the level's exit.
+        // No good spot: a clear one in a poor sector beats the original, and
+        // the original beats losing the level's exit.
+        if (!best && !rectClear(pcx, pcy)) best = fallback;
         if (best) { pcx = best.x; pcy = best.y; }
       }
     }
+    const hostSecId = secAtPoint(pcx, pcy) ||
+      ((exRoom.trimIds && exRoom.trimIds.length > 0)
+        ? exRoom.trimIds[exRoom.trimIds.length - 1] : exRoom.outerId);
+    const hostSec = secOf(hostSecId);
+    if (!hostSec) continue;
     const FL = { x: pcx - POST_W / 2, y: pcy - POST_D / 2 };
     const FR = { x: pcx + POST_W / 2, y: pcy - POST_D / 2 };
     const BR = { x: pcx + POST_W / 2, y: pcy + POST_D / 2 };
@@ -6532,6 +6692,8 @@ const SHAPESHIFTER_THINGS = {
     { type: 9,    label: 'Sergeant',   color: '#5a4030' },
     { type: 3001, label: 'Imp',        color: '#aa3030' },
     { type: 3002, label: 'Pinky',      color: '#cc4444' },
+    { type: 58,   label: 'Spectre',    color: '#775555' },
+    { type: 66,   label: 'Revenant',   color: '#ddddcc' },
     { type: 3005, label: 'Cacodemon',  color: '#cc2222' },
     { type: 3006, label: 'Lost Soul',  color: '#ffaa00' },
     { type: 65,   label: 'Chaingunner',color: '#704020' },
@@ -6585,9 +6747,9 @@ const SHAPESHIFTER_THINGS = {
     { type: 5,  label: 'Blue Key',     color: '#0044ff' },
     { type: 13, label: 'Red Key',      color: '#ff0000' },
     { type: 6,  label: 'Yellow Key',   color: '#ffaa00' },
-    { type: 38, label: 'Blue Skull',   color: '#0044ff' },
-    { type: 39, label: 'Red Skull',    color: '#ff0000' },
-    { type: 40, label: 'Yellow Skull', color: '#ffaa00' },
+    { type: 40, label: 'Blue Skull',   color: '#0044ff' },
+    { type: 38, label: 'Red Skull',    color: '#ff0000' },
+    { type: 39, label: 'Yellow Skull', color: '#ffaa00' },
   ],
   DECOR: [
     { type: 2035, label: 'Barrel',         color: '#cc6644' },
@@ -7194,7 +7356,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
         customSpec: r.customSpec || null,
       }));
       const thingSpecs = thingsList.map(t => ({
-        type: t.type, x: t.x, y: t.y, angle: t.angle | 0, flags: t.flags | 7,
+        type: t.type, x: t.x, y: t.y, angle: t.angle | 0, flags: t.flags == null ? 7 : t.flags,
       }));
       const map = generateShapeShifterMap(specs, connections, thingSpecs);
       // Doom-character walk check: sample several points across each room,
@@ -7272,7 +7434,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
         .filter(t => t.type !== EXIT_PILLAR_TYPE)
         .map((t, i) => ({
           id: 't' + i, x: t.x | 0, y: t.y | 0,
-          angle: t.angle | 0, type: t.type, flags: t.flags | 7,
+          angle: t.angle | 0, type: t.type, flags: t.flags == null ? 7 : t.flags,
         }));
       const finalMap = { ...previewMap, things: finalThings };
       const buf = buildWad({ MAP01: finalMap });
@@ -7306,7 +7468,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
           .filter(t => t.type !== EXIT_PILLAR_TYPE)
           .map((t, i) => ({
             id: 't' + i, x: t.x | 0, y: t.y | 0,
-            angle: t.angle | 0, type: t.type, flags: t.flags | 7,
+            angle: t.angle | 0, type: t.type, flags: t.flags == null ? 7 : t.flags,
           }));
         const finalMap = { ...previewMap, things: finalThings };
         const buf = buildWad({ MAP01: finalMap });
@@ -7721,7 +7883,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
           paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div className="text-xs font-bold tracking-widest flex items-center gap-1.5"
           style={{ color: COLORS.amber, letterSpacing: '0.18em' }}>
-          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.57</span>
+          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.58</span>
         </div>
         <div className="flex gap-1.5">
           {onOpenEther && !previewMap && (
@@ -8004,8 +8166,6 @@ const ETHER_MONSTERS = {
   hard:      [3001, 3002, 3005, 3006, 65, 69, 3003, 71, 67, 68, 66],
   nightmare: [3005, 3006, 3003, 64, 71, 67, 68, 16, 69, 66, 3003],
 };
-// Sprinkle of light ammo/health so easy/medium aren't a death march.
-const ETHER_GOODIES = [2007, 2008, 2008, 2011, 2011, 2012, 2014, 2015, 8];
 
 // Place N rooms in an organic, overlapping arrangement growing out from an
 // anchor. ~45% of new rooms fuse with the anchor (close placement, no
@@ -8209,42 +8369,1235 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
   if (nw === se && rooms.length > 1) se = rooms[rooms.length - 1];
   things.push({ type: 1, x: nw.cx, y: nw.cy, angle: 0, flags: 7 });
   things.push({ type: 32000, x: se.cx, y: se.cy, angle: 0, flags: 7 });
-  if (extending) return { rooms, connections, things };
-  const mPool = ETHER_MONSTERS[difficulty] || ETHER_MONSTERS.medium;
-  // Enemy spread: round-robin across ALL non-spawn rooms (each room gets a
-  // flat share before any room gets seconds) instead of area-proportional
-  // clumping in the biggest rooms. Within a room, placements walk a golden-
-  // angle spiral out to 80% of the room span with jitter — monsters cover
-  // the whole floor rather than piling at the centre.
-  const hostRooms = rooms.filter(r => r !== nw);
-  if (hostRooms.length && enemyCount > 0) {
-    const perRoomSeq = [];
-    for (let k = 0; k < enemyCount; k++) perRoomSeq.push(hostRooms[k % hostRooms.length]);
-    const roomPlaced = new Map();
-    for (const r of perRoomSeq) {
-      const sz = sizeOf(r);
-      const idx = (roomPlaced.get(r.id) || 0);
-      roomPlaced.set(r.id, idx + 1);
-      // Golden-angle spiral: even angular coverage, radius grows outward.
-      const ang = idx * 2.399963 + rng() * 0.9;
-      const rad = (0.15 + 0.65 * Math.sqrt((idx + rng()) / Math.max(3, idx + 1))) * sz * 0.5 * 0.8;
-      things.push({ type: mPool[Math.floor(rng() * mPool.length)],
-        x: sn32(r.cx + Math.cos(ang) * rad), y: sn32(r.cy + Math.sin(ang) * rad),
-        angle: Math.floor(rng() * 8) * 45, flags: 7 });
-    }
-    // ~1 goodie per 6 monsters, spread over the rooms the same way.
-    const goodieCount = Math.round(enemyCount / 6);
-    for (let k = 0; k < goodieCount; k++) {
-      const r = hostRooms[Math.floor(rng() * hostRooms.length)];
-      const sz = sizeOf(r);
-      const ang = rng() * Math.PI * 2;
-      const rad = rng() * sz * 0.3;
-      things.push({ type: ETHER_GOODIES[Math.floor(rng() * ETHER_GOODIES.length)],
-        x: sn32(r.cx + Math.cos(ang) * rad), y: sn32(r.cy + Math.sin(ang) * rad),
-        angle: 0, flags: 7 });
+  // Monsters, weapons, items and keys are NOT placed here: that needs the
+  // built geometry. etherBuildLevel() runs the director over the real map.
+  return { rooms, connections, things };
+}
+
+// ============================================================================
+// THE DIRECTOR — level-design rules, applied to a BUILT map.
+//
+// The layout pass above decides where rooms go. This decides what happens in
+// them, and it works from the real geometry (sectors, floor heights, walls),
+// not from room centres, because a thing dropped "somewhere in the room"
+// lands inside pillars, in nukage and on rooftops about one time in seven.
+//
+// The rules are the ones the classic Doom design references agree on. Short
+// citations in brackets: FAQ = Doom Level Design FAQ v1.2 (1994), HB =
+// Unofficial WAD Designers' Handbook 2.1, DML = Deathmatch Level Design
+// Guidelines 1.0, MET = Doom Metrics, WIKI = doomwiki.org article.
+//
+//   PROGRESSION   The connection graph gives every room a depth from the
+//                 start. The exit goes in the DEEPEST room so the whole level
+//                 is on the way to it; monster tiers and group sizes ramp
+//                 with depth; weapons arrive in order along that path.
+//   LOCK AND KEY  Doors on the path to the exit are locked and their keys
+//                 are put down side branches the player has not been forced
+//                 through, so the branches matter [WIKI Key]. Key doors also
+//                 stop monsters following you [FAQ 4-4]. Never solved on
+//                 paper only: the built map is re-walked key by key, and the
+//                 locks are removed if it does not come out.
+//   FAIR FIGHTS   Nothing is placed where it cannot stand or be reached.
+//                 Monsters keep their own width from walls and each other or
+//                 they freeze [FAQ 6-2]; the doorway is left clear so the
+//                 player has room to back out [HB Dimensions]; hitscanners
+//                 are capped per room because they cannot be dodged
+//                 [HB Monsters]; snipers go on ledges the player can see.
+//   AMBUSH        A share of monsters is flagged "deaf" and set either side
+//                 of the entrance. They ignore gunfire and wait for line of
+//                 sight [WIKI Sound propagation], so they hit the player from
+//                 behind instead of the whole room rushing at the first shot.
+//   SKILL         Thing flags give three tiers (skills 1-2, 3, 4-5)
+//                 [HB Things, WIKI Skill level]. The enemy dial is the count
+//                 on skill 3; skills 1-2 see about 60% of it and 4-5 about
+//                 140% — the handbook's own 3 / 5 / 8 example.
+//   ECONOMY       Ammo is counted in DAMAGE: enough to kill what was placed
+//                 and not much more [HB Other Things], allowing for what
+//                 zombies and sergeants drop, split by the weapons the player
+//                 owns by then and laid on the way into each fight. Health
+//                 follows the expected damage taken. One soulsphere at most;
+//                 the big guns are late, few and down side passages.
+//   DEATHMATCH    Ten starts, far apart, clear of walls [FAQ A-6, A-9]; a
+//                 shotgun by every start; the power weapons as far from each
+//                 other as possible; small ammo along the routes and boxes
+//                 only beside the big guns; no backpacks [DML III.C, III.D].
+//                 Nothing ever sits on a start: the respawning player
+//                 telefrags it [WIKI Telefrag].
+// ============================================================================
+const DIR_MONSTERS = {
+  3004: { n: 'zombieman',     hp: 20,   r: 20,  h: 56,  kind: 'hitscan', tier: 1, threat: 3,  drop: { bullets: 5 } },
+  9:    { n: 'shotgun guy',   hp: 30,   r: 20,  h: 56,  kind: 'hitscan', tier: 1, threat: 7,  drop: { shells: 4 } },
+  3001: { n: 'imp',           hp: 60,   r: 20,  h: 56,  kind: 'proj',    tier: 1, threat: 5 },
+  65:   { n: 'chaingunner',   hp: 70,   r: 20,  h: 56,  kind: 'hitscan', tier: 2, threat: 14, drop: { bullets: 10 } },
+  3002: { n: 'demon',         hp: 150,  r: 30,  h: 56,  kind: 'melee',   tier: 2, threat: 6 },
+  58:   { n: 'spectre',       hp: 150,  r: 30,  h: 56,  kind: 'melee',   tier: 2, threat: 7 },
+  3006: { n: 'lost soul',     hp: 100,  r: 16,  h: 56,  kind: 'fly',     tier: 2, threat: 4 },
+  3005: { n: 'cacodemon',     hp: 400,  r: 31,  h: 56,  kind: 'fly',     tier: 3, threat: 12 },
+  69:   { n: 'hell knight',   hp: 500,  r: 24,  h: 64,  kind: 'proj',    tier: 3, threat: 16 },
+  66:   { n: 'revenant',      hp: 300,  r: 20,  h: 56,  kind: 'proj',    tier: 3, threat: 20 },
+  3003: { n: 'baron of hell', hp: 1000, r: 24,  h: 64,  kind: 'proj',    tier: 4, threat: 25 },
+  67:   { n: 'mancubus',      hp: 600,  r: 48,  h: 64,  kind: 'proj',    tier: 4, threat: 28 },
+  68:   { n: 'arachnotron',   hp: 500,  r: 64,  h: 64,  kind: 'proj',    tier: 4, threat: 24 },
+  71:   { n: 'pain elemental', hp: 400, r: 31,  h: 56,  kind: 'fly',     tier: 4, threat: 22, rare: 10 },
+  64:   { n: 'arch-vile',     hp: 700,  r: 20,  h: 56,  kind: 'proj',    tier: 5, threat: 45, rare: 15 },
+  16:   { n: 'cyberdemon',    hp: 4000, r: 40,  h: 110, kind: 'proj',    tier: 6, threat: 90, boss: true },
+  7:    { n: 'spiderdemon',   hp: 3000, r: 128, h: 100, kind: 'hitscan', tier: 6, threat: 90, boss: true },
+};
+// dmg = damage one unit of this ammo really delivers, misses and overkill
+// included (about 70% of the textbook bullets HP/10, shells HP/70, rockets
+// HP/200, cells HP/22).
+const DIR_AMMO = {
+  bullets: { small: 2007, smallN: 10, big: 2048, bigN: 50,  dmg: 7 },
+  shells:  { small: 2008, smallN: 4,  big: 2049, bigN: 20,  dmg: 50 },
+  rockets: { small: 2010, smallN: 1,  big: 2046, bigN: 5,   dmg: 140 },
+  cells:   { small: 2047, smallN: 20, big: 17,   bigN: 100, dmg: 15 },
+};
+const DIR_WEAPONS = {
+  2001: { n: 'shotgun',         ammo: 'shells',  gives: 8 },
+  82:   { n: 'super shotgun',   ammo: 'shells',  gives: 8 },
+  2002: { n: 'chaingun',        ammo: 'bullets', gives: 20 },
+  2003: { n: 'rocket launcher', ammo: 'rockets', gives: 2 },
+  2004: { n: 'plasma rifle',    ammo: 'cells',   gives: 40 },
+  2006: { n: 'BFG 9000',        ammo: 'cells',   gives: 40 },
+  2005: { n: 'chainsaw' },
+};
+// What the difficulty dial means beyond the monster pool.
+const DIR_SKILL = {
+  easy:      { ammo: 1.9,  health: 1.3,  deaf: 0,    hitscanCap: 3, faceAway: 0.5, rank: 0 },
+  medium:    { ammo: 1.6,  health: 1.0,  deaf: 0.15, hitscanCap: 5, faceAway: 0.2, rank: 1 },
+  hard:      { ammo: 1.4,  health: 0.8,  deaf: 0.25, hitscanCap: 6, faceAway: 0,   rank: 2 },
+  nightmare: { ammo: 1.25, health: 0.65, deaf: 0.3,  hitscanCap: 8, faceAway: 0,   rank: 3 },
+};
+const DIR_DAMAGE_FLOORS = new Set([4, 5, 7, 11, 16]);
+const DIR_KEY_THINGS = { 5: 'blue', 40: 'blue', 6: 'yellow', 39: 'yellow', 13: 'red', 38: 'red' };
+// Room themes that read as a defensible "fort" (where a power weapon
+// belongs in deathmatch) and as "nooks and crannies" (the chainsaw room).
+const DIR_FORTS = new Set(['keep', 'crossfire', 'amphitheater', 'ziggurat', 'platform', 'altar',
+  'throne', 'bunker', 'courtyard', 'observatory', 'reactor']);
+const DIR_NOOKS = new Set(['catacombs', 'crypt', 'colonnade', 'library', 'mausoleum', 'gallery']);
+
+// ---- geometry probe: "what is at this point?" on a built map --------------
+function dirProbe(map) {
+  const vById = new Map(map.vertices.map(v => [v.id, v]));
+  const sdById = new Map(map.sidedefs.map(s => [s.id, s]));
+  const secById = new Map(map.sectors.map(s => [s.id, s]));
+  const lines = [], rows = new Map(), cells = new Map();
+  const ROW = 64, CELL = 128;
+  const push = (m, k, v) => { const a = m.get(k); if (a) a.push(v); else m.set(k, [v]); };
+  for (const l of map.linedefs) {
+    const a = vById.get(l.v1), b = vById.get(l.v2);
+    if (!a || !b) continue;
+    const f = (l.front === -1 || l.front == null) ? null : sdById.get(l.front);
+    const k = (l.back === -1 || l.back == null) ? null : sdById.get(l.back);
+    const L = { x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+      fs: f ? (secById.get(f.sector) || null) : null,
+      bs: k ? (secById.get(k.sector) || null) : null,
+      special: l.special | 0, tag: l.tag | 0, flags: l.flags | 0, q: 0 };
+    lines.push(L);
+    const xa = Math.min(L.x1, L.x2), xb = Math.max(L.x1, L.x2);
+    const ya = Math.min(L.y1, L.y2), yb = Math.max(L.y1, L.y2);
+    if (ya !== yb) for (let r = Math.floor(ya / ROW); r <= Math.floor(yb / ROW); r++) push(rows, r, L);
+    for (let cx = Math.floor(xa / CELL); cx <= Math.floor(xb / CELL); cx++) {
+      for (let cy = Math.floor(ya / CELL); cy <= Math.floor(yb / CELL); cy++) push(cells, cx * 100003 + cy, L);
     }
   }
-  return { rooms, connections, things };
+  // Sector under a point: the nearest line to the east decides, by which of
+  // its sides faces back at us (front = right of v1->v2).
+  const sectorAt = (x, y) => {
+    const yy = y + 0.31;
+    const row = rows.get(Math.floor(yy / ROW));
+    if (!row) return null;
+    let best = Infinity, hit = null;
+    for (const L of row) {
+      if ((L.y1 > yy) === (L.y2 > yy)) continue;
+      const xi = L.x1 + (yy - L.y1) * (L.x2 - L.x1) / (L.y2 - L.y1);
+      if (xi > x + 0.013 && xi < best) { best = xi; hit = L; }
+    }
+    if (!hit) return null;
+    return (hit.y2 - hit.y1) < 0 ? hit.fs : hit.bs;
+  };
+  // The same question asked of the nearest line to the WEST. On sound
+  // geometry the two always agree; where overlapping rooms have left a wall
+  // naming the wrong sector they do not, and nothing should be stood there.
+  const sectorAtWest = (x, y) => {
+    const yy = y + 0.31;
+    const row = rows.get(Math.floor(yy / ROW));
+    if (!row) return null;
+    let best = -Infinity, hit = null;
+    for (const L of row) {
+      if ((L.y1 > yy) === (L.y2 > yy)) continue;
+      const xi = L.x1 + (yy - L.y1) * (L.x2 - L.x1) / (L.y2 - L.y1);
+      if (xi < x - 0.013 && xi > best) { best = xi; hit = L; }
+    }
+    if (!hit) return null;
+    return (hit.y2 - hit.y1) < 0 ? hit.bs : hit.fs;
+  };
+  let stamp = 0;
+  const near = (x, y, r) => {
+    const out = [];
+    const x0 = x - r, x1 = x + r, y0 = y - r, y1 = y + r;
+    stamp++;
+    for (let cx = Math.floor(x0 / CELL); cx <= Math.floor(x1 / CELL); cx++) {
+      for (let cy = Math.floor(y0 / CELL); cy <= Math.floor(y1 / CELL); cy++) {
+        const cell = cells.get(cx * 100003 + cy);
+        if (!cell) continue;
+        for (const L of cell) {
+          if (L.q === stamp) continue;
+          L.q = stamp;
+          if (Math.max(L.x1, L.x2) < x0 || Math.min(L.x1, L.x2) > x1 ||
+              Math.max(L.y1, L.y2) < y0 || Math.min(L.y1, L.y2) > y1) continue;
+          const dx = L.x2 - L.x1, dy = L.y2 - L.y1;
+          let pos = 0, neg = 0;
+          for (const [px, py] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+            const c = dx * (py - L.y1) - dy * (px - L.x1);
+            if (c > 0) pos++; else if (c < 0) neg++;
+          }
+          if (pos === 4 || neg === 4) continue;
+          out.push(L);
+        }
+      }
+    }
+    return out;
+  };
+  // Can a thing of radius r and height h be put here and move away again?
+  // Mirrors what the engine checks for a spawn: it stands in an open sector
+  // with headroom, and its box touches no wall, no step it could not take,
+  // no moving sector and no trigger line. Returns the sector, or null.
+  const canStand = (x, y, r, h) => {
+    const s = sectorAt(x, y);
+    if (!s || s.ceilH - s.floorH < h || s.tag) return null;
+    if (sectorAtWest(x, y) !== s) return null;
+    for (const L of near(x, y, r)) {
+      if (!L.fs || !L.bs) return null;
+      if (L.special || (L.flags & 1)) return null;
+      const A = L.fs, B = L.bs;
+      if (A === B) continue;
+      if (A.ceilH <= A.floorH || B.ceilH <= B.floorH) return null;
+      if (A.tag || B.tag) return null;
+      if (Math.min(A.ceilH, B.ceilH) - Math.max(A.floorH, B.floorH) < h) return null;
+      if (Math.abs(A.floorH - B.floorH) > 24) return null;
+    }
+    return s;
+  };
+  return { lines, sectors: map.sectors, sectorAt, near, canStand };
+}
+
+// ---- the walk graph: where a PLAYER can get to ----------------------------
+// Directed: drop any height, climb 24, doors and lifts both ways, teleporters
+// one way. Key doors carry their colour so the flood can be run with any set
+// of keys in hand.
+function dirWalk(probe) {
+  const DOORS = { 1: '', 31: '', 117: '', 118: '', 26: 'blue', 32: 'blue',
+    27: 'yellow', 34: 'yellow', 28: 'red', 33: 'red' };
+  const LIFTS = new Set([10, 21, 62, 88, 120, 121, 122, 123]);
+  const liftTags = new Set();
+  for (const L of probe.lines) if (LIFTS.has(L.special) && L.tag) liftTags.add(L.tag);
+  const isLift = (s) => !!(s.tag && liftTags.has(s.tag));
+  const fwd = new Map(), rev = new Map();
+  const edge = (a, b, key) => {
+    const fa = fwd.get(a); if (fa) fa.push({ to: b, key }); else fwd.set(a, [{ to: b, key }]);
+    const rb = rev.get(b); if (rb) rb.push({ to: a, key }); else rev.set(b, [{ to: a, key }]);
+  };
+  const locks = new Set();
+  for (const L of probe.lines) {
+    const A = L.fs, B = L.bs;
+    if (!A || !B || A === B) continue;
+    if (DOORS[L.special] !== undefined) {
+      const key = DOORS[L.special] || null;
+      if (key) locks.add(key);
+      edge(A, B, key); edge(B, A, key);
+      continue;
+    }
+    if (L.flags & 1) continue;
+    if (A.ceilH <= A.floorH || B.ceilH <= B.floorH) continue;
+    if (isLift(A) || isLift(B)) { edge(A, B, null); edge(B, A, null); continue; }
+    if (Math.min(A.ceilH, B.ceilH) - Math.max(A.floorH, B.floorH) < 56) continue;
+    if (B.floorH - A.floorH <= 24) edge(A, B, null);
+    if (A.floorH - B.floorH <= 24) edge(B, A, null);
+  }
+  const byTag = new Map();
+  for (const s of probe.sectors) {
+    if (!s.tag) continue;
+    const a = byTag.get(s.tag); if (a) a.push(s); else byTag.set(s.tag, [s]);
+  }
+  for (const L of probe.lines) {
+    if (L.special !== 39 && L.special !== 97) continue;
+    for (const from of [L.fs, L.bs]) {
+      if (!from) continue;
+      for (const d of byTag.get(L.tag) || []) edge(from, d, null);
+    }
+  }
+  // keys: a Set of colours in hand, or null for "every door opens".
+  const flood = (start, g, keys) => {
+    const seen = new Set();
+    if (!start) return seen;
+    seen.add(start);
+    const q = [start];
+    while (q.length) {
+      const c = q.pop();
+      for (const e of g.get(c) || []) {
+        if (e.key && keys && !keys.has(e.key)) continue;
+        if (!seen.has(e.to)) { seen.add(e.to); q.push(e.to); }
+      }
+    }
+    return seen;
+  };
+  return { fwd, rev, flood, locks };
+}
+
+// Play the level's lock-and-key puzzle on the built map: flood from the
+// start, pick up whatever keys are in reach, flood again, until nothing new
+// opens. ok = every locked colour was obtained and the exit could be used.
+function dirKeyProgress(probe, walk, things) {
+  const p1 = things.find(t => t.type === 1);
+  const start = p1 ? probe.sectorAt(p1.x, p1.y) : null;
+  const keyThings = things.filter(t => DIR_KEY_THINGS[t.type])
+    .map(t => ({ colour: DIR_KEY_THINGS[t.type], sec: probe.sectorAt(t.x, t.y) }));
+  const keys = new Set();
+  let F = walk.flood(start, walk.fwd, keys);
+  for (let guard = 0; guard < 4; guard++) {
+    let grew = false;
+    for (const k of keyThings) {
+      if (k.sec && F.has(k.sec) && !keys.has(k.colour)) { keys.add(k.colour); grew = true; }
+    }
+    if (!grew) break;
+    F = walk.flood(start, walk.fwd, keys);
+  }
+  let hasExit = false, exitOk = false;
+  for (const L of probe.lines) {
+    if (L.special !== 11 && L.special !== 51 && L.special !== 52 && L.special !== 124) continue;
+    hasExit = true;
+    if ((L.fs && F.has(L.fs)) || (L.bs && F.has(L.bs))) exitOk = true;
+  }
+  const missing = [...walk.locks].filter(c => !keys.has(c));
+  return { start, reach: F, keys, hasExit, exitOk, missing,
+    ok: !!start && missing.length === 0 && (!hasExit || exitOk) };
+}
+
+// ---- the room graph (from the connection specs) ---------------------------
+function dirGraph(rooms, connections, startIdx) {
+  const idx = new Map(rooms.map((r, i) => [r.id, i]));
+  const adj = rooms.map(() => []);
+  for (const c of connections) {
+    const a = idx.get(c.fromId), b = idx.get(c.toId);
+    if (a == null || b == null || a === b) continue;
+    adj[a].push({ to: b, conn: c }); adj[b].push({ to: a, conn: c });
+  }
+  const depth = rooms.map(() => -1), parent = rooms.map(() => -1), via = rooms.map(() => null);
+  const order = [];
+  depth[startIdx] = 0;
+  const q = [startIdx];
+  for (let h = 0; h < q.length; h++) {
+    const c = q[h]; order.push(c);
+    for (const e of adj[c]) {
+      if (depth[e.to] !== -1) continue;
+      depth[e.to] = depth[c] + 1; parent[e.to] = c; via[e.to] = e.conn; q.push(e.to);
+    }
+  }
+  let maxDepth = 0;
+  for (const d of depth) if (d > maxDepth) maxDepth = d;
+  // A room the specs never joined to anything: treat it as the far end.
+  for (let i = 0; i < rooms.length; i++) if (depth[i] === -1) { depth[i] = maxDepth; order.push(i); }
+  const children = rooms.map(() => []);
+  for (let i = 0; i < rooms.length; i++) if (parent[i] !== -1) children[parent[i]].push(i);
+  const pathTo = (i) => { const p = []; for (let c = i; c !== -1; c = parent[c]) p.unshift(c); return p; };
+  return { adj, depth, parent, via, order, maxDepth, children, pathTo };
+}
+
+// Deepest room = the exit. Ties go to the one farthest from the start.
+function dirPickExit(rooms, g, startIdx, allowed) {
+  let best = -1, bestScore = -1;
+  for (let i = 0; i < rooms.length; i++) {
+    if (i === startIdx || (allowed && !allowed(i))) continue;
+    const d = Math.hypot(rooms[i].cx - rooms[startIdx].cx, rooms[i].cy - rooms[startIdx].cy);
+    const score = g.depth[i] * 1e6 + d;
+    if (score > bestScore) { bestScore = score; best = i; }
+  }
+  return best === -1 ? startIdx : best;
+}
+
+// Lock doors along the start -> exit path and choose a room for each key.
+// Returns [{ colour, conn, keyRoom }]; sets conn.key on the chosen doors.
+function dirPlanLocks(rooms, connections, g, startIdx, exitIdx, rng, allowed) {
+  for (const c of connections) if (c.key) delete c.key;
+  const path = g.pathTo(exitIdx);
+  const E = path.length - 1;
+  const want = (rooms.length >= 28 && E >= 9) ? 3 : (rooms.length >= 14 && E >= 6) ? 2
+    : (rooms.length >= 5 && E >= 3) ? 1 : 0;
+  if (!want) return [];
+  const colours = ['blue', 'yellow', 'red'];
+  for (let i = colours.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1)); const t = colours[i]; colours[i] = colours[j]; colours[j] = t;
+  }
+  const fracs = want === 1 ? [0.6] : want === 2 ? [0.4, 0.75] : [0.3, 0.55, 0.8];
+  const onPath = new Set(path);
+  const inSubtree = (i, root) => { for (let c = i; c !== -1; c = g.parent[c]) if (c === root) return true; return false; };
+  const locks = [];
+  let prevEdge = 0;          // the previous lock's edge index (0 = none yet)
+  const taken = new Set();
+  for (let k = 0; k < want; k++) {
+    // Edge j joins path[j] -> path[j+1]. Never the very first door.
+    const j = Math.max(prevEdge + 1, Math.min(E - 1, Math.round(fracs[k] * E)));
+    if (j < 1 || j > E - 1) continue;
+    const conn = g.via[path[j + 1]];
+    // Only a true corridor carries a lock: it has doors to lock.
+    if (!conn || conn.kind !== 'corridor' || String(conn.id).indexOf('ewc') !== 0) continue;
+    // The key may be anywhere the player can get to WITHOUT this door —
+    // everything outside the subtree behind it — and is best somewhere they
+    // had no other reason to go: the deepest side room since the last lock.
+    const behind = path[j + 1], since = path[prevEdge];
+    let keyRoom = -1, keyScore = -1;
+    for (let i = 0; i < rooms.length; i++) {
+      if (i === startIdx || taken.has(i) || inSubtree(i, behind) || !inSubtree(i, since)) continue;
+      if (allowed && !allowed(i)) continue;
+      const score = (onPath.has(i) ? 0 : 1000) + g.depth[i] + rng() * 0.5;
+      if (score > keyScore) { keyScore = score; keyRoom = i; }
+    }
+    if (keyRoom === -1) continue;
+    conn.key = colours[k];
+    taken.add(keyRoom);
+    locks.push({ colour: colours[k], conn, keyRoom, doorFrom: path[j], doorTo: behind });
+    prevEdge = j;
+  }
+  return locks;
+}
+
+// ---- per-room standing spots ----------------------------------------------
+// shared = true lists every spot inside each room even where rooms overlap
+// (for asking "can this room be reached?"); otherwise an overlapped spot
+// belongs to the first room only, so nothing is placed on it twice.
+function dirRoomSpots(rooms, probe, okSet, shared) {
+  const claimed = new Set();
+  return rooms.map((r) => {
+    const poly = shapeShifterRoomPolygon(r), bb = shapeShifterRoomBBox(r);
+    const spots = [];
+    const heights = new Map();
+    for (let x = r.cx - Math.floor((r.cx - bb.minX) / 64) * 64; x <= bb.maxX; x += 64) {
+      for (let y = r.cy - Math.floor((r.cy - bb.minY) / 64) * 64; y <= bb.maxY; y += 64) {
+        if (!pointInPolygon(x, y, poly)) continue;
+        const key = x + ',' + y;
+        if (!shared && claimed.has(key)) continue;
+        const s = probe.canStand(x, y, 16, 56);
+        if (!s) continue;
+        claimed.add(key);
+        const ok = okSet.has(s);
+        spots.push({ x, y, s, fl: s.floorH, ok, hurt: DIR_DAMAGE_FLOORS.has(s.special) });
+        if (ok) heights.set(s.floorH, (heights.get(s.floorH) || 0) + 1);
+      }
+    }
+    let mainH = 0, n = -1;
+    for (const [h, c] of heights) if (c > n) { n = c; mainH = h; }
+    const half = (r.type === 'square' ? Math.min(r.w, r.h) : 2 * r.r * 0.9) / 2;
+    return { r, spots, mainH, half, okCount: spots.filter(s => s.ok).length };
+  });
+}
+
+// ---- the director ---------------------------------------------------------
+// lvl = { rooms, connections, things }, map = its built map. Returns
+// { things, report }; things replaces lvl.things (P1 and the exit marker are
+// carried over, P1 moved if it was standing somewhere unsafe).
+function dirPlaceThings(lvl, map, opts) {
+  const rng = opts.rng, mode = opts.mode === 'arena' ? 'arena' : 'sp';
+  const skill = DIR_SKILL[opts.difficulty] || DIR_SKILL.medium;
+  const pool = ETHER_MONSTERS[opts.difficulty] || ETHER_MONSTERS.medium;
+  const rooms = lvl.rooms;
+  const probe = opts.probe || dirProbe(map), walk = opts.walk || dirWalk(probe);
+  const sn = (v) => Math.round(v / 8) * 8;
+  const report = { mode, notes: [], weapons: [], locks: [], monsters: { easy: 0, medium: 0, hard: 0 },
+    hp: 0, ammoDamage: 0, health: 0, threat: 0, dmStarts: 0, deaf: 0 };
+  const out = [];
+  const placed = [];               // { x, y, r } of everything put down
+  const free = (x, y, r) => {
+    for (const p of placed) {
+      const d = r + p.r + 8;
+      if (Math.abs(p.x - x) < d && Math.abs(p.y - y) < d) return false;
+    }
+    return true;
+  };
+  const put = (type, x, y, angle, flags, r) => {
+    out.push({ type, x, y, angle: ((Math.round(angle / 45) * 45) % 360 + 360) % 360, flags: flags == null ? 7 : flags });
+    placed.push({ x, y, r: r || 20 });
+  };
+  const deg = (dx, dy) => Math.atan2(dy, dx) * 180 / Math.PI;
+
+  // -- start: keep the layout's P1 room, but stand on verified ground -------
+  const startMark = lvl.things.find(t => t.type === 1);
+  const exitMarks = lvl.things.filter(t => t.type === EXIT_PILLAR_TYPE);
+  let startIdx = 0, bestD = Infinity;
+  rooms.forEach((r, i) => {
+    const d = startMark ? Math.hypot(r.cx - startMark.x, r.cy - startMark.y) : (i === 0 ? 0 : 1);
+    if (d < bestD) { bestD = d; startIdx = i; }
+  });
+  const g = dirGraph(rooms, lvl.connections, startIdx);
+  let p1 = startMark ? { x: startMark.x, y: startMark.y } : { x: rooms[startIdx].cx, y: rooms[startIdx].cy };
+  const safeStart = (x, y) => {
+    const s = probe.canStand(x, y, 24, 56);
+    return s && !DIR_DAMAGE_FLOORS.has(s.special) ? s : null;
+  };
+  if (!safeStart(p1.x, p1.y)) {
+    const r = rooms[startIdx];
+    let found = null;
+    for (let ring = 1; ring <= 12 && !found; ring++) {
+      for (let k = 0; k < 12 && !found; k++) {
+        const a = (k / 12) * Math.PI * 2;
+        const x = sn(r.cx + Math.cos(a) * ring * 40), y = sn(r.cy + Math.sin(a) * ring * 40);
+        if (safeStart(x, y)) found = { x, y };
+      }
+    }
+    if (found) p1 = found;
+  }
+  const home = probe.sectorAt(p1.x, p1.y);
+  // SAFE GROUND: everywhere the player can get to and still finish the level
+  // from (all doors open — the lock puzzle is checked separately). Anything
+  // that must be picked up goes only there, so a key or a weapon can never
+  // sit in a one-way pocket. With no reachable exit, "finish" means "get back
+  // to the start". In an arena the ground must also be reachable FROM the
+  // exit, so every start can reach every other start.
+  const F = walk.flood(home, walk.fwd, null);
+  const exitSecs = [];
+  for (const L of probe.lines) if (L.special === 11 && L.fs && F.has(L.fs)) exitSecs.push(L.fs);
+  const okSet = new Set();
+  if (exitSecs.length) {
+    const canFinish = new Set(), fromExit = new Set();
+    for (const es of exitSecs) {
+      for (const s of walk.flood(es, walk.rev, null)) canFinish.add(s);
+      if (mode === 'arena') for (const s of walk.flood(es, walk.fwd, null)) fromExit.add(s);
+    }
+    for (const s of F) if (canFinish.has(s) && (mode !== 'arena' || fromExit.has(s))) okSet.add(s);
+  } else {
+    const R = walk.flood(home, walk.rev, null);
+    for (const s of F) if (R.has(s)) okSet.add(s);
+  }
+  const info = dirRoomSpots(rooms, probe, okSet);
+  // Direction the player ARRIVES from, per room (unit vector, room centre ->
+  // the room before it). The start room looks toward its first way out.
+  const entry = rooms.map((r, i) => {
+    let o = g.parent[i];
+    if (o === -1) o = g.children[i].length ? g.children[i][0] : -1;
+    if (o === -1) return { x: 1, y: 0 };
+    const dx = rooms[o].cx - r.cx, dy = rooms[o].cy - r.cy, d = Math.hypot(dx, dy) || 1;
+    return { x: dx / d, y: dy / d };
+  });
+  put(1, p1.x, p1.y, deg(entry[startIdx].x, entry[startIdx].y), 7, 16);
+  for (const e of exitMarks) { out.push({ ...e }); placed.push({ x: e.x, y: e.y, r: 48 }); }
+  const exitIdx = (() => {
+    if (!exitMarks.length) return -1;
+    let b = -1, bd = Infinity;
+    rooms.forEach((r, i) => { const d = Math.hypot(r.cx - exitMarks[0].x, r.cy - exitMarks[0].y); if (d < bd) { bd = d; b = i; } });
+    return b;
+  })();
+  const path = exitIdx === -1 ? [startIdx] : g.pathTo(exitIdx);
+  const pathPos = new Map(path.map((ri, j) => [ri, j]));
+  // t = how far through the level a room is, 0 at the start and 1 at the
+  // exit. A side room takes the t of the place it branches off.
+  const tOf = rooms.map((r, i) => {
+    let c = i;
+    while (c !== -1 && !pathPos.has(c)) c = g.parent[c];
+    const base = c === -1 ? g.depth[i] / Math.max(1, g.maxDepth) : pathPos.get(c) / Math.max(1, path.length - 1);
+    return Math.max(0, Math.min(1, base));
+  });
+  const isLeaf = (i) => g.adj[i].length <= 1 && i !== startIdx && i !== exitIdx;
+  const keyRoomOf = new Map((opts.locks || []).map(l => [l.keyRoom, l.colour]));
+
+  // -- spot picking ---------------------------------------------------------
+  // score(spot) higher = better; pred filters. r/h = the thing's size.
+  const pick = (ri, r, h, pred, score) => {
+    const I = info[ri];
+    let best = null, bs = -Infinity;
+    for (const s of I.spots) {
+      if (s.used || (pred && !pred(s))) continue;
+      if (!free(s.x, s.y, r)) continue;
+      if (r > 16 || h > 56) { if (!probe.canStand(s.x, s.y, r + 4, h)) continue; }
+      const v = (score ? score(s) : 0) + rng() * 8;
+      if (v > bs) { bs = v; best = s; }
+    }
+    return best;
+  };
+  const along = (ri, s) => (s.x - rooms[ri].cx) * entry[ri].x + (s.y - rooms[ri].cy) * entry[ri].y;
+  const across = (ri, s) => -(s.x - rooms[ri].cx) * entry[ri].y + (s.y - rooms[ri].cy) * entry[ri].x;
+  const centreDist = (ri, s) => Math.hypot(s.x - rooms[ri].cx, s.y - rooms[ri].cy);
+  const spread = (s) => {
+    let m = 1e9;
+    for (const p of placed) { const d = Math.hypot(p.x - s.x, p.y - s.y); if (d < m) m = d; }
+    return Math.min(m, 600);
+  };
+  const safeItem = (s) => s.ok && !s.hurt;
+  // The room's showpiece spot: reachable, as central as it gets.
+  const landmark = (ri, r) => pick(ri, r || 20, 16, safeItem, (s) => -centreDist(ri, s));
+  const item = (type, ri, score, pred) => {
+    const s = pick(ri, 20, 16, pred || safeItem, score || ((sp) => spread(sp)));
+    if (!s) return null;
+    s.used = true; put(type, s.x, s.y, 0, 7, 20);
+    return s;
+  };
+  // A row of the same pickup, laid out side by side from an anchor spot.
+  const cluster = (type, n, ri, score) => {
+    let anchor = null;
+    for (let k = 0; k < n; k++) {
+      const s = pick(ri, 20, 16, safeItem, anchor
+        ? ((sp) => -Math.hypot(sp.x - anchor.x, sp.y - anchor.y))
+        : (score || ((sp) => spread(sp))));
+      if (!s) return k;
+      s.used = true; put(type, s.x, s.y, 0, 7, 20);
+      if (!anchor) anchor = s;
+    }
+    return n;
+  };
+
+  // ========================================================================
+  // ARENA (co-op + deathmatch in one level)
+  // ========================================================================
+  const dmStarts = [];
+  if (mode === 'arena') {
+    // P2-P4 beside P1: co-op expects its four starts together.
+    const er = entry[startIdx];
+    const side = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, 1], [-1, 1], [1, -1], [-2, 0], [2, 0], [0, -2], [0, 2]];
+    let pn = 2;
+    for (const [ox, oy] of side) {
+      if (pn > 4) break;
+      const x = p1.x + ox * 64, y = p1.y + oy * 64;
+      if (!safeStart(x, y) || !okSet.has(probe.sectorAt(x, y)) || !free(x, y, 16)) continue;
+      put(pn++, x, y, deg(er.x, er.y), 7, 16);
+    }
+    for (; pn <= 4; pn++) {                   // no room beside P1: nearest safe ground
+      const s = pick(startIdx, 24, 56, safeItem, (sp) => -Math.hypot(sp.x - p1.x, sp.y - p1.y));
+      if (s) { s.used = true; put(pn, s.x, s.y, deg(er.x, er.y), 7, 16); }
+      else put(pn, p1.x, p1.y, deg(er.x, er.y), 7, 0);
+    }
+    // Deathmatch starts: ten, mutually far apart, well clear of walls.
+    const want = 10;
+    const hosts = [];
+    const usable = rooms.map((r, i) => i).filter(i => info[i].okCount >= 4);
+    while (hosts.length < Math.min(want, usable.length)) {
+      let best = -1, bd = -1;
+      for (const i of usable) {
+        if (hosts.includes(i)) continue;
+        let d = 1e9;
+        for (const hI of hosts) d = Math.min(d, Math.hypot(rooms[i].cx - rooms[hI].cx, rooms[i].cy - rooms[hI].cy));
+        if (!hosts.length) d = Math.hypot(rooms[i].cx - rooms[startIdx].cx, rooms[i].cy - rooms[startIdx].cy);
+        if (d > bd) { bd = d; best = i; }
+      }
+      if (best === -1) break;
+      hosts.push(best);
+    }
+    const startAt = (ri, clear) => {
+      const s = pick(ri, clear, 56, (sp) => safeItem(sp) && sp.fl >= info[ri].mainH - 24, (sp) => {
+        let m = 600;
+        for (const d of dmStarts) m = Math.min(m, Math.hypot(d.x - sp.x, d.y - sp.y));
+        return m - centreDist(ri, sp) * 0.25;
+      });
+      if (!s) return false;
+      s.used = true;
+      const cd = centreDist(ri, s);
+      const a = cd > 48 ? deg(rooms[ri].cx - s.x, rooms[ri].cy - s.y) : deg(entry[ri].x, entry[ri].y);
+      put(11, s.x, s.y, a, 7, 20);
+      dmStarts.push({ x: s.x, y: s.y, ri });
+      return true;
+    };
+    for (const ri of hosts) if (!startAt(ri, 48)) startAt(ri, 20);
+    // Fewer rooms than starts: go round again, keeping starts well apart.
+    for (let lap = 0; lap < 6 && dmStarts.length < want; lap++) {
+      for (const ri of usable) {
+        if (dmStarts.length >= want) break;
+        const before = dmStarts.length;
+        const s = pick(ri, 32, 56, (sp) => safeItem(sp) && dmStarts.every(d => Math.hypot(d.x - sp.x, d.y - sp.y) >= 256),
+          (sp) => spread(sp));
+        if (s) { s.used = true; put(11, s.x, s.y, deg(rooms[ri].cx - s.x, rooms[ri].cy - s.y), 7, 20); dmStarts.push({ x: s.x, y: s.y, ri }); }
+        if (dmStarts.length === before) continue;
+      }
+    }
+    // The engine refuses a deathmatch with fewer than four starts.
+    for (let k = 0; dmStarts.length < 4; k++) {
+      put(11, p1.x, p1.y, deg(er.x, er.y), 7, 0);
+      dmStarts.push({ x: p1.x, y: p1.y, ri: startIdx });
+      if (k === 0) report.notes.push('too little open ground for four separate deathmatch starts');
+    }
+    report.dmStarts = dmStarts.length;
+    // Starts must stay empty: whoever respawns there telefrags the occupant.
+    for (const d of dmStarts) placed.push({ x: d.x, y: d.y, r: 56 });
+    // A shotgun within a few steps of every start.
+    for (const d of dmStarts) {
+      const s = pick(d.ri, 20, 16, (sp) => safeItem(sp) && Math.hypot(sp.x - d.x, sp.y - d.y) <= 224,
+        (sp) => -Math.abs(Math.hypot(sp.x - d.x, sp.y - d.y) - 128));
+      if (s) { s.used = true; put(2001, s.x, s.y, 0, 7, 20); }
+    }
+    report.weapons.push('shotgun x' + dmStarts.length);
+    // Power weapons: as far from each other as the level allows, in the
+    // rooms that make the best forts, each with one box of its ammo.
+    const power = [2003, 2002, 2004, 82];
+    if (rooms.length >= 20) power.push(2003);
+    if (rooms.length >= 30) power.push(2004, 2002);
+    const powerRooms = [];
+    for (const w of power) {
+      let best = -1, bsc = -Infinity;
+      for (const i of usable) {
+        if (powerRooms.includes(i)) continue;
+        let d = 4000;
+        for (const pI of powerRooms) d = Math.min(d, Math.hypot(rooms[i].cx - rooms[pI].cx, rooms[i].cy - rooms[pI].cy));
+        const sc = d + (DIR_FORTS.has(rooms[i].feature) ? 700 : 0) + info[i].okCount * 2 + rng() * 60;
+        if (sc > bsc) { bsc = sc; best = i; }
+      }
+      if (best === -1) break;
+      powerRooms.push(best);
+      const s = landmark(best);
+      if (!s) continue;
+      s.used = true; put(w, s.x, s.y, 0, 7, 20);
+      const W = DIR_WEAPONS[w];
+      item(DIR_AMMO[W.ammo].big, best, (sp) => -Math.hypot(sp.x - s.x, sp.y - s.y));
+      report.weapons.push(W.n);
+    }
+    // The chainsaw lives in the room with the most nooks and crannies.
+    {
+      let best = -1, bsc = -Infinity;
+      for (const i of usable) {
+        if (powerRooms.includes(i)) continue;
+        const sc = (DIR_NOOKS.has(rooms[i].feature) ? 1000 : 0) - info[i].okCount + rng() * 20;
+        if (sc > bsc) { bsc = sc; best = i; }
+      }
+      if (best !== -1 && item(2005, best, (sp) => centreDist(best, sp))) report.weapons.push('chainsaw');
+    }
+    // Small ammo everywhere a player passes: one or two in every room and one
+    // in the middle of every corridor. Nothing respawns in classic
+    // deathmatch, so it is laid thick but in small pickups.
+    const smalls = [2008, 2007, 2010, 2008, 2047, 2007];
+    let rot = Math.floor(rng() * smalls.length);
+    for (const i of usable) {
+      item(smalls[rot++ % smalls.length], i);
+      if (info[i].okCount >= 30) item(smalls[rot++ % smalls.length], i);
+    }
+    for (const c of lvl.connections) {
+      if (c.kind !== 'corridor') continue;
+      const a = rooms.find(r => r.id === c.fromId), b = rooms.find(r => r.id === c.toId);
+      if (!a || !b) continue;
+      const x = sn((a.cx + b.cx) / 2), y = sn((a.cy + b.cy) / 2);
+      const s = probe.canStand(x, y, 20, 56);
+      if (s && okSet.has(s) && !DIR_DAMAGE_FLOORS.has(s.special) && free(x, y, 20)) {
+        put(smalls[rot++ % smalls.length], x, y, 0, 7, 20);
+      }
+    }
+    // Health is a low priority in deathmatch: a stimpack in every other
+    // room, a medikit in every fifth. Armour far apart. No backpacks.
+    usable.forEach((i, k) => {
+      if (k % 5 === 4) item(2012, i); else if (k % 2 === 1) item(2011, i);
+    });
+    const armour = [2018];
+    if (rooms.length >= 10) armour.push(2019);
+    if (rooms.length >= 20) armour.push(2018);
+    if (rooms.length >= 16) armour.push(2013);       // one soulsphere, never more
+    const armourRooms = [];
+    for (const a of armour) {
+      let best = -1, bd = -1;
+      for (const i of usable) {
+        if (armourRooms.includes(i)) continue;
+        let d = 4000;
+        for (const q of armourRooms.concat(powerRooms)) d = Math.min(d, Math.hypot(rooms[i].cx - rooms[q].cx, rooms[i].cy - rooms[q].cy));
+        if (d + rng() * 60 > bd) { bd = d + rng() * 60; best = i; }
+      }
+      if (best === -1) break;
+      armourRooms.push(best);
+      const s = landmark(best);
+      if (s) { s.used = true; put(a, s.x, s.y, 0, 7, 20); }
+    }
+  }
+
+  // ========================================================================
+  // MONSTERS (both modes)
+  // ========================================================================
+  const N = Math.max(0, opts.enemyCount | 0);
+  const total = mode === 'sp' ? Math.round(N * 1.4) : N;
+  const lo = Math.min(...pool.map(t => DIR_MONSTERS[t].tier)), hi = Math.max(...pool.map(t => DIR_MONSTERS[t].tier));
+  const roomHp = rooms.map(() => 0), roomThreat = rooms.map(() => 0), roomBig = rooms.map(() => 0);
+  const roomDrop = rooms.map(() => ({ bullets: 0, shells: 0 }));
+  {
+    const elig = [];
+    const weight = rooms.map((r, i) => {
+      const I = info[i];
+      if (I.okCount < 4) return 0;
+      if (mode === 'sp' && i === startIdx) return 0;        // the start room stays clean
+      let w = Math.sqrt(I.okCount);
+      if (mode === 'sp') {
+        w *= 0.6 + 0.8 * tOf[i];                              // ramp toward the exit
+        if (g.parent[i] === startIdx) w *= 0.5;               // a gentle first room
+        if (g.depth[i] % 3 === 0) w *= 0.65;                  // every third room is a breather
+        if (i === exitIdx) w *= 1.5;                          // the exit is defended
+        if (keyRoomOf.has(i)) w *= 1.3;                       // and so is each key
+      }
+      elig.push(i);
+      return w;
+    });
+    const cap = rooms.map((r, i) => weight[i] ? Math.min(20, Math.floor(info[i].okCount * 0.45)) : 0);
+    const count = rooms.map(() => 0);
+    let left = Math.min(total, cap.reduce((a, b) => a + b, 0));
+    if (left < total) report.notes.push('room for only ' + left + ' of ' + total + ' monsters — the rest were left out');
+    while (left > 0) {
+      let sumW = 0;
+      for (const i of elig) if (count[i] < cap[i]) sumW += weight[i];
+      if (!sumW) break;
+      let given = 0;
+      const want = elig.filter(i => count[i] < cap[i]).map(i => ({ i, f: left * weight[i] / sumW }));
+      for (const w of want) {
+        const n = Math.min(cap[w.i] - count[w.i], Math.floor(w.f));
+        count[w.i] += n; given += n; w.rem = w.f - Math.floor(w.f);
+      }
+      left -= given;
+      want.sort((a, b) => b.rem - a.rem);
+      for (const w of want) {
+        if (left <= 0) break;
+        if (count[w.i] < cap[w.i]) { count[w.i]++; left--; given++; }
+      }
+      if (!given) break;
+    }
+    let bossUsed = false, serial = 0;
+    const rareUsed = new Map();
+    // Skill tiers, dealt round the whole level so the totals come out exact:
+    // of every 7 monsters, 3 appear on all skills, 2 more from skill 3 up and
+    // the last 2 on skills 4-5 only (60% / 100% / 140% of the dial).
+    const SKILL_DEAL = [7, 6, 4, 7, 6, 4, 7];
+    // Nothing may stand where it can hit the player in the first second:
+    // not in the start room, and not within 384 of the start through an
+    // open seam either (overlapping rooms share one space).
+    const sr = rooms[startIdx];
+    const srHx = (sr.type === 'square' ? sr.w / 2 : sr.r), srHy = (sr.type === 'square' ? sr.h / 2 : sr.r);
+    const clearOfStart = (s) => mode !== 'sp' ||
+      !((Math.abs(s.x - sr.cx) < srHx && Math.abs(s.y - sr.cy) < srHy) || Math.hypot(s.x - p1.x, s.y - p1.y) < 384);
+    const mpick = (ri, r, h, pred, score) => pick(ri, r, h, (s) => clearOfStart(s) && pred(s), score);
+    const hitscanIn = rooms.map(() => 0);
+    // One monster into room ri; false if the room has no spot left for any
+    // of the kinds it may hold. `relaxed` is the second pass, which only
+    // asks for somewhere to stand.
+    const placeIn = (ri, relaxed) => {
+      const I = info[ri], e = entry[ri];
+      const t = mode === 'sp' ? tOf[ri] : 0.6;
+      let tierCap = Math.round(lo + (hi - lo) * Math.max(0, Math.min(1, 0.2 + 0.9 * t)));
+      if (mode === 'sp' && (ri === exitIdx || keyRoomOf.has(ri))) tierCap++;
+      const fused = rooms.some((o, k) => k !== ri && Math.abs(o.cx - rooms[ri].cx) < (info[k].half + I.half) * 0.9 &&
+        Math.abs(o.cy - rooms[ri].cy) < (info[k].half + I.half) * 0.9);
+      // Overlapping rooms are one open space: a shot in one wakes them all,
+      // so more of their monsters hold still until they actually see you.
+      const deafShare = Math.min(0.6, skill.deaf + (fused && skill.rank > 0 ? 0.25 : 0));
+      const doorX = rooms[ri].cx + e.x * I.half, doorY = rooms[ri].cy + e.y * I.half;
+      {
+        const sk = mode === 'sp' ? SKILL_DEAL[serial % 7] : 7;
+        let type = 0, M = null, spot = null, deaf = false;
+        for (let tries = 0; tries < 8 && !spot; tries++) {
+          let cands = pool.filter(tp => {
+            const m = DIR_MONSTERS[tp];
+            if (m.tier > Math.max(lo, tierCap)) return false;
+            if (m.boss && (bossUsed || mode !== 'sp' || ri !== exitIdx || rooms.length < 8)) return false;
+            if (m.rare && (rareUsed.get(tp) || 0) >= Math.max(1, Math.floor(rooms.length / m.rare))) return false;
+            if (m.kind === 'hitscan' && hitscanIn[ri] >= skill.hitscanCap) return false;
+            return true;
+          });
+          if (!cands.length) cands = pool.filter(tp => !DIR_MONSTERS[tp].boss && DIR_MONSTERS[tp].tier <= Math.max(lo, tierCap));
+          if (!cands.length) cands = pool.filter(tp => !DIR_MONSTERS[tp].boss);
+          if (!cands.length) break;
+          type = cands[Math.floor(rng() * cands.length)];
+          M = DIR_MONSTERS[type];
+          const ranged = M.kind === 'proj' || M.kind === 'hitscan';
+          const awayFromDoor = (s) => Math.min(Math.hypot(s.x - doorX, s.y - doorY), 320) * 0.5;
+          deaf = false;
+          if (!relaxed && ranged && !M.boss && rng() < deafShare) {
+            // Either side of the way in, behind the player as they enter.
+            spot = mpick(ri, M.r, M.h, (s) => s.ok && along(ri, s) > I.half * 0.15 && Math.abs(across(ri, s)) >= 96,
+              (s) => Math.abs(across(ri, s)) + along(ri, s) * 0.5);
+            if (spot) deaf = true;
+          }
+          if (!relaxed && !spot && ranged && rng() < 0.35) {
+            // High ground, where the player can still see and shoot back.
+            spot = mpick(ri, M.r, M.h, (s) => s.fl >= I.mainH + 24 && s.fl <= I.mainH + 136,
+              (s) => s.fl - I.mainH + awayFromDoor(s));
+          }
+          if (!spot) {
+            const grounded = M.kind === 'melee';
+            spot = mpick(ri, M.r, M.h,
+              (s) => (M.kind === 'fly' ? true : s.ok) && (!grounded || Math.abs(s.fl - I.mainH) <= 24),
+              (s) => spread(s) * 0.5 + awayFromDoor(s));
+          }
+        }
+        if (!spot) return false;
+        spot.used = true; serial++;
+        if (M.boss) bossUsed = true;
+        if (M.rare) rareUsed.set(type, (rareUsed.get(type) || 0) + 1);
+        if (M.kind === 'hitscan') hitscanIn[ri]++;
+        let ang = deaf ? deg(rooms[ri].cx - spot.x, rooms[ri].cy - spot.y) : deg(e.x, e.y);
+        if (!deaf && rng() < skill.faceAway) ang += 180;
+        put(type, spot.x, spot.y, ang, sk | (deaf ? 8 : 0), M.r);
+        if (deaf) report.deaf++;
+        report.monsters.hard++;
+        if (sk & 2) report.monsters.medium++;
+        if (sk & 1) report.monsters.easy++;
+        roomHp[ri] += M.hp; roomThreat[ri] += M.threat;
+        if (M.tier >= 3) roomBig[ri]++;
+        if (M.drop) for (const a in M.drop) roomDrop[ri][a] += M.drop[a];
+        return true;
+      }
+    };
+    let missed = 0;
+    for (const ri of g.order) {
+      for (let k = 0; k < count[ri]; k++) if (!placeIn(ri, false)) missed++;
+    }
+    // A room that turned out to have fewer usable spots than its share: hand
+    // the remainder round the other rooms one at a time, so the dial is still
+    // what the level holds (and the skill tiers still come out exact).
+    for (let round = 0; missed > 0 && round < 6; round++) {
+      let any = false;
+      for (const ri of g.order) {
+        if (missed <= 0) break;
+        if (!weight[ri]) continue;
+        if (placeIn(ri, true)) { missed--; any = true; }
+      }
+      if (!any) break;
+    }
+    if (missed > 0) report.notes.push('no standing room for ' + missed + ' of ' + total + ' monsters — they were left out');
+  }
+  report.hp = roomHp.reduce((a, b) => a + b, 0);
+  report.threat = roomThreat.reduce((a, b) => a + b, 0);
+
+  // ========================================================================
+  // WEAPONS (single player: handed out in order along the way to the exit)
+  // ========================================================================
+  const weaponAt = [];            // { type, t } — when the player owns what
+  if (mode === 'sp') {
+    const maxTier = hi, hp = report.hp;
+    const plan = [{ type: 2001, t: 0, on: true }];
+    plan.push({ type: 2002, t: 0.25, on: hp >= 900 || maxTier >= 2 });
+    plan.push({ type: 82,   t: 0.4,  on: skill.rank >= 1 && hp >= 2500 });
+    plan.push({ type: 2003, t: 0.55, on: maxTier >= 3 && hp >= 3500 });
+    plan.push({ type: 2004, t: 0.75, on: skill.rank >= 2 && hp >= 7000, hidden: true });
+    plan.push({ type: 2006, t: 0.85, on: skill.rank >= 3 && hp >= 16000, hidden: true });
+    plan.push({ type: 2005, t: 0.2,  on: skill.rank <= 1 && rooms.length >= 6, hidden: true, melee: true });
+    const usedRooms = new Set();
+    for (const w of plan) {
+      if (!w.on) continue;
+      let ri = -1;
+      if (w.hidden) {
+        // Big guns are down a side passage, not on the main road.
+        let bs = -Infinity;
+        for (let i = 0; i < rooms.length; i++) {
+          if (!isLeaf(i) || usedRooms.has(i) || keyRoomOf.has(i) || info[i].okCount < 4) continue;
+          if (tOf[i] < w.t - 0.2) continue;
+          const sc = -Math.abs(tOf[i] - w.t) + rng() * 0.05;
+          if (sc > bs) { bs = sc; ri = i; }
+        }
+      }
+      if (ri === -1 && !w.melee) {
+        if (w.type === 2001) ri = (total >= 15 || path.length < 2) ? startIdx : path[1];
+        else {
+          for (let j = 1; j < path.length; j++) {
+            if (j / Math.max(1, path.length - 1) >= w.t && !usedRooms.has(path[j]) && info[path[j]].okCount >= 4) { ri = path[j]; break; }
+          }
+        }
+      }
+      if (ri === -1) continue;
+      const s = landmark(ri);
+      if (!s) continue;
+      s.used = true; put(w.type, s.x, s.y, 0, 7, 20);
+      usedRooms.add(ri);
+      report.weapons.push(DIR_WEAPONS[w.type].n);
+      if (DIR_WEAPONS[w.type].ammo) weaponAt.push({ type: w.type, t: ri === startIdx ? 0 : tOf[ri], ri });
+    }
+    // Keys, on the best spot their room has.
+    for (const l of (opts.locks || [])) {
+      const s = landmark(l.keyRoom);
+      if (!s) { report.notes.push('no safe spot for the ' + l.colour + ' key'); continue; }
+      s.used = true; put(KEY_DOORS[l.colour].card, s.x, s.y, 0, 7, 20);
+      report.locks.push(l.colour);
+    }
+  }
+
+  // ========================================================================
+  // AMMO — in damage, to kill what was placed and not much more
+  // ========================================================================
+  {
+    const budget = rooms.map(() => ({ bullets: 0, shells: 0, rockets: 0, cells: 0 }));
+    const mult = mode === 'sp' ? skill.ammo : 1.2;
+    for (let ri = 0; ri < rooms.length; ri++) {
+      if (!roomHp[ri]) continue;
+      let need = roomHp[ri] * mult;
+      need -= (roomDrop[ri].bullets * DIR_AMMO.bullets.dmg + roomDrop[ri].shells * DIR_AMMO.shells.dmg) * 0.5;
+      if (need <= 0) continue;
+      // What can the player be carrying by the time they get here?
+      const w = { bullets: 0.2, shells: 0, rockets: 0, cells: 0 };
+      if (mode === 'arena') { w.shells = 0.5; w.bullets = 0.3; w.rockets = roomBig[ri] ? 0.2 : 0; }
+      for (const o of weaponAt) {
+        if (o.t > tOf[ri] + 1e-6) continue;
+        const a = DIR_WEAPONS[o.type].ammo;
+        if (a === 'shells') w.shells = Math.max(w.shells, o.type === 82 ? 0.6 : 0.5);
+        else if (a === 'bullets') w.bullets = Math.max(w.bullets, 0.35);
+        else if (a === 'rockets') w.rockets = roomBig[ri] ? 0.35 : 0.1;
+        else if (a === 'cells') w.cells = roomBig[ri] ? 0.3 : 0.1;
+      }
+      const sum = w.bullets + w.shells + w.rockets + w.cells;
+      // 60% on the way in (the room before), 40% in the fight itself.
+      const before = mode === 'sp' && g.parent[ri] !== -1 && info[g.parent[ri]].okCount >= 4 ? g.parent[ri] : ri;
+      for (const a in w) {
+        budget[before][a] += need * 0.6 * w[a] / sum;
+        budget[ri][a] += need * 0.4 * w[a] / sum;
+      }
+    }
+    // Ammo that comes with the guns, and the 50 bullets every player starts with.
+    for (const o of weaponAt) {
+      const W = DIR_WEAPONS[o.type];
+      budget[o.ri][W.ammo] -= W.gives * DIR_AMMO[W.ammo].dmg;
+    }
+    if (mode === 'sp') budget[startIdx].bullets -= 50 * DIR_AMMO.bullets.dmg;
+    // Laid in walking order, and what a room cannot hold (no safe floor, a
+    // box too many, a remainder too small for a clip) is owed to the next
+    // one rather than written off — on a cramped level those write-offs
+    // added up to a fifth of the budget.
+    const owed = { bullets: 0, shells: 0, rockets: 0, cells: 0 };
+    const lay = (ri, a, dmg, cap) => {
+      const A = DIR_AMMO[a];
+      if (info[ri].okCount < 2 || dmg <= A.smallN * A.dmg * 0.5) return 0;
+      let big = Math.floor(dmg / (A.bigN * A.dmg));
+      let small = Math.round((dmg - big * A.bigN * A.dmg) / (A.smallN * A.dmg));
+      if (small >= 5) { big++; small = 0; }
+      if (big > cap) { big = cap; small = 0; }
+      // Laid toward the door the player comes in by, so it is found first.
+      const nearDoor = (s) => along(ri, s) - Math.abs(across(ri, s)) * 0.3;
+      const gotBig = big ? cluster(A.big, big, ri, nearDoor) : 0;
+      const gotSmall = small ? cluster(A.small, small, ri, nearDoor) : 0;
+      return (gotBig * A.bigN + gotSmall * A.smallN) * A.dmg;
+    };
+    for (const ri of g.order) {
+      for (const a in DIR_AMMO) {
+        const want = budget[ri][a] + owed[a];
+        const got = lay(ri, a, want, 6);
+        owed[a] = want - got;
+        report.ammoDamage += got;
+      }
+    }
+    // Whatever is still owed at the end of the walk goes back along it.
+    for (let k = g.order.length - 1; k >= 0; k--) {
+      const ri = g.order[k];
+      if (mode === 'sp' && ri === startIdx) continue;
+      for (const a in DIR_AMMO) {
+        if (owed[a] <= 0) continue;
+        const got = lay(ri, a, owed[a], 2);
+        owed[a] -= got;
+        report.ammoDamage += got;
+      }
+    }
+    for (const o of weaponAt) { const W = DIR_WEAPONS[o.type]; report.ammoDamage += W.gives * DIR_AMMO[W.ammo].dmg; }
+    if (mode === 'sp') report.ammoDamage += 50 * DIR_AMMO.bullets.dmg;
+  }
+
+  // ========================================================================
+  // HEALTH, ARMOUR, REWARDS (single player)
+  // ========================================================================
+  if (mode === 'sp') {
+    for (let ri = 0; ri < rooms.length; ri++) {
+      let hpts = roomThreat[ri] * skill.health;
+      if (hpts < 5 || info[ri].okCount < 2) continue;
+      // After the fight: at the far end of the room from the way in.
+      const far = (s) => -along(ri, s);
+      const medi = Math.min(4, Math.floor(hpts / 25));
+      hpts -= medi * 25;
+      const stim = Math.min(4, Math.round(hpts / 10));
+      report.health += cluster(2012, medi, ri, far) * 25;
+      report.health += cluster(2011, stim, ri, far) * 10;
+    }
+    const firstPathRoom = (t) => {
+      for (let j = 1; j < path.length; j++) if (j / Math.max(1, path.length - 1) >= t && info[path[j]].okCount >= 4) return path[j];
+      return -1;
+    };
+    if (report.threat >= 120) { const ri = firstPathRoom(0.3); if (ri !== -1) item(2018, ri, (s) => -centreDist(ri, s)); }
+    // Dead ends pay for the detour. One soulsphere, one blue armour, one
+    // backpack, one berserk at most; after that, bonuses.
+    const leaves = rooms.map((r, i) => i).filter(i => isLeaf(i) && !keyRoomOf.has(i) && info[i].okCount >= 4)
+      .sort((a, b) => g.depth[b] - g.depth[a]);
+    const prizes = [];
+    if (report.threat >= 350) prizes.push([2013]);
+    if (skill.rank >= 2 && report.threat >= 500) prizes.push([2019]);
+    if (report.hp >= 3000) prizes.push([8]);
+    if (skill.rank >= 1 && rooms.length >= 8) prizes.push([2023]);
+    if (rooms.length >= 20) prizes.push([2026]);
+    leaves.forEach((ri, k) => {
+      const prize = prizes[k] || (k % 2 ? [2015, 2015, 2015, 2015] : [2014, 2014, 2014, 2014]);
+      if (prize.length === 1) item(prize[0], ri, (s) => -centreDist(ri, s));
+      else cluster(prize[0], prize.length, ri, (s) => -centreDist(ri, s));
+    });
+    // A radiation suit at the door of any room that is mostly damaging floor.
+    let suits = 0;
+    for (let ri = 0; ri < rooms.length && suits < 3; ri++) {
+      const I = info[ri];
+      const hurt = I.spots.filter(s => s.ok && s.hurt && s.s.special !== 11).length;
+      if (I.okCount >= 6 && hurt / I.okCount >= 0.3) {
+        if (item(2025, ri, (s) => along(ri, s))) suits++;
+      }
+    }
+  }
+  return { things: out, report, startIdx, exitIdx, okSet, info, graph: g };
+}
+
+// Put a directed thing list onto an already-built map (things do not change
+// geometry, except the Exit Pillar marker, which must already match). The
+// generator's own teleport-landing things are kept.
+function dirApplyThings(map, things) {
+  const landings = map.things.filter(t => t.type === 14);
+  const list = things.filter(t => t.type !== EXIT_PILLAR_TYPE)
+    .map(t => ({ x: t.x | 0, y: t.y | 0, angle: t.angle | 0, type: t.type, flags: t.flags == null ? 7 : t.flags }))
+    .concat(landings.map(t => ({ x: t.x, y: t.y, angle: t.angle, type: 14, flags: t.flags })));
+  map.things = list.map((t, i) => ({ id: 't' + i, ...t }));
+  return map;
+}
+
+// One call: lay out a level, build it, direct it, and prove it can be
+// finished. opts = { rng, presets, roomCount, enemyCount, difficulty,
+// fuseChance, seed, mode: 'sp' | 'arena', existing, locks }.
+// Returns { rooms, connections, things, map, report }.
+function etherBuildLevel(opts) {
+  const mode = opts.mode === 'arena' ? 'arena' : 'sp';
+  const genOpts = opts.seed != null ? { seed: opts.seed } : undefined;
+  const lvl = etherGenerateLevel(opts);
+  const extending = !!(opts.existing && opts.existing.things);
+  const rooms = lvl.rooms, connections = lvl.connections;
+  const build = () => generateShapeShifterMap(rooms, connections, lvl.things, genOpts);
+  const startMark = lvl.things.find(t => t.type === 1);
+  let startIdx = 0, sd = Infinity;
+  rooms.forEach((r, i) => { const d = Math.hypot(r.cx - startMark.x, r.cy - startMark.y); if (d < sd) { sd = d; startIdx = i; } });
+  const setExit = (ri) => {
+    lvl.things = lvl.things.filter(t => t.type !== EXIT_PILLAR_TYPE);
+    lvl.things.push({ type: EXIT_PILLAR_TYPE, x: rooms[ri].cx, y: rooms[ri].cy, angle: 0, flags: 7 });
+  };
+  const setStart = (ri) => {
+    startMark.x = rooms[ri].cx; startMark.y = rooms[ri].cy;
+  };
+  let g = dirGraph(rooms, connections, startIdx);
+  let exitIdx = -1, locks = [];
+  const wantLocks = mode === 'sp' && opts.locks !== false;
+  // Corridor-only layouts are fully connected by construction, so their
+  // locks can be planned before the first build. With overlap the plan has
+  // to wait until we know which rooms can really be reached.
+  const trustGraph = !(opts.fuseChance > 0);
+  const plan = (allowed, withLocks) => {
+    // The exit goes at the far end of the room graph, not merely the far
+    // corner of the map: everything is then on the way to it.
+    exitIdx = rooms.length > 1 ? dirPickExit(rooms, g, startIdx, allowed) : 0;
+    setExit(exitIdx);
+    locks = (wantLocks && withLocks)
+      ? dirPlanLocks(rooms, connections, g, startIdx, exitIdx, opts.rng, allowed) : [];
+  };
+  if (!extending) plan(null, trustGraph);
+  let map = build();
+  let probe = dirProbe(map), walk = dirWalk(probe);
+  const notes = [];
+  let unreachable = 0;
+  if (!extending && rooms.length > 1) {
+    // Overlapping rooms do not always join up. Find out what the player can
+    // really reach; if the planned start strands most of the level, start
+    // from the room that reaches the most, and keep the exit inside what is
+    // reachable. One rebuild, only when something had to move.
+    const spots = dirRoomSpots(rooms, probe, new Set(), true).map(I => I.spots);
+    const reachFrom = (ri) => {
+      const c = rooms[ri];
+      let rep = null, bd = Infinity;
+      for (const sp of spots[ri]) {
+        const d = Math.hypot(sp.x - c.cx, sp.y - c.cy);
+        if (d < bd && !DIR_DAMAGE_FLOORS.has(sp.s.special)) { bd = d; rep = sp.s; }
+      }
+      if (!rep) return null;
+      const F = walk.flood(rep, walk.fwd, null);
+      const got = rooms.map((r, i) => spots[i].filter(sp => F.has(sp.s)).length >= Math.min(4, spots[i].length || 1));
+      return { F, got, n: got.filter(Boolean).length, rep };
+    };
+    let cur = reachFrom(startIdx);
+    let moved = false;
+    if (!cur || cur.n < rooms.length) {
+      let best = cur, bestIdx = startIdx;
+      const tried = new Set();
+      for (let i = 0; i < rooms.length; i++) {
+        if (i === startIdx) continue;
+        const r = reachFrom(i);
+        if (!r || tried.has(r.rep)) continue;
+        // Everything this start can reach AND return from reaches the same
+        // set, so one flood stands for all of them.
+        const back = walk.flood(r.rep, walk.rev, null);
+        for (const sec of r.F) if (back.has(sec)) tried.add(sec);
+        if (!best || r.n > best.n) { best = r; bestIdx = i; }
+      }
+      if (best && bestIdx !== startIdx && (!cur || best.n > cur.n)) {
+        startIdx = bestIdx; setStart(startIdx); cur = best; moved = true;
+        g = dirGraph(rooms, connections, startIdx);
+        notes.push('the start moved to the room that can reach the most of the level');
+      }
+    }
+    const exitOk = cur && cur.got[exitIdx] &&
+      probe.lines.some(L => L.special === 11 && L.fs && cur.F.has(L.fs));
+    if (moved || !exitOk || (wantLocks && !trustGraph)) {
+      const before = exitIdx;
+      const allowed = cur ? ((i) => cur.got[i]) : null;
+      if (moved || !exitOk) plan(allowed, true);
+      else locks = dirPlanLocks(rooms, connections, g, startIdx, exitIdx, opts.rng, allowed);
+      if (exitIdx !== before && !moved) notes.push('the deepest room could not be reached, so the exit moved');
+      if (moved || !exitOk || locks.length) { map = build(); probe = dirProbe(map); walk = dirWalk(probe); }
+    }
+    unreachable = cur ? rooms.length - cur.n : 0;
+    if (unreachable) notes.push(unreachable + ' of ' + rooms.length + ' rooms cannot be reached and were left empty');
+  }
+  let things, report;
+  if (extending) {
+    things = lvl.things; report = { mode, notes, extended: true };
+  } else {
+    const d = dirPlaceThings(lvl, map, { ...opts, mode, locks, probe, walk });
+    things = d.things; report = d.report;
+    report.notes = notes.concat(report.notes);
+  }
+  // Prove the lock-and-key puzzle on the built map. If it does not come out
+  // (a corridor that could not be cut, a key that ended up behind its own
+  // door) the locks go: an open level beats an unfinishable one.
+  // First failure: drop just the colours that could not be obtained. Second:
+  // drop them all.
+  const dropLocks = (drop, why) => {
+    for (const c of connections) if (c.key && drop.has(c.key)) delete c.key;
+    things = things.filter(t => !(DIR_KEY_THINGS[t.type] && drop.has(DIR_KEY_THINGS[t.type])));
+    lvl.things = lvl.things.filter(t => !DIR_KEY_THINGS[t.type]);
+    map = build(); probe = dirProbe(map); walk = dirWalk(probe);
+    if (report.locks) report.locks = report.locks.filter(c => !drop.has(c));
+    report.locksDropped = (report.locksDropped || 0) + drop.size;
+    report.notes.push((drop.size === 3 ? 'the key doors were' : 'the ' + [...drop].join(' and ') + ' key door was') +
+      ' removed: ' + why);
+  };
+  for (let round = 0; round < 2 && connections.some(c => c.key); round++) {
+    const kp = dirKeyProgress(probe, walk, things);
+    if (kp.ok) break;
+    const drop = new Set(round === 0 && kp.missing.length ? kp.missing : ['blue', 'yellow', 'red']);
+    dropLocks(drop, 'the built level could not be finished with ' + (drop.size === 3 ? 'them' : 'it'));
+  }
+  // ...and that every lock is worth its key. The locks were planned on the
+  // connections that were ASKED for; if one of those could not be cut and
+  // the builder linked the room some other way, there may be a way round a
+  // locked door. A door you can walk around is set dressing that costs the
+  // player a detour for nothing, so it goes too.
+  if (!extending && connections.some(c => c.key)) {
+    const p1 = things.find(t => t.type === 1);
+    const start = p1 ? probe.sectorAt(p1.x, p1.y) : null;
+    const exitSecs = probe.lines.filter(L => L.special === 11 && L.fs).map(L => L.fs);
+    const idle = new Set();
+    if (start && exitSecs.length) {
+      for (const c of walk.locks) {
+        const keys = new Set(walk.locks); keys.delete(c);
+        const F = walk.flood(start, walk.fwd, keys);
+        if (exitSecs.some(es => F.has(es))) idle.add(c);
+      }
+    }
+    if (idle.size) dropLocks(idle, 'there turned out to be a way round ' + (idle.size > 1 ? 'them' : 'it'));
+  }
+  dirApplyThings(map, things);
+  report.rooms = rooms.length;
+  report.unreachableRooms = unreachable;
+  return { rooms, connections, things, map, report };
+}
+// One line for the UI.
+function directorText(rep) {
+  if (!rep || rep.extended) return '';
+  const m = rep.monsters, parts = [];
+  parts.push(m.medium + ' monsters (' + m.easy + ' on easy, ' + m.hard + ' on hard)');
+  if (rep.hp) parts.push('ammo ' + (rep.ammoDamage / rep.hp).toFixed(1) + 'x their health');
+  if (rep.weapons.length) parts.push(rep.weapons.join(', '));
+  if (rep.locks.length) parts.push(rep.locks.length + ' key door' + (rep.locks.length > 1 ? 's' : '') + ' (' + rep.locks.join(', ') + ')');
+  if (rep.dmStarts) parts.push(rep.dmStarts + ' deathmatch starts');
+  return parts.join(' · ');
 }
 
 function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
@@ -8283,21 +9636,21 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
       if (ether.info().remaining < 200) await ether.refill();
       const rng = ether.makeRng();
       const presets = [...SHAPESHIFTER_PRESETS, ...customPresets];
-      const out = etherGenerateLevel({
-        rng, presets, roomCount, enemyCount, difficulty,
+      // Lay out, BUILD, direct and verify in one go: the director places
+      // everything against the real geometry, and the built lumps are
+      // measured against the engine limits. An estimate tells you roughly
+      // where you are; this tells you whether the level will load.
+      const t0 = performance.now();
+      const built = etherBuildLevel({
+        rng, presets, roomCount, enemyCount, difficulty, mode: 'sp',
         existing: mode === 'add' ? generated : null,
         fuseChance: overlap / 100,
       });
-      // Build it for real and MEASURE it. An estimate tells you roughly where
-      // you are; this tells you whether the level will load.
-      try {
-        const specs = out.rooms.map(r => ({ type: r.type, cx: r.cx, cy: r.cy, w: r.w, h: r.h, r: r.r,
-          feature: r.feature, id: r.id, customSpec: r.customSpec || null }));
-        const t0 = performance.now();
-        const map = generateShapeShifterMap(specs, out.connections, out.things);
-        out.budget = measureMapBudget(map);
-        out.buildMs = Math.round(performance.now() - t0);
-      } catch (e) { out.budget = null; }
+      const out = { rooms: built.rooms, connections: built.connections, things: built.things,
+        report: mode === 'add' && generated ? (generated.report || null) : built.report,
+        notes: built.report.notes || [] };
+      try { out.budget = measureMapBudget(built.map); } catch (e) { out.budget = null; }
+      out.buildMs = Math.round(performance.now() - t0);
       setGenerated(out);
     } finally { setBusy(null); }
   };
@@ -8344,7 +9697,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         padding: '6px 8px', borderBottom: '1px solid ' + COLORS.border, background: COLORS.bgPanel,
         paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div style={{ color: '#9966ff', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>
-          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.57</span>
+          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.58</span>
         </div>
         <button onClick={onBack}
           style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -8478,20 +9831,43 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
               })}
               {generated.things.map((t, i) => {
                 const isP1 = t.type === 1, isExit = t.type === 32000;
-                const isGood = ETHER_GOODIES.includes(t.type);
+                const cat = (SHAPESHIFTER_THING_LOOKUP.get(t.type) || {}).cat;
+                const isKey = cat === 'KEY', isGun = cat === 'WEAPON';
                 // Marker radii in SCREEN pixels; the small ones shrink as the level grows.
-                const r = (isP1 || isExit) ? preview.px(5) : preview.px(preview.dot);
-                const fill = isP1 ? COLORS.cyan : isExit ? COLORS.amber : isGood ? '#7fff7f' : COLORS.danger;
-                return <circle key={'t' + i} cx={t.x} cy={-t.y} r={r} fill={fill} opacity={isP1 || isExit ? 1 : 0.7} />;
+                const big = isP1 || isExit || isKey;
+                const r = big ? preview.px(5) : preview.px(isGun ? preview.dot * 1.6 : preview.dot);
+                const fill = isP1 ? COLORS.cyan : isExit ? COLORS.amber
+                  : isKey ? (SHAPESHIFTER_THING_LOOKUP.get(t.type).color)
+                  : isGun ? '#ffffff' : cat === 'MONSTER' ? COLORS.danger : '#7fff7f';
+                return <circle key={'t' + i} cx={t.x} cy={-t.y} r={r} fill={fill} opacity={big ? 1 : 0.7}
+                  stroke={isKey ? '#ffffff' : 'none'} strokeWidth={preview.px(1)} />;
               })}
             </svg>
             <div style={{ fontFamily: monoStack, fontSize: 12, lineHeight: 1.7, minWidth: 200 }}>
               <div><span style={{ color: COLORS.textDim }}>rooms:</span> {generated.rooms.length}</div>
               <div><span style={{ color: COLORS.textDim }}>corridors:</span> {generated.connections.length}</div>
-              <div><span style={{ color: COLORS.textDim }}>monsters:</span> {generated.things.filter(t => t.type !== 1 && t.type !== 32000 && !ETHER_GOODIES.includes(t.type)).length}</div>
-              <div><span style={{ color: COLORS.textDim }}>goodies:</span> {generated.things.filter(t => ETHER_GOODIES.includes(t.type)).length}</div>
-              <div><span style={{ color: COLORS.cyan }}>● P1</span> <span style={{ color: COLORS.textDim }}>spawn (NW)</span></div>
-              <div><span style={{ color: COLORS.amber }}>● Exit</span> <span style={{ color: COLORS.textDim }}>pillar (SE)</span></div>
+              {(() => {
+                const rep = generated.report;
+                const catOf = (t) => (SHAPESHIFTER_THING_LOOKUP.get(t.type) || {}).cat;
+                const dim = { color: COLORS.textDim };
+                if (!rep || !rep.monsters) {
+                  return <div><span style={dim}>monsters:</span> {generated.things.filter(t => catOf(t) === 'MONSTER').length}</div>;
+                }
+                const m = rep.monsters;
+                return (<>
+                  <div><span style={dim}>monsters:</span> {m.medium} <span style={dim}>({m.easy} easy · {m.hard} hard skill)</span></div>
+                  <div><span style={dim}>ambushers:</span> {rep.deaf}</div>
+                  <div><span style={dim}>ammo:</span> {rep.hp ? (rep.ammoDamage / rep.hp).toFixed(1) + '× monster health' : '—'}</div>
+                  <div><span style={dim}>weapons:</span> {rep.weapons.length ? rep.weapons.join(', ') : '—'}</div>
+                  <div><span style={dim}>key doors:</span> {rep.locks.length ? rep.locks.join(', ') : 'none'}</div>
+                </>);
+              })()}
+              <div><span style={{ color: COLORS.cyan }}>● P1</span> <span style={{ color: COLORS.textDim }}>start</span></div>
+              <div><span style={{ color: COLORS.amber }}>● Exit</span> <span style={{ color: COLORS.textDim }}>deepest room</span></div>
+              <div><span style={{ color: '#ffffff' }}>●</span> <span style={{ color: COLORS.textDim }}>weapons</span> <span style={{ color: '#7fff7f' }}>●</span> <span style={{ color: COLORS.textDim }}>items</span> <span style={{ color: COLORS.danger }}>●</span> <span style={{ color: COLORS.textDim }}>monsters</span></div>
+              {(generated.notes || []).map((n, i) => (
+                <div key={'n' + i} style={{ color: COLORS.amber, fontSize: 10 }}>⚠ {n}</div>
+              ))}
               <div style={{ marginTop: 8, color: COLORS.textDim, fontSize: 10 }}>
                 Tap <span style={{ color: COLORS.amber }}>EDIT IN SHAPESHIFTER</span> to refine the layout and BUILD a WAD.
               </div>

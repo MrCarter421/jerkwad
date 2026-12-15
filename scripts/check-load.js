@@ -11,16 +11,13 @@ ctx.globalThis=ctx;vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(path.join(ROOT,'arena/engine.js'),'utf8'),ctx);
 const E=ctx.window.JerkwadEngine;
 const mul=a=>()=>{a|=0;a=(a+0x6D2B79F5)|0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};
-const arenaSrc=fs.readFileSync(path.join(ROOT,'arena/index.html'),'utf8');
-const arenaThings=eval('('+arenaSrc.match(/function arenaThings\(lvl, rng, playerCount\) \{[\s\S]*?\n\}/)[0]+')');
+const G=require('./lib/gen.js');
 const ROOMS=+(process.argv[2]||30), N=+(process.argv[3]||8);
 let fails=0;
 for(let i=0;i<N;i++){
  const seed=1+i*7919,rng=mul(seed);
  const t0=Date.now();
- const lvl=E.etherGenerateLevel({rng,presets:E.SHAPESHIFTER_PRESETS,roomCount:ROOMS,enemyCount:40,difficulty:'medium',fuseChance:0});
- const things=arenaThings(lvl,rng,4);
- const map=E.generateShapeShifterMap(lvl.rooms,lvl.connections,things,{seed});
+ const {map}=G.arenaBuild(E,{seed,rng,rooms:ROOMS,enemies:40});
  const loops=E.buildSectorLoops(map);
  const open=map.sectors.filter(s=>s.floorH>s.ceilH);
  const dup=new Set(),dups=[];

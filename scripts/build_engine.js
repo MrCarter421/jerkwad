@@ -15,7 +15,10 @@ src += `
 // ---- public engine surface (arena page) ----
 window.JerkwadEngine = {
   generateShapeShifterMap, buildWad, etherGenerateLevel,
-  SHAPESHIFTER_PRESETS, ETHER_MONSTERS, ETHER_GOODIES,
+  SHAPESHIFTER_PRESETS, ETHER_MONSTERS,
+  // the director (V0.58): one-call build + the tables and checks behind it
+  etherBuildLevel, dirPlaceThings, dirProbe, dirWalk, dirKeyProgress, directorText,
+  DIR_MONSTERS, DIR_AMMO, DIR_WEAPONS, KEY_DOORS,
   buildSectorLoops, sectorAt, SHORT_TEX_H,
   // optional surface — present from V0.57 on
   ENGINE_LIMITS: (typeof ENGINE_LIMITS !== 'undefined') ? ENGINE_LIMITS : null,

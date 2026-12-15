@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.57** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.58** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -18,6 +18,9 @@ wad_editor.jsx   — the entire app (~9k lines). Source of truth.
 index.html       — DEPLOYED ARTIFACT. wad_editor.jsx minified + embedded inline.
                    Never hand-edit the embedded JS; rebuild it (see below).
 CLAUDE.md        — this file.
+.claude/skills/doom-level-design/SKILL.md
+                 — the level-design rules the director follows, with sources.
+                   Read it before touching thing placement, key doors or a structure.
 ```
 
 ### Branches
@@ -162,13 +165,47 @@ QUAD PITS, ZIGGURAT nested tiers). Saved presets appear as amber chips in PLACE 
 - **Entropy**: `makeEtherSource()` fetches 1000 bytes from
   `https://www.random.org/integers/...` (free, CORS-OK), seeds a Mulberry32 PRNG per
   generation. Falls back to `Math.random` on network failure (status shown in UI).
-- **Generation**: rooms picked from presets + customs; each new room anchors to one of
-  the last 6 placed — 45% within fusion range (overlap), 55% corridor-connected.
-  P1 → NW-most room, Exit Pillar → SE-most (anti-diagonal extremes). Monsters scattered
-  by room area from difficulty pools (easy→nightmare); ~1 ammo/health goodie per 6
-  monsters; spawn room stays clean.
+- **Layout** (`etherGenerateLevel`): rooms picked from presets + customs; each new room
+  anchors to one of the last 6 placed — within fusion range (overlap) or
+  corridor-connected, by the overlap dial. It places rooms and connections only.
+- **Everything else is the director** (`etherBuildLevel`, V0.58) — see the next section.
 - **ADD AREAS extends geometry only** — existing monsters/goodies are preserved, only
   the P1/Exit markers are re-stamped to the new extremes (V0.54).
+
+## The director (V0.58) — what goes in the rooms
+
+`etherBuildLevel({ rng, presets, roomCount, enemyCount, difficulty, fuseChance, seed,
+mode: 'sp' | 'arena' })` is the one entry point; the EtherWad panel, the arena page and
+every validator call it. It returns `{ rooms, connections, things, map, report }`.
+
+```
+etherGenerateLevel      layout only
+  -> dirGraph           room graph, depth from the start; exit = deepest room
+  -> dirPlanLocks       key doors on the path to the exit, keys down side branches
+  -> generateShapeShifterMap
+  -> dirProbe/dirWalk   the BUILT map: what sector is here, what can walk where
+       reachability from the start; start/exit moved if the build disagrees; rebuild once
+  -> dirPlaceThings     monsters, weapons, ammo, health, keys, starts (rules: SKILL.md)
+  -> dirKeyProgress     replay the keys on the built map; drop a lock that cannot be
+                        opened, or that can be walked around; rebuild
+  -> dirApplyThings
+```
+
+Things to know before changing it:
+- **It works on geometry, not room centres.** A thing dropped "somewhere in the room"
+  landed in a pillar, in nukage or on a roof about one time in seven. Every spot is a
+  `canStand` test on the built map, inside the set reachable from the start that can
+  still reach the exit.
+- **Connections carry `key: 'blue'|'yellow'|'red'`** -> `KEY_DOORS` -> DR 26/27/28 doors
+  with DOORBLU/DOORYEL/DOORRED tracks and lintels (pass 8d). Rescue corridors never carry
+  a key. ShapeShifter passes `key` through like any other connection field.
+- **Thing flags are meaningful now** (skill tiers, ambush). The three ShapeShifter
+  mappings use `t.flags == null ? 7 : t.flags`; do not go back to `| 7`.
+- **Arena determinism**: the level is a pure function of `{seed, rooms, enemies}`. It
+  must not read the deathmatch checkbox or anything else the joiner does not have.
+- `report` feeds the EtherWad stats panel (`directorText`) — monsters per skill,
+  ambushers, ammo ratio, weapons, key doors, and `notes` for anything it had to give up
+  (rooms left empty, locks removed, a start that moved).
 
 ## Testing
 
@@ -185,7 +222,10 @@ node scripts/check-tjunctions.js 8 14   # no vertex mid-linedef (cracks / missin
 node scripts/check-tutti.js 12 14       # no texture shorter than the span it is painted on
 node scripts/check-traps.js 12 14       # nowhere you can get into and never out of
 node scripts/check-structures.js        # EVERY preset alone, joined from all four sides
+node scripts/check-void.js 12 14        # every wall faces the sector it names
+node scripts/check-design.js            # things stand, pickups reachable, locks have keys, economy adds up
 node scripts/check-engine-boot.js 100   # the REAL engine loads a generated level (puppeteer)
+MODE=sp node scripts/check-engine-boot.js 24   # ...and a single-player level with key doors
 node scripts/check-spawns.js            # no player start inside solid geometry / without headroom
 node scripts/check-reachability.js      # every room reachable from P1 through doors/teleporters
 FUSE=0.25 node scripts/check-skybleed.js 12 14   # the editor's fused path (arena is corridor-only)
@@ -240,6 +280,24 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.58: **the director — levels designed by the classic rules, on the built map.**
+  - *Research*: the Doom Level Design FAQ, the Deathmatch Level Design Guidelines, the
+    WAD Designers' Handbook, Doom Metrics and ~35 doomwiki articles, distilled into
+    `.claude/skills/doom-level-design/SKILL.md`.
+  - *Placement*: `etherBuildLevel` replaces the blind scatter in EtherWad and the arena's
+    own thing code. Exit in the deepest room, key doors with keys down side branches
+    (proved on the built map), monsters ramped by depth with skill tiers and ambushers,
+    ammo budgeted in damage, weapons in order, ten spread deathmatch starts.
+  - *Geometry found by the new wall-labelling check* (all older than this version):
+    round rooms' trim ring ran through their doorways (octagon/hexagon inset was a radius,
+    not a perpendicular); altar/observatory columns, teleporter pads and the exit post
+    named the wrong floor when they stood on a centre feature; catacombs columns poked
+    through corner walls; a 1408 city block grew columns inside two buildings; courtyard
+    plinths could meet; plaza planters, crossing corridors and facing alcoves ran through
+    each other. V0.57 engine: 872 mislabelled lines per 12 levels. Now 0.
+  - *Validators*: `check-design.js`, `check-void.js`; `check-spawns.js` tests real lines
+    instead of bounding boxes; the whole battery builds through `scripts/lib/gen.js` ->
+    `etherBuildLevel`, the same call the pages make.
 - V0.57: **engine pass — what Doom can load, how fast we build it, and what is in it.**
   - *Stairs with the bottom missing*: `STEP1` is 16 tall and was painted on 24–64 unit
     risers (338 per 12 levels). Vanilla only tiles walls at 128, so the rest was garbage
@@ -327,7 +385,16 @@ Classic Doom combat-space ideas, applied when adding a structure:
 
 - **Overlap is not a reachability guarantee.** Corridor-only levels are 100% reachable;
   at 45% overlap ~93% of rooms are (worst level 78%), at 70% ~97%. Fused seams can still
-  wall a room off. The EtherWad panel says so.
+  wall a room off. The EtherWad panel says so, and the director leaves such rooms empty.
+
+- **Overlapped levels are not geometrically clean.** At 45% overlap, 24 rooms: 18 of 30
+  levels have a sector whose loop does not close and 29 of 30 have a few walls naming
+  the wrong sector (~7 lines a level; `FUSE=0.45 node scripts/check-void.js` reports
+  it). Same rate on V0.57 — it is the fused rasterizer, not the director. Corridor-only
+  is 0 on both counts, which is why the arena stays at `fuseChance: 0`. The director
+  will not stand anything where the west and east rays disagree about the sector.
+
+- **No monster closets, no secrets, no light plan** — researched, not built. See SKILL.md §9.
 
 - **The FUSED path still has T-junctions** (`FUSE=0.25 node scripts/check-tjunctions.js`
   reports ~2400 over 6 levels). The 32-unit grid rasterizer emits one wall per cell
@@ -338,8 +405,6 @@ Classic Doom combat-space ideas, applied when adding a structure:
   abut a fused group, in the most intricate part of the generator, so it is deliberately
   not bundled with a small fix.
 
-- Rare topology fragment on extreme fused arrangements (~2/24 easy-difficulty EtherWad
-  seeds); the V0.48 safety net degrades them to solid walls rather than fixing the root.
 - Fused buildings that straddle room overlaps still fall back to blocky silhouettes.
 - Designer is form+preview; a drag-to-place visual canvas is the natural next step.
 - Web Worker build, incremental rebuilds, typed-array rasterization are planned engine

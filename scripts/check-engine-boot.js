@@ -9,6 +9,7 @@
 //
 //   node scripts/check-engine-boot.js [rooms] [fuse] [seed]
 //   SHOT=/path/to.png …   also save a screenshot of the running game
+//   MODE=sp …              a single-player level (key doors) instead of an arena
 //
 // Needs puppeteer + chromium; exits 2 (SKIPPED) without them.
 // ============================================================================
@@ -30,7 +31,14 @@ const PORT = +(process.env.PORT || 8185);
 const arenaSrc = fs.readFileSync(path.join(G.ROOT, 'arena/index.html'), 'utf8');
 const pm = arenaSrc.match(/E\.SHAPESHIFTER_PRESETS\.filter\(\s*([\s\S]*?)\);/);
 const presets = pm ? E.SHAPESHIFTER_PRESETS.filter(eval('(' + pm[1] + ')')) : E.SHAPESHIFTER_PRESETS;
-const { map } = G.genLevel(E, { seed: SEED, rooms: ROOMS, fuse: FUSE, presets, enemies: Math.min(100, ROOMS * 2) });
+// MODE=sp boots a single-player level instead: every preset, key doors,
+// skill-flagged monsters — the EtherWad path rather than the arena's.
+const MODE = process.env.MODE === 'sp' ? 'sp' : 'arena';
+const { map, report } = G.genLevel(E, { seed: SEED, rooms: ROOMS, fuse: FUSE, mode: MODE,
+  presets: MODE === 'sp' ? undefined : presets, enemies: Math.min(100, ROOMS * 2) });
+if (report && E.directorText) console.log('director: ' + E.directorText(report));
+const keyDoors = map.linedefs.filter(l => l.special >= 26 && l.special <= 28).length;
+if (MODE === 'sp') console.log('key-door lines: ' + keyDoors);
 const wad = Buffer.from(E.buildWad({ MAP01: map }));
 const budget = E.measureBudget ? E.measureBudget(E.buildWad.lastStats.MAP01) : null;
 console.log(`level: ${ROOMS} rooms, fuse ${FUSE}, ${map.sectors.length} sectors, ${map.linedefs.length} lines, ` +

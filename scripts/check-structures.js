@@ -58,6 +58,10 @@ function inspect(preset, seed) {
   }
   if (tj) problems.push(tj + ' T-junction(s)');
 
+  // lines that disagree with the map about which sector they border
+  const vl = G.voidLines(map);
+  if (vl.length) problems.push(vl.length + ' line(s) out in the void or inside another sector (first near ' + vl[0].x + ',' + vl[0].y + ')');
+
   // directed walk graph
   const liftTags = new Set(map.linedefs.filter(l => LIFTS.has(l.special) && l.tag).map(l => l.tag));
   const isLift = s => !!(s.tag && liftTags.has(s.tag)), closed = s => s.ceilH === s.floorH;

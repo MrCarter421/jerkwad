@@ -26,11 +26,7 @@ const mul = (a) => () => { a |= 0; a = (a + 0x6D2B79F5) | 0;
 const arenaSrc = fs.readFileSync(path.join(ROOT, 'arena/index.html'), 'utf8');
 const ARENA_PRESETS = E.SHAPESHIFTER_PRESETS.filter(
   p => p.feature !== 'terrain' && p.type !== 'hexagon');
-const arenaThings = eval('(' + arenaSrc.match(/function arenaThings\(lvl, rng, playerCount\) \{[\s\S]*?\n\}/)[0] + ')');
-// Pull the shipped spawn relocator out of the page (with its constants) so
-// this validator tests the real pipeline rather than a copy.
-const relocSrc = arenaSrc.match(/const PLAYER_HEIGHT = 56, PLAYER_RADIUS = 16;[\s\S]*?\n  return changed \? out : things;\n\}/)[0];
-const relocateUnsafeSpawns = eval('(function(){' + relocSrc + '; return relocateUnsafeSpawns;})()');
+const G = require('./lib/gen.js');
 
 const PLAYER_RADIUS = 16;   // vanilla player radius
 const PLAYER_HEIGHT = 56;   // vanilla player height
@@ -77,18 +73,31 @@ function analyzeSpawns(map) {
       problems.push({ t, why: 'headroom ' + (inner.ceilH - inner.floorH) + ' < ' + PLAYER_HEIGHT });
       continue;
     }
-    // Player RADIUS check: any solid sector whose bbox overlaps the player's
-    // cylinder means they are jammed against/inside a column.
-    for (const c of cands) {
-      const s = secById.get(c.sid);
-      if (!s || s.ceilH > s.floorH) continue;         // not solid
-      // solid sector overlapping the player's radius?
-      if (t.x + PLAYER_RADIUS > c.e.x0 && t.x - PLAYER_RADIUS < c.e.x1 &&
-          t.y + PLAYER_RADIUS > c.e.y0 && t.y - PLAYER_RADIUS < c.e.y1) {
-        // Only a problem if the solid thing rises above the spawn floor.
-        if (s.floorH > inner.floorH + 24) {
-          problems.push({ t, why: 'solid column within player radius (top ' + s.floorH + ' vs floor ' + inner.floorH + ')' });
-        }
+    // Player RADIUS check: a WALL of solid geometry (a line with a closed,
+    // taller sector on one side) crossing the player's box means they are
+    // jammed against or inside a column. This tests the real lines. It used
+    // to test the solid sector's bounding box, which called every spot
+    // inside a hollow building "inside its walls".
+    const x0 = t.x - PLAYER_RADIUS, x1 = t.x + PLAYER_RADIUS, y0 = t.y - PLAYER_RADIUS, y1 = t.y + PLAYER_RADIUS;
+    for (const l of map.linedefs) {
+      const a = vById.get(l.v1), b = vById.get(l.v2); if (!a || !b) continue;
+      if (Math.max(a.x, b.x) <= x0 || Math.min(a.x, b.x) >= x1 || Math.max(a.y, b.y) <= y0 || Math.min(a.y, b.y) >= y1) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      let pos = 0, neg = 0;
+      for (const [px, py] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+        const c = dx * (py - a.y) - dy * (px - a.x);
+        if (c > 0) pos++; else if (c < 0) neg++;
+      }
+      if (pos === 4 || neg === 4) continue;             // the line misses the box
+      let solid = null;
+      for (const side of [l.front, l.back]) {
+        if (side === -1 || side == null) { solid = { floorH: Infinity, wall: true }; break; }
+        const sec = secById.get((sdById.get(side) || {}).sector);
+        if (sec && sec.ceilH <= sec.floorH && sec.floorH > inner.floorH + 24) solid = sec;
+      }
+      if (solid) {
+        problems.push({ t, why: solid.wall ? 'a wall inside the player radius'
+          : 'solid column within player radius (top ' + solid.floorH + ' vs floor ' + inner.floorH + ')' });
         break;
       }
     }
@@ -101,13 +110,8 @@ let totalStarts = 0, totalBad = 0, levelsBad = 0;
 for (let i = 0; i < N; i++) {
   const seed = 1 + i * 7919;
   const rng = mul(seed);
-  const lvl = E.etherGenerateLevel({ rng, presets: ARENA_PRESETS, roomCount: ROOMS,
-    enemyCount: 30, difficulty: 'medium', fuseChance: 0 });
-  const things0 = arenaThings(lvl, rng, 4);
-  // Mirror arena/index.html exactly: build, relocate unsafe spawns, rebuild.
-  let map = E.generateShapeShifterMap(lvl.rooms, lvl.connections, things0, { seed });
-  const things = relocateUnsafeSpawns(map, things0, lvl.rooms);
-  if (things !== things0) map = E.generateShapeShifterMap(lvl.rooms, lvl.connections, things, { seed });
+  // The same single engine call arena/index.html makes.
+  const { map } = G.arenaBuild(E, { seed, rng, presets: ARENA_PRESETS, rooms: ROOMS });
   const r = analyzeSpawns(map);
   totalStarts += r.starts; totalBad += r.problems.length;
   if (r.problems.length) {

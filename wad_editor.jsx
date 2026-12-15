@@ -1346,9 +1346,24 @@ function _generateDungeonOnce(opts) {
   }
   // Relaxed variant used only by the connectivity guarantee's last resort:
   // same geometry as tryCorridor but without the 32-unit doorway margin and
-  // without the third-room blocking test. Used when a level would otherwise
-  // ship with unreachable rooms.
+  // with a looser third-room test. Used when a level would otherwise ship
+  // with unreachable rooms.
+  // "Looser" is not "none": it may pass closer to another room than a normal
+  // corridor would, but it may not go THROUGH one. With no test at all the
+  // last resort drove a corridor straight across a fused chasm — four walls
+  // through someone else's floor, and the room it was for still sealed.
   function tryCorridorRelaxed(ai, bi) {
+    const co = tryCorridorRelaxedRaw(ai, bi);
+    if (!co) return null;
+    const rect = [{ x: co.minX, y: co.minY }, { x: co.maxX, y: co.minY }, { x: co.maxX, y: co.maxY }, { x: co.minX, y: co.maxY }];
+    for (let k = 0; k < rooms.length; k++) {
+      if (k === ai || k === bi) continue;
+      if (!bboxOverlap(roomBBox(rooms[k]), co, 0)) continue;
+      if (convexOverlapDepth(rect, roomPoly(rooms[k])) > 0) return null;
+    }
+    return co;
+  }
+  function tryCorridorRelaxedRaw(ai, bi) {
     const ra = rooms[ai], rb = rooms[bi];
     const ba = roomBBox(ra), bb = roomBBox(rb);
     if (ba.maxX + 64 < bb.minX || bb.maxX + 64 < ba.minX) {
@@ -1429,28 +1444,69 @@ function _generateDungeonOnce(opts) {
     // reach; if no geometry works at all, link it with a teleporter pair
     // (needs no wall alignment). The connectivity guarantee further below is
     // the final backstop that verifies the whole graph.
+    // The rescue works on GROUPS of rooms that can already reach each other
+    // — by a corridor, a teleporter, or because they are fused into one space.
+    // It used to look at the two rooms of the failed pair on their own:
+    //   - a fused pair's corridor request always fails (there is no gap to
+    //     run one through), and each failure bought a spare corridor to some
+    //     third room or a pair of teleporter pads the level did not need;
+    //   - it tried the first room of the pair first, and if THAT one could
+    //     reach anything at all it stopped, leaving the second — the one
+    //     that was actually cut off — with nothing.
+    // Now: a pair already in one group needs nothing; otherwise any room of
+    // one group may be joined to any room of the other, nearest first.
+    const comp = rooms.map((_, i) => i);
+    const find = (i) => { while (comp[i] !== i) { comp[i] = comp[comp[i]]; i = comp[i]; } return i; };
+    const join = (x, y) => { x = find(x); y = find(y); if (x !== y) comp[x] = y; };
+    for (const co of corridors) { const [x, y] = ends(co); join(x, y); }
+    for (const t of userTeleporters) if (rooms[t.a] && rooms[t.b]) join(t.a, t.b);
+    for (let i = 0; i < rooms.length; i++) {
+      const bi = roomBBox(rooms[i]);
+      let pi = null;
+      for (let j = i + 1; j < rooms.length; j++) {
+        if (!bboxOverlap(bi, roomBBox(rooms[j]), -FUSE_WALK_DEPTH)) continue;
+        if (!pi) pi = roomPoly(rooms[i]);
+        if (convexOverlapDepth(pi, roomPoly(rooms[j])) >= FUSE_WALK_DEPTH) join(i, j);
+      }
+    }
     for (const pair of unlinked) {
+      if (find(pair.a) === find(pair.b)) continue;
+      const ga = find(pair.a), gb = find(pair.b);
+      const A = [], B = [];
+      for (let k = 0; k < rooms.length; k++) { const g = find(k); if (g === ga) A.push(k); else if (g === gb) B.push(k); }
+      const cands = [];
+      for (const x of A) for (const y of B) {
+        cands.push([Math.hypot(rooms[x].cx - rooms[y].cx, rooms[x].cy - rooms[y].cy), x, y]);
+      }
+      cands.sort((u, v) => u[0] - v[0]);
       let rescued = false;
-      for (const stranded of [pair.a, pair.b]) {
-        if (rescued) break;
-        // Prefer nearby rooms so the detour reads naturally.
-        const order = rooms.map((_, k) => k)
-          .filter(k => k !== stranded)
-          .sort((x, y) =>
-            Math.hypot(rooms[x].cx - rooms[stranded].cx, rooms[x].cy - rooms[stranded].cy) -
-            Math.hypot(rooms[y].cx - rooms[stranded].cx, rooms[y].cy - rooms[stranded].cy));
-        for (const k of order) {
-          const co2 = tryCorridor(stranded, k);
-          if (!co2 || !corridorFree(co2)) continue;
-          const [a2, b2] = ends(co2);
-          const dup2 = corridors.some(t => {
-            const [ta, tb] = ends(t);
-            return (ta === a2 && tb === b2) || (ta === b2 && tb === a2);
-          });
-          if (!dup2) { corridors.push(co2); rescued = true; break; }
+      for (const [, x, y] of cands.slice(0, 80)) {
+        const co2 = tryCorridor(x, y);
+        if (!co2 || !corridorFree(co2)) continue;
+        corridors.push(co2); join(x, y); rescued = true; break;
+      }
+      if (!rescued) {
+        // Last resort before pads: a corridor from either group to ANY room.
+        // It may not join the two, but it stops a group being an island.
+        for (const [stranded, mine] of [[pair.b, gb], [pair.a, ga]]) {
+          if (rescued) break;
+          const order = rooms.map((_, k) => k).filter(k => find(k) !== mine)
+            .sort((x, y) =>
+              Math.hypot(rooms[x].cx - rooms[stranded].cx, rooms[x].cy - rooms[stranded].cy) -
+              Math.hypot(rooms[y].cx - rooms[stranded].cx, rooms[y].cy - rooms[stranded].cy));
+          for (const k of order.slice(0, 40)) {
+            const members = rooms.map((_, q) => q).filter(q => find(q) === mine);
+            for (const m of members.slice(0, 12)) {
+              const co2 = tryCorridor(m, k);
+              if (!co2 || !corridorFree(co2)) continue;
+              corridors.push(co2); join(m, k); rescued = true; break;
+            }
+            if (rescued) break;
+          }
         }
       }
-      if (!rescued) userTeleporters.push({ a: pair.a, b: pair.b });
+      // Still apart? The connectivity guarantee further down joins every
+      // group that is left, with a teleporter whose pads it has checked fit.
     }
   } else {
   const connected = new Set([0]);
@@ -1838,8 +1894,10 @@ function _generateDungeonOnce(opts) {
   }
 
   // -------- 5b. detect overlapping (fused) rooms --------
-  // Rooms whose bounding boxes intersect are being deliberately fused by
-  // the user. Strip their internal detail (trim layers, centre features,
+  // Rooms whose OUTLINES overlap are being deliberately fused by the user.
+  // (This used to compare bounding boxes, so a room tucked into the cut-off
+  // corner of an octagon was "fused" with it: both lost their features and
+  // there was still a wall between them.) Strip their internal detail (trim layers, centre features,
   // pillars, alcoves) — those things only make sense inside a clean
   // convex room. Equalize floor heights across each overlap-connected
   // group so the fused interior is one smooth floor (no 24-unit step
@@ -1857,6 +1915,7 @@ function _generateDungeonOnce(opts) {
         const overlap = !(a.maxX <= b.minX || b.maxX <= a.minX ||
                           a.maxY <= b.minY || b.maxY <= a.minY);
         if (!overlap) continue;
+        if (convexOverlapDepth(roomPoly(rooms[i]), roomPoly(rooms[j])) < FUSE_MIN_DEPTH) continue;
         let gi = groupOf(i), gj = groupOf(j);
         if (gi && gj && gi !== gj) {
           for (const x of gj) gi.add(x);
@@ -3166,9 +3225,11 @@ function _generateDungeonOnce(opts) {
   // again: no damage, no lift/crusher tag, within a step of the room floor.
   // Returns the surrounding sector id, or null.
   const padClear = (r, px, py, half, regionOf) => {
-    const m = 8;
+    // A fused room's furniture is drawn on the 32 grid and can stand half a
+    // cell proud of its nominal size; its door headers are a full cell deep.
+    const m = r._fused ? 24 : 8;
     // clear of the walls and of the door headers just inside them
-    const ip = roomPoly(r, 24 + TRIM_W * (r.trimLayers || 0));
+    const ip = roomPoly(r, (r._fused ? 40 : 24) + TRIM_W * (r.trimLayers || 0));
     if (ip.length < 3) return null;
     const reg = regionOf(px, py);
     if (!reg) return null;
@@ -3202,7 +3263,7 @@ function _generateDungeonOnce(opts) {
     if (r.lift && Math.abs(px - r.lift.cx) < r.lift.ph + half + m &&
         Math.abs(py - r.lift.cy) < r.lift.ph + half + m) return null;
     // clear of pads already placed in this room
-    for (const q of teleportPads) {
+    for (const q of reservedPads) {
       if (q.roomIdx !== rooms.indexOf(r)) continue;
       if (Math.abs(px - q.cx) < q.half + half + 32 && Math.abs(py - q.cy) < q.half + half + 32) return null;
     }
@@ -3219,14 +3280,26 @@ function _generateDungeonOnce(opts) {
     // already keeps it off features, pillars and buildings. Only fused rooms
     // (grid-rasterized, no clean floor to carve) and ziggurats (stepped all
     // the way in) still refuse.
-    if (r._fused || r.feature === 'ziggurat') return null;
+    // A fused room can take one too, where the floor is its own: inside its
+    // outline and outside every later room of the group (later rooms own the
+    // shared cells). The pad is then carved out of one uniform stretch of
+    // grid floor, which the grid draws no lines across. Without this a fused
+    // cluster that no corridor could reach had no rescue at all.
+    if (r.feature === 'ziggurat') return null;
     // 64 x 64, the size of the GATE flat. Flats are pinned to the 64-unit
     // world grid, so a pad that fills one grid cell shows the whole gate
     // exactly once; anything else shows it sliced. Try those cells first,
     // then the 32 grid, then (for the 96-wide band between a wall and a
     // centre feature, where the only fit is 8 clear on either side) every 8.
     const half = 32;
-    const regionOf = roomRegionOf(r);
+    let regionOf = roomRegionOf(r);
+    if (r._fused) {
+      const ri = rooms.indexOf(r);
+      const g = fusedGroups.find(q => q.has(ri));
+      const later = g ? [...g].filter(j => j > ri).map(j => roomPoly(rooms[j])) : [];
+      const mine = roomPoly(r);
+      regionOf = (x, y) => (pointInPolygon(x, y, mine) && !later.some(q => pointInPolygon(x, y, q))) ? r.outerId : null;
+    }
     const bb = roomBBox(r, 24 + half + TRIM_W * (r.trimLayers || 0));
     if (bb.maxX < bb.minX || bb.maxY < bb.minY) return null;
     for (const [step, off] of [[64, 32], [32, 0], [8, 0]]) {
@@ -3244,6 +3317,26 @@ function _generateDungeonOnce(opts) {
     }
     return null;
   };
+  // A teleporter only counts as a link if BOTH pads really fit, and two links
+  // into one small room must not be promised the same patch of floor. So a
+  // link is agreed by finding its pads there and then and holding the floor.
+  // (It used to be assumed that any queued teleporter would work; when a pad
+  // later failed to fit the pair was skipped without a word, and whatever
+  // hung off it was sealed.)
+  const reservedPads = [];           // { roomIdx, cx, cy, half }
+  const heldPads = new Map();        // teleporter -> { padA, padB }
+  const holdTeleporter = (tp) => {
+    const ra = rooms[tp.a], rb = rooms[tp.b];
+    if (!ra || !rb || ra === rb) return false;
+    const padA = placePad(ra, rb.cx, rb.cy);
+    if (!padA) return false;
+    reservedPads.push({ roomIdx: tp.a, cx: padA.cx, cy: padA.cy, half: padA.half });
+    const padB = placePad(rb, ra.cx, ra.cy);
+    if (!padB) { reservedPads.pop(); return false; }
+    reservedPads.push({ roomIdx: tp.b, cx: padB.cx, cy: padB.cy, half: padB.half });
+    heldPads.set(tp, { padA, padB });
+    return true;
+  };
   // ---- CONNECTIVITY GUARANTEE -------------------------------------------
   // Whatever the corridor/fusion outcome, every room must be reachable. Build
   // the room graph from (a) corridors actually built, (b) fused/overlapping
@@ -3256,7 +3349,7 @@ function _generateDungeonOnce(opts) {
     const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
     const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[ra] = rb; };
     for (const co of corridors) { const [a, b] = ends(co); union(a, b); }
-    for (const tp of userTeleporters) union(tp.a, tp.b);
+    for (const tp of userTeleporters) if (holdTeleporter(tp)) union(tp.a, tp.b);
     // Overlapping rooms share space -> connected, but ONLY when the overlap
     // is a real doorway-sized region AND the floors are within a step of each
     // other. A corner graze or a big floor delta is not walkable, and
@@ -3266,7 +3359,12 @@ function _generateDungeonOnce(opts) {
         const bi = roomBBox(rooms[i]), bj = roomBBox(rooms[j]);
         const ox = Math.min(bi.maxX, bj.maxX) - Math.max(bi.minX, bj.minX);
         const oy = Math.min(bi.maxY, bj.maxY) - Math.max(bi.minY, bj.minY);
-        if (ox < 96 || oy < 96) continue;                       // graze, not a join
+        if (ox < FUSE_WALK_DEPTH || oy < FUSE_WALK_DEPTH) continue;   // graze, not a join
+        // The OUTLINES have to overlap, not the boxes round them: a square
+        // in the cut-off corner of an octagon overlaps its box by a hundred
+        // units and does not touch it. Counting that as joined is what left
+        // a fused cluster with no way in.
+        if (convexOverlapDepth(roomPoly(rooms[i]), roomPoly(rooms[j])) < FUSE_WALK_DEPTH) continue;
         if (Math.abs(rooms[i].floorH - rooms[j].floorH) > MAX_STEP) continue;
         union(i, j);
       }
@@ -3316,9 +3414,9 @@ function _generateDungeonOnce(opts) {
       if (!linked) {
         for (const c of cross) {
           // Only commit to a teleporter if BOTH pads can really be placed.
-          if (placePad(rooms[c.i], rooms[c.j].cx, rooms[c.j].cy) &&
-              placePad(rooms[c.j], rooms[c.i].cx, rooms[c.i].cy)) {
-            userTeleporters.push({ a: c.i, b: c.j });
+          const tp = { a: c.i, b: c.j };
+          if (holdTeleporter(tp)) {
+            userTeleporters.push(tp);
             linked = true;
             break;
           }
@@ -3349,12 +3447,52 @@ function _generateDungeonOnce(opts) {
     }
   }
 
+  // -------- corridors meet a fused room at its GRID wall --------
+  // (here, not with the fusion pass: the connectivity guarantee just above
+  // can still add corridors.)
+  // A corridor ends on the room's true wall. A fused room is redrawn on the
+  // 32 grid, and for a round room that moves the wall: an octagon of radius
+  // 448 has its flat side 414 out, the grid puts it at 416. The door was
+  // then built 2 units short of a wall that had never been opened for it —
+  // a corridor to nowhere, and the commonest reason an overlapped level had
+  // a room nobody could reach. Find where the grid will really put the wall
+  // (same cell-centre rule as the rasterizer) and end the corridor there.
+  {
+    const gridWall = (room, side, lo, hi) => {
+      const poly = roomPoly(room);
+      const horiz = side === 'E' || side === 'W', dir = (side === 'E' || side === 'N') ? 1 : -1;
+      const start = Math.floor((horiz ? room.cx : room.cy) / 32) * 32;
+      let best = null;
+      for (let p = lo + 16; p < hi; p += 32) {
+        let edge = null;
+        for (let k = 0; k < 256; k++) {
+          const a = start + dir * k * 32, cc = a + dir * 16;
+          if (!(horiz ? pointInPolygon(cc, p, poly) : pointInPolygon(p, cc, poly))) { edge = a; break; }
+        }
+        if (edge == null) return null;
+        best = best == null ? edge : (dir > 0 ? Math.min(best, edge) : Math.max(best, edge));
+      }
+      return best;
+    };
+    for (const co of corridors) {
+      const isH = co.orient === 'H';
+      const ends = isH ? [[co.wIdx, 'E', 'minX'], [co.eIdx, 'W', 'maxX']] : [[co.sIdx, 'N', 'minY'], [co.nIdx, 'S', 'maxY']];
+      for (const [ri, side, key] of ends) {
+        const room = rooms[ri];
+        if (!room || !room._fused) continue;
+        const w = gridWall(room, side, isH ? co.minY : co.minX, isH ? co.maxY : co.maxX);
+        if (w != null && Math.abs(w - co[key]) <= 32) co[key] = w;
+      }
+    }
+  }
+
   for (const tp of userTeleporters) {
     const ra = rooms[tp.a], rb = rooms[tp.b];
     if (!ra || !rb) continue;
-    const padA = placePad(ra, rb.cx, rb.cy);
-    const padB = placePad(rb, ra.cx, ra.cy);
-    if (!padA || !padB) continue; // couldn't fit a pad in one of the rooms — skip
+    // Pads were found — and their floor reserved — when the link was agreed.
+    const held = heldPads.get(tp);
+    if (!held) continue;
+    const padA = held.padA, padB = held.padB;
     const tagA = tagCounter++, tagB = tagCounter++;
     // Flush with whatever it was carved out of (a trim band is 8 lower per
     // ring, a dais 16 higher) and under the same ceiling, sky included.
@@ -3699,9 +3837,14 @@ function _generateDungeonOnce(opts) {
         // leaves slab fragments after node-build.
         const Hx = (b.enterable ? b.halfX : b.halfX + b.plinthW);
         const Hy = (b.enterable ? b.halfY : b.halfY + b.plinthW);
+        // ...and one cell further out all round. The facade names this
+        // room's floor as what stands outside it, so the ring of cells it
+        // faces has to BE this room's floor: a building whose face sat exactly
+        // on the seam passed the footprint test and then presented its wall
+        // to the neighbour's floor under the wrong sector.
         let clear = true;
-        for (let py = b.cy - Hy + 16; py < b.cy + Hy && clear; py += 32) {
-          for (let px = b.cx - Hx + 16; px < b.cx + Hx && clear; px += 32) {
+        for (let py = b.cy - Hy - 16; py < b.cy + Hy + 32 && clear; py += 32) {
+          for (let px = b.cx - Hx - 16; px < b.cx + Hx + 32 && clear; px += 32) {
             if (!pointInPolygon(px, py, myPoly)) clear = false;
             else if (laterPolys.some(p => pointInPolygon(px, py, p))) clear = false;
           }
@@ -4154,6 +4297,7 @@ function _generateDungeonOnce(opts) {
   rooms.forEach((r, i) => { outerIdToRoomIdx.set(r.outerId, i); });
   const fusedDoorAtts = new Map();  // roomIdx -> [{ side, coord, rMin, rMax, body, header }]
   const headerToDoorBody = new Map(); // headerSecId -> doorBodyId
+  const headerSide = new Map();       // headerSecId -> the side its door is on
   for (const co of corridors) {
     const isH = co.orient === 'H';
     const ends = isH
@@ -4171,6 +4315,7 @@ function _generateDungeonOnce(opts) {
         body, header,
       });
       headerToDoorBody.set(header, body);
+      headerSide.set(header, side);
     }
   }
   // Given a cell at (gx,gy) in a grid with origin (minX,minY) and 32-unit
@@ -4407,7 +4552,12 @@ function _generateDungeonOnce(opts) {
           // corridor's HEADER sector above (so the DOOR1 upper fits), in
           // which case headerToDoorBody picks up the matching doorBody.
           if (e.s === null) {
-            const body = headerToDoorBody.get(here) ||
+            // Only the edge the door is ON. A doorway hard against the
+            // room's corner has a second void-facing edge, and that one is
+            // plain wall — it used to be opened onto the door as well.
+            const body = (headerToDoorBody.has(here)
+              ? (headerSide.get(here) === e.dir ? headerToDoorBody.get(here) : null)
+              : null) ||
               fusedDoorAt(here, e.dir, xMin, yMin, xMax, yMax, minX, minY);
             if (body) {
               emitWall(e.x1, e.y1, e.x2, e.y2, here, body, {});
@@ -4637,15 +4787,35 @@ function _generateDungeonOnce(opts) {
       for (const id of r.pillarSecIds || []) roomSecs.add(id);
       for (const a of r.alcoves || []) roomSecs.add(a.sectorId);
     }
+    // A FUSED room's walls come from the grid, and the grid already knows
+    // what is on both sides of every one of them: a one-sided grid wall has
+    // void behind it, full stop. This pass used to second-guess that with the
+    // wall's own midpoint — a point ON the neighbour's boundary, which the
+    // even-odd test calls "inside" for a south or west edge and "outside" for
+    // a north or east one. So where two fused rooms shared an outer wall
+    // line, the later room's stretch of it became a two-sided line into the
+    // void (and a building standing in the overlap had its solid faces opened
+    // the same way). Fused rooms are left alone, and the test point for
+    // everything else is just BEHIND the wall, not on it.
+    const fusedSecs = new Set();
+    for (const r of rooms) {
+      if (!r._fused) continue;
+      for (const id of [r.outerId, ...(r.trimIds || []), r.featureId, ...(r.pillarSecIds || [])]) if (id) fusedSecs.add(id);
+      for (const a of r.alcoves || []) fusedSecs.add(a.sectorId);
+    }
     for (let i = 0; i < linedefs.length; i++) {
       const l = linedefs[i];
       if (l.back !== -1) continue;
       const fs = sdById(l.front);
       if (!fs || !roomSecs.has(fs.sector)) continue;
+      if (fusedSecs.has(fs.sector)) continue;
       const v1 = vById(l.v1);
       const v2 = vById(l.v2);
       if (!v1 || !v2) continue;
-      const mx = (v1.x + v2.x) / 2, my = (v1.y + v2.y) / 2;
+      const wdx = v2.x - v1.x, wdy = v2.y - v1.y, wlen = Math.hypot(wdx, wdy);
+      if (wlen < 0.001) continue;
+      // front is on the right of v1->v2, so the back is 2 units to the left
+      const mx = (v1.x + v2.x) / 2 - (wdy / wlen) * 2, my = (v1.y + v2.y) / 2 + (wdx / wlen) * 2;
       // Find an enclosing OTHER room (not this wall's own room).
       let enclosing = null;
       const mine = ownOuter.get(fs.sector);
@@ -5347,7 +5517,32 @@ function _generateDungeonOnce(opts) {
     }
   }
 
-  return { vertices: verts, linedefs: prunedLinedefs, sidedefs, sectors: prunedSectors, things };
+  // -------- FINAL: drop what nothing refers to --------
+  // The collinear merge turns a run of 32-unit grid walls into one line and
+  // leaves every vertex in between behind; splits and merges leave their
+  // sidedefs. None of it is drawn, but all of it was exported — a fused level
+  // carried several unused vertices for every one in use, each of them sitting
+  // exactly on a wall (which is what a T-junction looks like to a checker) and
+  // each of them spending the 32767 vertex / sidedef budget. Ids stay array
+  // indices, so everything is renumbered together.
+  const vRemap = new Map(), sdRemap = new Map();
+  const outVerts = [], outSides = [];
+  const keepV = (id) => {
+    let n = vRemap.get(id);
+    if (n === undefined) { const v = vById(id); n = 'v' + outVerts.length; vRemap.set(id, n); outVerts.push({ ...v, id: n }); }
+    return n;
+  };
+  const keepSd = (id) => {
+    if (id === -1 || id == null) return -1;
+    let n = sdRemap.get(id);
+    if (n === undefined) { const sd = sdById(id); n = 'sd' + outSides.length; sdRemap.set(id, n); outSides.push({ ...sd, id: n }); }
+    return n;
+  };
+  const outLines = prunedLinedefs.map((l, i) => ({
+    ...l, id: 'l' + i, v1: keepV(l.v1), v2: keepV(l.v2), front: keepSd(l.front), back: keepSd(l.back),
+  }));
+
+  return { vertices: outVerts, linedefs: outLines, sidedefs: outSides, sectors: prunedSectors, things };
 }
 
 // ============================================================================
@@ -5395,6 +5590,34 @@ function pointInPolygon(px, py, pts) {
     if (intersect) inside = !inside;
   }
   return inside;
+}
+// How far two CONVEX polygons reach into each other (separating-axis test):
+// 0 when they are apart or only touch, otherwise the shortest distance one
+// would have to move to pull them apart. Every room outline is convex.
+// Two rooms fuse when their outlines overlap by at least this much. Anything
+// less is "touching" and is handled as a shared wall.
+const FUSE_MIN_DEPTH = 1;
+// ...and the fusion is trusted as a way THROUGH (no corridor needed between
+// the two) once the overlap is at least this deep: a comfortable doorway.
+const FUSE_WALK_DEPTH = 64;
+function convexOverlapDepth(A, B) {
+  let depth = Infinity;
+  for (const P of [A, B]) {
+    for (let i = 0; i < P.length; i++) {
+      const p = P[i], q = P[(i + 1) % P.length];
+      let nx = q.y - p.y, ny = p.x - q.x;
+      const len = Math.hypot(nx, ny);
+      if (len < 1e-6) continue;
+      nx /= len; ny /= len;
+      let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+      for (const v of A) { const d = v.x * nx + v.y * ny; if (d < a0) a0 = d; if (d > a1) a1 = d; }
+      for (const v of B) { const d = v.x * nx + v.y * ny; if (d < b0) b0 = d; if (d > b1) b1 = d; }
+      const o = Math.min(a1, b1) - Math.max(a0, b0);
+      if (o <= 0) return 0;
+      if (o < depth) depth = o;
+    }
+  }
+  return depth === Infinity ? 0 : depth;
 }
 function angleOf(dx, dy) { let a = Math.atan2(dy, dx); if (a < 0) a += 2 * Math.PI; return a; }
 function cwDistance(fromAngle, toAngle) {
@@ -6813,6 +7036,8 @@ function computeShapeShifterFusion(rooms) {
   for (let i = 0; i < rooms.length; i++) {
     for (let j = i + 1; j < rooms.length; j++) {
       if (!bbInter(shapeShifterRoomBBox(rooms[i]), shapeShifterRoomBBox(rooms[j]))) continue;
+      // same test as the engine: outlines, not bounding boxes
+      if (convexOverlapDepth(shapeShifterRoomPolygon(rooms[i]), shapeShifterRoomPolygon(rooms[j])) < FUSE_MIN_DEPTH) continue;
       let gi = groupOf(i), gj = groupOf(j);
       if (gi && gj && gi !== gj) {
         for (const x of gj) gi.add(x);

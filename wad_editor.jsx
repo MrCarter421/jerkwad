@@ -7251,6 +7251,9 @@ const EXIT_PILLAR_TYPE = 32000;
 const SHAPESHIFTER_THINGS = {
   PLAYER: [
     { type: 1,  label: 'P1 Start',  color: '#7fffd4' },
+    { type: 2,  label: 'P2 Start',  color: '#7fffd4' },
+    { type: 3,  label: 'P3 Start',  color: '#7fffd4' },
+    { type: 4,  label: 'P4 Start',  color: '#7fffd4' },
     { type: 11, label: 'DM Start',  color: '#7fff7f' },
     { type: 14, label: 'Teleport',  color: '#9966ff' },
     { type: EXIT_PILLAR_TYPE, label: 'Exit Pillar', color: '#ff9d3d' },
@@ -7743,7 +7746,12 @@ function RoomDesignerModal({ preset, onCancel, onSave, onDelete }) {
   );
 }
 
-function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
+function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
+  // ARENA MODE (opened from the arena page with ?arena=1). One seed for the
+  // whole visit, so the level the BUILD preview shows is the level the arena
+  // will build — and the one every joiner rebuilds.
+  const arenaSeedRef = useRef(0);
+  if (!arenaSeedRef.current) arenaSeedRef.current = (Math.floor(Math.random() * 0x7ffffffe) + 1) | 0;
   const [rooms, setRooms] = useState([]);
   const [connections, setConnections] = useState([]); // [{ id, fromId, toId, valid }]
   const [thingsList, setThingsList] = useState([]);   // user-placed things (pre-build)
@@ -7790,12 +7798,15 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
     if (!handoff) return;
     setRooms(handoff.rooms || []);
     setConnections(handoff.connections || []);
-    setThingsList(handoff.things || []);
+    // things need an id to be selected, rotated or deleted
+    setThingsList((handoff.things || []).map(t => t.id ? t : { ...t, id: nextId('th') }));
     if (handoff.mood) setMood(handoff.mood);
+    if (handoff.seed) arenaSeedRef.current = handoff.seed;
     setPreviewMap(null);
     setSelectedId(null);
     setSelectedThingId(null);
-    setHint('Loaded EtherWad level — tap BUILD to compile, or keep editing.');
+    setHint(handoff.fromArena ? 'Arena level loaded — change anything, then tap ARENA to take it back.'
+      : 'Loaded EtherWad level — tap BUILD to compile, or keep editing.');
     if (onClearHandoff) onClearHandoff();
   }, [handoff]);
   const [hint, setHint] = useState('PLACE rooms, then CONNECT them, then drop THINGS, then BUILD.');
@@ -7903,6 +7914,18 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
     setHint('Connection removed.');
   };
 
+  // Hand the level to the arena page. It travels as a sanitized description
+  // (rooms, connections, things, mood, seed) in localStorage — same origin,
+  // nothing uploaded — and the arena builds it with the same seed.
+  const sendToArena = () => {
+    if (rooms.length < 1) { setHint('Place at least one room first.'); return; }
+    try {
+      const spec = arenaSanitizeLevel({ rooms, connections, things: thingsList, mood, seed: arenaSeedRef.current });
+      localStorage.setItem('jerkwadArenaLevel', JSON.stringify(spec));
+    } catch (e) { setHint('Could not hand the level to the arena: ' + e.message); return; }
+    window.location.href = 'arena/?custom=1';
+  };
+
   const build = async () => {
     if (rooms.length < 1) { setHint('Place at least one room first.'); return; }
     // Warn ONCE per missing-essentials category before the real build.
@@ -7938,7 +7961,8 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
       const thingSpecs = thingsList.map(t => ({
         type: t.type, x: t.x, y: t.y, angle: t.angle | 0, flags: t.flags == null ? 7 : t.flags,
       }));
-      const map = generateShapeShifterMap(specs, connections, thingSpecs, { mood });
+      const map = generateShapeShifterMap(specs, connections, thingSpecs,
+        arena ? { mood, seed: arenaSeedRef.current } : { mood });
       // Doom-character walk check: sample several points across each room,
       // ray-cast in 8 directions, and count any line whose flag/sidedef
       // combination would render as a "see-through but impassable" wall.
@@ -8484,10 +8508,20 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
           paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div className="text-xs font-bold tracking-widest flex items-center gap-1.5"
           style={{ color: COLORS.amber, letterSpacing: '0.18em' }}>
-          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.59</span>
+          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.60</span>
         </div>
         <div className="flex gap-1.5">
-          {onOpenEther && !previewMap && (
+          {arena && !previewMap && (
+            <button onClick={sendToArena} disabled={rooms.length < 1}
+              title="Take this level to the arena page to host it"
+              style={{ padding: '6px 10px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
+                       background: rooms.length >= 1 ? '#7fff7f' : COLORS.bgPanel,
+                       color: rooms.length >= 1 ? COLORS.bg : COLORS.textDim,
+                       border: '1px solid #7fff7f', borderRadius: 4 }}>
+              ARENA
+            </button>
+          )}
+          {onOpenEther && !arena && !previewMap && (
             <button onClick={onOpenEther}
               style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
                        background: COLORS.bgPanel, color: '#9966ff',
@@ -8533,7 +8567,16 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther } = {}) {
               style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
                        background: COLORS.bgPanel, color: COLORS.cyan,
                        border: '1px solid ' + COLORS.cyan, borderRadius: 4 }}>BACK</button>
-            {doomReady ? (
+            {arena ? (
+            <button onClick={sendToArena} disabled={rooms.length < 1}
+              title="Take this level to the arena page to host it"
+              style={{ padding: '6px 10px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
+                       background: rooms.length >= 1 ? '#7fff7f' : COLORS.bgPanel,
+                       color: rooms.length >= 1 ? COLORS.bg : COLORS.textDim,
+                       border: '1px solid #7fff7f', borderRadius: 4 }}>
+              ARENA
+            </button>
+            ) : doomReady ? (
               <a href="play/?wait=1" target="_blank" rel="noopener"
                 onClick={() => setDoomReady(false)}
                 style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -8865,16 +8908,86 @@ function estimateBudget(roomCount, fuseChance) {
 }
 const ETHER_MAX_ROOMS = 300;      // dial ceiling; the budget meter is the real judge
 
-function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, existing, fuseChance }) {
+function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, existing, fuseChance, complexes }) {
   const sn32 = v => Math.round(v / 32) * 32;
   const sizeOf = r => r.type === 'square' ? Math.max(r.w | 0, r.h | 0) : 2 * (r.r | 0);
   const rooms = existing && existing.rooms ? existing.rooms.map(r => ({ ...r })) : [];
   const connections = existing && existing.connections ? [...existing.connections] : [];
   // fuseChance 0 = corridor-only layout (every room separate, joined by a
-  // doored corridor). Doors break sightlines between rooms, which keeps the
-  // simultaneous visplane count inside vanilla's 128 limit — the arena page
-  // uses this for crash-proof Chocolate Doom multiplayer maps.
+  // doored corridor). fuseChance 1 = every room overlaps another where it
+  // can. In between, each room rolls for it.
+  //
+  // complexes: true is the third way to mix them, and the one that reads as
+  // designed: the level is a string of COMPLEXES — one room, or two to five
+  // rooms overlapped into a single intricate space — joined to each other by
+  // corridors. Rooms of different complexes never touch.
   const fc = fuseChance == null ? 0.45 : fuseChance;
+  const half = r => (r.type === 'square' ? Math.max(r.w, r.h) : 2 * r.r) / 2;
+  const boxOf = (r, cx, cy) => r.type === 'square'
+    ? { x0: cx - r.w / 2, x1: cx + r.w / 2, y0: cy - r.h / 2, y1: cy + r.h / 2 }
+    : { x0: cx - r.r, x1: cx + r.r, y0: cy - r.r, y1: cy + r.r };
+  // The gap a corridor will be cut through, for every corridor asked for so
+  // far. A room dropped on one sits on its neighbour's doorway.
+  const lanes = [];
+  const addLane = (a, b) => {
+    const A = boxOf(a, a.cx, a.cy), B = boxOf(b, b.cx, b.cy);
+    const horiz = Math.abs(a.cx - b.cx) >= Math.abs(a.cy - b.cy);
+    lanes.push(horiz
+      ? { x0: Math.min(A.x1, B.x1), x1: Math.max(A.x0, B.x0), y0: Math.min(a.cy, b.cy) - 96, y1: Math.max(a.cy, b.cy) + 96 }
+      : { y0: Math.min(A.y1, B.y1), y1: Math.max(A.y0, B.y0), x0: Math.min(a.cx, b.cx) - 96, x1: Math.max(a.cx, b.cx) + 96 });
+  };
+  // OVERLAP, ON PURPOSE. The old rule dropped a room 78-92% of a span away
+  // at a random angle and hoped. This tries a spread of offsets and keeps
+  // the best one that makes a space worth having:
+  //   - the shared floor is a real opening (walkable, not a sliver);
+  //   - nobody is buried: the new room covers no older room's centre and its
+  //     own centre is on fresh ground, so every room adds floor;
+  //   - the older room keeps its centrepiece if it can (fusedFeatureFate —
+  //     the same test the builder will apply);
+  //   - it stays off corridor lanes, and clear of rooms it is not meant to
+  //     join (in a complex: every room outside the complex);
+  //   - of what is left, the most compact.
+  // Returns the anchor, or null when nothing fits (the caller falls back to
+  // a corridor).
+  const polys = rooms.map(r => roomOutline(r));
+  const placeOverlap = (room, members, isMember) => {
+    let best = null;
+    for (let k = 0; k < 14; k++) {
+      const a = members[Math.floor(rng() * members.length)];
+      // compass points and the diagonals between them, with a little wobble:
+      // L, T and stepped plans come from the offsets, not from odd angles
+      const angle = (Math.floor(rng() * 8) * 45 + (rng() - 0.5) * 24) * Math.PI / 180;
+      const span = (sizeOf(a) + sizeOf(room)) / 2;
+      const d = sn32(span * (0.5 + rng() * 0.38));
+      const cx = sn32(a.cx + Math.cos(angle) * d), cy = sn32(a.cy + Math.sin(angle) * d);
+      const cand = { ...room, cx, cy }, P = roomOutline(cand), B = boxOf(room, cx, cy);
+      if (!convexOverlapIsWalkable(roomOutline(a), P)) continue;
+      let ok = true, lost = 0, shrunk = 0, touched = 0;
+      for (let j = 0; j < rooms.length && ok; j++) {
+        const o = rooms[j], O = boxOf(o, o.cx, o.cy);
+        const m = isMember && !isMember(o) ? 160 : 0;       // strangers keep their distance
+        if (B.x1 + m <= O.x0 || O.x1 + m <= B.x0 || B.y1 + m <= O.y0 || O.y1 + m <= B.y0) continue;
+        if (m) { ok = false; break; }
+        if (convexOverlapDepth(polys[j], P) <= 0) continue;
+        touched++;
+        if (pointInPolygon(o.cx, o.cy, P) || pointInPolygon(cx, cy, polys[j])) { ok = false; break; }
+        const later = [P];
+        for (let q = j + 1; q < rooms.length; q++) later.push(polys[q]);
+        const fate = fusedFeatureFate(o, later);
+        if (fate.keep === 'lost') lost++;
+        else if (fate.keep === 'ring' && fate.inset > FUSE_RING_INSET) shrunk++;
+      }
+      if (!ok) continue;
+      if (lanes.some(L => B.x1 > L.x0 && L.x1 > B.x0 && B.y1 > L.y0 && L.y1 > B.y0)) continue;
+      // a room that ties three others together is a hub; past that it is a pile
+      const score = lost * 4e7 + shrunk * 6e6 + Math.max(0, touched - 3) * 2e7 + cx * cx + cy * cy;
+      if (!best || score < best.score) best = { score, cx, cy, a };
+    }
+    if (!best) return null;
+    room.cx = best.cx; room.cy = best.cy;
+    return best.a;
+  };
+  let complex = [], complexLeft = 0;          // complexes mode: the one being built
   let nextN = 1 + rooms.length;
   for (let i = 0; i < roomCount; i++) {
     const p = presets[Math.floor(rng() * presets.length)];
@@ -8882,34 +8995,33 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
     const room = { ...p, id, cx: 0, cy: 0 };
     if (rooms.length === 0) {
       room.cx = 0; room.cy = 0;
+      if (complexes) { complex = [room]; complexLeft = 1 + Math.floor(rng() * 4); }
     } else {
       // Pick an anchor — bias toward the most-recently-placed half so the
       // level grows outward instead of clustering on the origin.
       const pool = rooms.slice(Math.max(0, rooms.length - 6));
-      const fuse = rng() < fc;
-      const half = r => (r.type === 'square' ? Math.max(r.w, r.h) : 2 * r.r) / 2;
-      if (fuse) {
-        // Overlapping placement for spatial variety. Fusion's emitted seam is
-        // not a reliable walkable join (the 32-grid rasterizer can wall it),
-        // so we ALSO request a corridor for the pair — overlap supplies the
-        // interesting shared space, the corridor supplies the guarantee.
-        // Same compact-growth rule as corridor mode: try a few overlaps
-        // (some against older rooms) and keep the one nearest the middle, so
-        // a heavily stacked level piles UP instead of trailing off — which
-        // is what keeps its bounding box, and so its blockmap, small.
-        let anchor = null, bestScore = Infinity;
-        for (let k = 0; k < 3; k++) {
-          const a = k === 0 ? pool[Math.floor(rng() * pool.length)]
-            : rooms[Math.floor(rng() * rooms.length)];
-          const angle = rng() * Math.PI * 2;
-          const span = (sizeOf(a) + sizeOf(room)) / 2;
-          const d = sn32(span * (0.78 + rng() * 0.14));
-          const cx = sn32(a.cx + Math.cos(angle) * d), cy = sn32(a.cy + Math.sin(angle) * d);
-          const score = cx * cx + cy * cy;
-          if (score < bestScore) { bestScore = score; anchor = a; room.cx = cx; room.cy = cy; }
+      let fused = null;
+      if (complexes) {
+        if (complexLeft > 0) {
+          const inC = new Set(complex);
+          fused = placeOverlap(room, complex, (o) => inC.has(o));
+          if (fused) { complex.push(room); complexLeft--; } else complexLeft = 0;
         }
-        connections.push({ id: 'ewf' + i + '_' + nextN, fromId: anchor.id, toId: id, kind: 'corridor' });
+      } else if (rng() < fc) {
+        const members = pool.concat([rooms[Math.floor(rng() * rooms.length)]]);
+        fused = placeOverlap(room, members, null);
+      }
+      if (fused) {
+        // The overlap is the way through; the corridor request records the
+        // link for the room graph (the builder sees the two rooms are one
+        // space already and cuts nothing).
+        connections.push({ id: 'ewf' + i + '_' + nextN, fromId: fused.id, toId: id, kind: 'corridor' });
       } else {
+        if (complexes) {
+          // a new complex starts here: alone about a third of the time,
+          // otherwise two to five rooms
+          complex = [room]; complexLeft = rng() < 0.34 ? 0 : 1 + Math.floor(rng() * 4);
+        }
         // Corridor mode: place on a CARDINAL axis from the anchor (corridors
         // carve along axes, so cardinal neighbours always connect cleanly)
         // and retry until the room doesn't collide with ANY existing room —
@@ -8959,9 +9071,10 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
           room.cy = sn32(anchor.cy);
         }
         connections.push({ id: 'ewc' + i + '_' + nextN, fromId: anchor.id, toId: id, kind: 'corridor' });
+        addLane(anchor, room);
       }
     }
-    rooms.push(room);
+    rooms.push(room); polys.push(roomOutline(room));
   }
   // Smart things: P1 in the NW-most room, Exit Pillar in the SE-most room
   // (opposite extremes by anti-diagonal score). When EXTENDING an existing
@@ -10082,7 +10195,7 @@ function etherBuildLevel(opts) {
   // Corridor-only layouts are fully connected by construction, so their
   // locks can be planned before the first build. With overlap the plan has
   // to wait until we know which rooms can really be reached.
-  const trustGraph = !(opts.fuseChance > 0);
+  const trustGraph = !(opts.fuseChance > 0 || opts.complexes);
   const plan = (allowed, withLocks) => {
     // The exit goes at the far end of the room graph, not merely the far
     // corner of the map: everything is then on the way to it.
@@ -10215,6 +10328,211 @@ function etherBuildLevel(opts) {
   return { rooms, connections, things, map, report };
 }
 // One line for the UI.
+// ============================================================================
+// THE ARENA — level styles, and levels the host made by hand.
+//
+// A generated arena level is a pure function of { seed, rooms, enemies }: a
+// joiner rebuilds the host's WAD from those three numbers and the engine
+// checks the two byte for byte. The STYLE rides in the seed's two low bits,
+// so it needs no fourth number and no change to the relay:
+//   0 corridor   every room separate, joined by doored corridors
+//   1 mixed      complexes of overlapped rooms, joined by corridors
+//   2 overlap    everything overlapped that can be
+// A CUSTOM level (made or edited in ShapeShifter) cannot be rebuilt from
+// numbers, so its description travels instead: arenaPackLevel() on the host,
+// arenaUnpackLevel() on the joiner, and both then call arenaBuildCustom().
+// What arrives from the relay is somebody else's data. arenaSanitizeLevel()
+// rebuilds it field by field from a whitelist — nothing is passed through.
+// ============================================================================
+const ARENA_STYLES = ['corridor', 'mixed', 'overlap'];
+function arenaStyleOfSeed(seed) { return ARENA_STYLES[seed & 3] || 'corridor'; }
+function arenaSeedWithStyle(seed, style) {
+  const c = Math.max(0, ARENA_STYLES.indexOf(style));
+  return (((seed & 0x7ffffffc) | c) >>> 0) || (4 | c);
+}
+function arenaRng(a) {
+  return () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+// Arena preset pool. Excludes 'terrain' (tightly packed rings, the worst
+// visplane pressure in the library) and hexagons (their E/W sides come to a
+// point, so a hexagon anchored east-west can take no corridor).
+const arenaPresets = () => SHAPESHIFTER_PRESETS.filter(p => p.feature !== 'terrain' && p.type !== 'hexagon');
+const arenaDifficulty = (enemyCount) => enemyCount > 60 ? 'hard' : enemyCount > 25 ? 'medium' : 'easy';
+function arenaBuildLevel(seed, roomCount, enemyCount) {
+  const style = arenaStyleOfSeed(seed);
+  return etherBuildLevel({
+    rng: arenaRng(seed), presets: arenaPresets(), roomCount, enemyCount,
+    difficulty: arenaDifficulty(enemyCount), seed, mode: 'arena',
+    fuseChance: style === 'overlap' ? 1 : 0, complexes: style === 'mixed',
+  });
+}
+
+const ARENA_LEVEL_MAX_CHARS = 60000;       // packed; the relay enforces the same
+function arenaSanitizeLevel(raw) {
+  raw = raw && typeof raw === 'object' ? raw : {};
+  const int = (v, lo, hi, d) => { v = +v; return Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : d; };
+  const g32 = (v, lo, hi, d) => Math.round(int(v, lo, hi, d) / 32) * 32;
+  const tex = (v) => (typeof v === 'string' && /^[A-Z0-9_\-]{1,8}$/.test(v)) ? v : undefined;
+  const ident = (v) => (typeof v === 'string' && /^[A-Za-z0-9_\-]{1,24}$/.test(v)) ? v : null;
+  const FEATS = new Set(SHAPESHIFTER_PRESETS.map(p => p.feature).concat(['none', 'custom']));
+  const arr = (v, n) => Array.isArray(v) ? v.slice(0, n) : [];
+  const rooms = [], ids = new Set();
+  arr(raw.rooms, 100).forEach((r, i) => {
+    if (!r || typeof r !== 'object') return;
+    let id = ident(r.id) || ('r' + i);
+    while (ids.has(id)) id += 'x';
+    ids.add(id);
+    const type = r.type === 'octagon' || r.type === 'hexagon' ? r.type : 'square';
+    const o = { id, type, cx: g32(r.cx, -16384, 16384, 0), cy: g32(r.cy, -16384, 16384, 0),
+      feature: FEATS.has(r.feature) ? r.feature : 'none' };
+    if (type === 'square') { o.w = g32(r.w, 128, 2048, 512); o.h = g32(r.h, 128, 2048, 512); }
+    else o.r = g32(r.r, 128, 1024, 384);
+    if (typeof r.label === 'string') o.label = r.label.replace(/[^A-Za-z0-9 _.\-']/g, '').slice(0, 24);
+    const cs = r.customSpec;
+    if (o.feature === 'custom' && cs && typeof cs === 'object') {
+      const pal = cs.palette && typeof cs.palette === 'object' ? cs.palette : {};
+      const c = { palette: {} };
+      for (const k of ['floor', 'ceil', 'wall', 'accent']) { const t = tex(pal[k]); if (t) c.palette[k] = t; }
+      c.floorH = int(cs.floorH, -512, 512, 0);
+      c.ceilH = Math.max(c.floorH + 64, int(cs.ceilH, -512, 1024, 192));
+      c.light = int(cs.light, 0, 255, 176);
+      c.hasSky = !!cs.hasSky;
+      c.pillars = arr(cs.pillars, 32).filter(q => q && typeof q === 'object').map(q => {
+        const out = { dx: int(q.dx, -1024, 1024, 0), dy: int(q.dy, -1024, 1024, 0),
+          radius: int(q.radius, 8, 256, 32), top: int(q.top, 0, 512, 0) };
+        const t = tex(q.tex); if (t) out.tex = t;
+        return out;
+      });
+      c.terrains = arr(cs.terrains, 32).filter(q => q && typeof q === 'object').map(q => {
+        const out = { dx: int(q.dx, -1024, 1024, 0), dy: int(q.dy, -1024, 1024, 0),
+          hw: int(q.hw, 16, 1024, 64), hh: int(q.hh, 16, 1024, 64), dh: int(q.dh, -512, 512, 0),
+          special: int(q.special, 0, 255, 0) };
+        if (typeof q.kind === 'string' && /^[a-z]{1,16}$/.test(q.kind)) out.kind = q.kind;
+        const t = tex(q.floorTex); if (t) out.floorTex = t;
+        return out;
+      });
+      o.customSpec = c;
+    } else if (o.feature === 'custom') o.feature = 'none';
+    rooms.push(o);
+  });
+  const connections = [];
+  arr(raw.connections, 400).forEach((c, i) => {
+    if (!c || typeof c !== 'object' || !ids.has(c.fromId) || !ids.has(c.toId) || c.fromId === c.toId) return;
+    const o = { id: ident(c.id) || ('c' + i), fromId: c.fromId, toId: c.toId,
+      kind: c.kind === 'teleporter' ? 'teleporter' : 'corridor' };
+    if (c.key === 'blue' || c.key === 'yellow' || c.key === 'red') o.key = c.key;
+    connections.push(o);
+  });
+  const things = [];
+  arr(raw.things, 1200).forEach((t) => {
+    if (!t || typeof t !== 'object') return;
+    const type = int(t.type, 0, 1e9, 0);
+    if (type < 1 || type > 32000) return;
+    things.push({ type, x: int(t.x, -16384, 16384, 0), y: int(t.y, -16384, 16384, 0),
+      angle: int(t.angle, 0, 359, 0), flags: t.flags == null ? 7 : int(t.flags, 0, 0x7fff, 7) });
+  });
+  return { v: 1, rooms, connections, things,
+    seed: int(raw.seed, 1, 0x7fffffff, 1),
+    enemies: int(raw.enemies, 0, 100, 0),
+    mood: (raw.mood === 'bright' || raw.mood === 'dark') ? raw.mood : 'classic' };
+}
+// Build a hand-made level for the arena. Deterministic in the sanitized
+// spec: host and joiner both come through here and get the same bytes.
+//   - what the author placed is kept, exactly;
+//   - a level with rooms and nothing in them (markers only) is stocked by
+//     the director, like a generated one;
+//   - a level with its own contents only gains what a netgame cannot start
+//     without: player 2-4 starts beside player 1, and deathmatch starts
+//     when there are fewer than four;
+//   - no exit pillar -> one is added in the deepest room (co-op needs it).
+function arenaBuildCustom(raw) {
+  const spec = arenaSanitizeLevel(raw);
+  const rooms = spec.rooms, connections = spec.connections;
+  if (!rooms.length) throw new Error('the level has no rooms');
+  const genOpts = { seed: spec.seed, mood: spec.mood };
+  const isStart = (t) => (t.type >= 1 && t.type <= 4) || t.type === 11;
+  const isMarker = (t) => isStart(t) || t.type === EXIT_PILLAR_TYPE;
+  const stocked = spec.things.some(t => !isMarker(t) && t.type !== 14);
+  const notes = [];
+  let base = spec.things.filter(t => t.type !== 14);     // landings are the builder's
+  const hadP1 = base.some(t => t.type === 1);
+  if (!hadP1) base.push({ type: 1, x: rooms[0].cx, y: rooms[0].cy, angle: 0, flags: 7 });
+  const p1 = base.find(t => t.type === 1);
+  let startIdx = 0, sd = Infinity;
+  rooms.forEach((r, i) => { const d = Math.hypot(r.cx - p1.x, r.cy - p1.y); if (d < sd) { sd = d; startIdx = i; } });
+  if (!base.some(t => t.type === EXIT_PILLAR_TYPE) && rooms.length > 1) {
+    const ex = dirPickExit(rooms, dirGraph(rooms, connections, startIdx), startIdx, null);
+    if (ex >= 0) {
+      base.push({ type: EXIT_PILLAR_TYPE, x: rooms[ex].cx, y: rooms[ex].cy, angle: 0, flags: 7 });
+      notes.push('no exit was placed, so one was added in the far room');
+    }
+  }
+  const map = generateShapeShifterMap(rooms, connections, base, genOpts);
+  const probe = dirProbe(map), walk = dirWalk(probe);
+  const d = dirPlaceThings({ rooms, connections, things: base.filter(isMarker) }, map, {
+    rng: arenaRng(spec.seed), mode: 'arena', difficulty: arenaDifficulty(spec.enemies),
+    enemyCount: spec.enemies, presets: [], locks: [], probe, walk });
+  let things;
+  if (!stocked) {
+    things = d.things;
+    if (!things.some(t => t.type === EXIT_PILLAR_TYPE)) things = things.concat(base.filter(t => t.type === EXIT_PILLAR_TYPE));
+    notes.push('the level was empty, so the arena stocked it');
+  } else {
+    things = base.slice();
+    const add = [];
+    if (!hadP1) {
+      const v = d.things.find(t => t.type === 1);
+      if (v) { things = things.filter(t => t.type !== 1); add.push(v); }
+    }
+    for (const n of [2, 3, 4]) if (!things.some(t => t.type === n)) { const v = d.things.find(t => t.type === n); if (v) add.push(v); }
+    if (things.filter(t => t.type === 11).length < 4) for (const t of d.things) if (t.type === 11) add.push(t);
+    if (add.length) notes.push('added ' + add.length + ' player start' + (add.length > 1 ? 's' : '') + ' a netgame needs');
+    things = things.concat(add);
+  }
+  dirApplyThings(map, things);
+  const report = d.report || { notes: [] };
+  report.notes = notes.concat(stocked ? [] : (report.notes || []));
+  report.custom = true; report.stocked = !stocked; report.rooms = rooms.length;
+  return { rooms, connections, things, map, report, spec };
+}
+// Pack / unpack for the relay: JSON -> deflate -> base64url. Async because
+// the browser's CompressionStream is. Returns null when it would not fit.
+function arenaB64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function arenaPackLevel(raw) {
+  const json = JSON.stringify(arenaSanitizeLevel(raw));
+  const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  const packed = arenaB64(new Uint8Array(await new Response(stream).arrayBuffer()));
+  return packed.length <= ARENA_LEVEL_MAX_CHARS ? packed : null;
+}
+async function arenaUnpackLevel(packed) {
+  if (typeof packed !== 'string' || packed.length > ARENA_LEVEL_MAX_CHARS || !/^[A-Za-z0-9_\-]+$/.test(packed)) throw new Error('not a packed level');
+  const bin = atob(packed.replace(/-/g, '+').replace(/_/g, '/'));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  // read with a hard ceiling: a few KB of deflate can expand to gigabytes
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const chunks = []; let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > 2000000) { reader.cancel(); throw new Error('packed level is too large'); }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total); let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.length; }
+  return arenaSanitizeLevel(JSON.parse(new TextDecoder().decode(all)));
+}
+
 function directorText(rep) {
   if (!rep || rep.extended) return '';
   const m = rep.monsters, parts = [];
@@ -10240,6 +10558,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
   // Stacked rooms share ground, so heavy overlap fits far more rooms into the
   // engine's limits than a corridor-linked sprawl does.
   const [overlap, setOverlap] = useState(45);
+  const [structure, setStructure] = useState('scattered');   // scattered | complexes
   const [addConfirm, setAddConfirm] = useState(false);
   const [busy, setBusy] = useState(null);
   const [generated, setGenerated] = useState(null);
@@ -10276,7 +10595,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
       const built = etherBuildLevel({
         rng, presets, roomCount, enemyCount, difficulty, mode: 'sp', mood,
         existing: mode === 'add' ? generated : null,
-        fuseChance: overlap / 100,
+        fuseChance: structure === 'complexes' ? 0 : overlap / 100, complexes: structure === 'complexes',
       });
       const out = { rooms: built.rooms, connections: built.connections, things: built.things, mood,
         report: mode === 'add' && generated ? (generated.report || null) : built.report,
@@ -10329,7 +10648,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         padding: '6px 8px', borderBottom: '1px solid ' + COLORS.border, background: COLORS.bgPanel,
         paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div style={{ color: '#9966ff', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>
-          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.59</span>
+          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.60</span>
         </div>
         <button onClick={onBack}
           style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -10345,6 +10664,11 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
           <div><label style={labelStyle}>Overlap: {overlap}% {overlap >= 60 ? '(stacked)' : overlap <= 5 ? '(corridors only)' : ''}</label>
             <input type="range" min="0" max="70" step="5" value={overlap}
               onChange={e => { setOverlap(+e.target.value); setAddConfirm(false); }} style={{ width: '100%' }} /></div>
+          <div><label style={labelStyle}>Structure</label>
+            <select value={structure} onChange={e => { setStructure(e.target.value); setAddConfirm(false); }} style={inputStyle}>
+              <option value="scattered">Scattered (the overlap dial decides, room by room)</option>
+              <option value="complexes">Complexes (overlapped clusters joined by corridors)</option>
+            </select></div>
           <div><label style={labelStyle}>Enemies: {enemyCount}</label>
             <input type="range" min="0" max="200" step="2" value={enemyCount}
               onChange={e => setEnemyCount(+e.target.value)} style={{ width: '100%' }} /></div>
@@ -10373,7 +10697,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         {(() => {
           // Engine budget: an ESTIMATE for what the dials will produce next,
           // and the MEASURED figure for the level on screen.
-          const est = estimateBudget(roomCount, overlap / 100);
+          const est = estimateBudget(roomCount, structure === 'complexes' ? 0.5 : overlap / 100);
           const tone = (lvl) => lvl === 'over' ? COLORS.danger : lvl === 'warn' ? COLORS.amber : COLORS.cyan;
           const bar = (pct, lvl) => (
             <div style={{ height: 8, background: COLORS.bg, border: '1px solid ' + COLORS.border,
@@ -10525,7 +10849,21 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
 
 function JerkwadRoot() {
   const [view, setView] = useState('shapeshifter');
-  const [handoff, setHandoff] = useState(null);
+  // ?arena=1: opened from the arena page, either empty (build your own) or
+  // with the level it had on screen, left in localStorage for us. It is our
+  // own origin's data, but it is rebuilt through the sanitizer all the same.
+  const [arena] = useState(() => {
+    try { return new URLSearchParams(window.location.search).get('arena') === '1'; } catch (e) { return false; }
+  });
+  const [handoff, setHandoff] = useState(() => {
+    if (!arena) return null;
+    try {
+      const raw = JSON.parse(localStorage.getItem('jerkwadArenaEdit') || 'null');
+      localStorage.removeItem('jerkwadArenaEdit');
+      if (!raw || !Array.isArray(raw.rooms) || !raw.rooms.length) return null;
+      return { ...arenaSanitizeLevel(raw), fromArena: true };
+    } catch (e) { return null; }
+  });
   const [customPresets, setCustomPresets] = useState(() => {
     try { return JSON.parse(localStorage.getItem('ssCustomPresets') || '[]'); }
     catch (e) { return []; }
@@ -10543,7 +10881,7 @@ function JerkwadRoot() {
       onBack={() => setView('shapeshifter')}
       onEditInShapeShifter={(data) => { setHandoff(data); setView('shapeshifter'); }} />;
   }
-  return <ShapeShifter handoff={handoff}
+  return <ShapeShifter handoff={handoff} arena={arena}
     onClearHandoff={() => setHandoff(null)}
     onOpenEther={() => { setHandoff(null); setView('ether'); }} />;
 }

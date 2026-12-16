@@ -47,16 +47,25 @@ keys are passed through untouched, never duplicated or `preventDefault`ed.
 
 Touch (mobile), appearing automatically on touch devices:
 
-- **D-pad** — ▲/▼ forward/back, **turn on the main left/right** (◀ ▶, where
-  your thumb rests), **strafe in the corners above them** (⟨STR / STR⟩).
-  Build P14 swapped these two rows.
-- **FIRE / USE**, **WPN** cycles weapons, and **RUN** *latches* Doom's Shift
-  key: tap once to run permanently, tap again to walk. Latching matters
-  because a touchscreen has no spare thumb to hold Shift. The setting is
-  remembered and re-asserted after boot and on tab re-focus, since a keydown
-  with no matching keyup can otherwise be dropped.
+- **The motion wheel** (left thumb, build P15) — push up/down to walk,
+  left/right to **turn**; a corner does both. The knob follows your thumb and
+  keeps working if it slides off the ring.
+- **STRAFE | RUN** (right side, one bar with three zones) — hold the left end
+  and the wheel's left/right **sidestep** instead of turning; hold the right
+  end to **run**; hold the middle (＋) for **both**; slide along it without
+  lifting. *Hold* is momentary. A quick *tap* **locks** that zone on (shown
+  as `STRAFE●` / `RUN●`) until you tap it again — that is how you
+  circle-strafe and still have a thumb for FIRE. Run lock is remembered
+  between visits; strafe lock is not.
+- **FIRE / USE**, and **WPN** cycles weapons.
+- Nothing is rebound in the engine: the page decides which of the keys Doom
+  already knows are down (↑ ↓ ← → , . Shift), releases before it presses so
+  a turn and a sidestep are never down together, and drops everything when
+  the page loses focus.
 - **MENU / ENTER / Y** drive the Doom menus.
 
+`scripts/check-player-input.js` drives the wheel and the bar with real
+multi-touch (hold, slide, tap-lock, FIRE at the same time, nothing stuck).
 `scripts/check-controls.js` asserts the exact keyCodes each control emits
 (instrumenting `sendKey`, not counting window events — the same event is
 dispatched on window, document and canvas, so a naive listener sees each key

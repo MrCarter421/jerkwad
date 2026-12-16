@@ -10,7 +10,9 @@ const ROOT = path.join(__dirname, '..', '..');
 function loadEngine(file) {
   const ctx = { window: {}, localStorage: { getItem: () => null, setItem: () => {} },
     document: { createElement: () => ({ getContext: () => null }) }, console, Math, Date, JSON,
-    TextDecoder, TextEncoder, navigator: {}, performance, Error };
+    TextDecoder, TextEncoder, navigator: {}, performance, Error,
+    // arenaPackLevel / arenaUnpackLevel (V0.60)
+    Blob, Response, CompressionStream, DecompressionStream, atob, btoa, Uint8Array, String, Promise };
   ctx.globalThis = ctx; vm.createContext(ctx);
   const f = file || process.env.JERKWAD_ENGINE || path.join(ROOT, 'arena/engine.js');
   vm.runInContext(fs.readFileSync(f, 'utf8'), ctx, { filename: f });
@@ -33,6 +35,11 @@ function arenaBuild(E, opts = {}) {
   const base = { rng, presets: opts.presets || E.SHAPESHIFTER_PRESETS,
     roomCount: opts.rooms || 14, enemyCount: opts.enemies == null ? 30 : opts.enemies,
     difficulty: opts.difficulty || 'medium', fuseChance: opts.fuse || 0 };
+  // STYLE=mixed|overlap puts ANY validator on the arena's other two level
+  // styles (complexes joined by corridors / everything overlapped).
+  const style = opts.style || process.env.STYLE;
+  if (style === 'mixed') { base.complexes = true; base.fuseChance = 0; }
+  else if (style === 'overlap') base.fuseChance = 1;
   if (E.etherBuildLevel) {
     const b = E.etherBuildLevel({ ...base, seed, mode: opts.mode || 'arena', mood: opts.mood });
     return { lvl: { rooms: b.rooms, connections: b.connections, things: b.things },

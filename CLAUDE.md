@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.59** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.60** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -169,9 +169,16 @@ QUAD PITS, ZIGGURAT nested tiers). Saved presets appear as amber chips in PLACE 
 - **Entropy**: `makeEtherSource()` fetches 1000 bytes from
   `https://www.random.org/integers/...` (free, CORS-OK), seeds a Mulberry32 PRNG per
   generation. Falls back to `Math.random` on network failure (status shown in UI).
-- **Layout** (`etherGenerateLevel`): rooms picked from presets + customs; each new room
-  anchors to one of the last 6 placed — within fusion range (overlap) or
-  corridor-connected, by the overlap dial. It places rooms and connections only.
+- **Layout** (`etherGenerateLevel`): rooms picked from presets + customs. Three ways to
+  grow, all in the one function:
+  - `fuseChance: 0` — corridor-only. Byte-identical to every version since V0.57.
+  - `fuseChance: 0..1` — each room rolls: overlap an earlier room, or corridor.
+  - `complexes: true` (V0.60) — a string of COMPLEXES (one room, or 2–5 overlapped)
+    joined by corridors; rooms of different complexes keep 160 apart.
+  Overlaps are placed by `placeOverlap` (V0.60): 14 tries on the compass points and
+  diagonals, kept only if the shared floor is walkable, nobody's centre is covered, the
+  room is off every corridor lane, and scored by what `fusedFeatureFate` says the older
+  room keeps, then by compactness. No fit -> corridor. It places rooms and connections only.
 - **Everything else is the director** (`etherBuildLevel`, V0.58) — see the next section.
 - **ADD AREAS extends geometry only** — existing monsters/goodies are preserved, only
   the P1/Exit markers are re-stamped to the new extremes (V0.54).
@@ -241,6 +248,40 @@ Rules and numbers are in SKILL.md §7b. In the generator:
   summarises it in `report.light`.
 - Pitfall met twice here: `rooms.map(roomBBox)` passes the INDEX as `shrink`.
 
+## The arena: styles and hand-made levels (V0.60)
+
+All in the engine (`arena*` functions, exported by `build_engine.js`); `arena/index.html`
+only calls them.
+
+- **A generated level is still a pure function of `{seed, rooms, enemies}`.** The style
+  (`ARENA_STYLES`: corridor / mixed / overlap) is the seed's two low bits
+  (`arenaSeedWithStyle`, `arenaStyleOfSeed`) — no fourth number, no relay change.
+  `arenaBuildLevel(seed, rooms, enemies)` is the one call host and joiner make.
+- **A hand-made level travels as a description**, not a WAD: `arenaPackLevel` (JSON ->
+  deflate -> base64url, <= 60000 chars) on the host, `arenaUnpackLevel` (inflate with a
+  2 MB ceiling) on the joiner, and both then call `arenaBuildCustom`.
+- **`arenaSanitizeLevel` is the trust boundary.** It rebuilds the spec field by field
+  from a whitelist (ids, three room types, known features, clamped sizes, texture-name
+  pattern, capped lists). Nothing from the relay — or from localStorage — reaches the
+  generator without going through it. Add a room field? Add it there or it is dropped.
+- **`arenaBuildCustom`** keeps what the author placed; stocks a level that has only
+  markers; otherwise adds just P2–P4, deathmatch starts (if < 4) and an exit (if none).
+- **Editor round trip**: arena -> `localStorage.jerkwadArenaEdit` -> `/?arena=1`
+  (`JerkwadRoot` adopts it; `ShapeShifter arena` shows the green ARENA button and BUILDs
+  with one fixed `arenaSeedRef`) -> `localStorage.jerkwadArenaLevel` -> `arena/?custom=1`.
+- **Relay `relay-4`**: `register` takes an optional `level` (bounded, opaque, stored under
+  `blob:<room>`, 40 at a time, expires with the entry); `list` only flags `custom`;
+  `GET /api/lobby/level/<room>` serves it. The page refuses to publish a hand-made level
+  to an older relay. **Needs `npx wrangler deploy` in `workers/doom-relay`.**
+
+## The player's touch controls (build P15)
+
+`play/index.html`: a motion wheel (walk + turn) and one STRAFE | RUN bar (left end
+strafe, right end run, middle both; hold = momentary, tap = lock). The engine is never
+rebound: `syncInput()` computes the set of keys that should be down from the wheel
+vector and the bar, releases before pressing, and `releaseAllInput()` drops everything
+on blur. Guard: `scripts/check-player-input.js` (real multi-touch).
+
 ## The director (V0.58) — what goes in the rooms
 
 `etherBuildLevel({ rng, presets, roomCount, enemyCount, difficulty, fuseChance, seed,
@@ -306,6 +347,13 @@ FUSE=0.45 node scripts/check-tjunctions.js 8 24
 FUSE=0.45 node scripts/check-reachability.js
 FUSE=0.45 node scripts/check-light.js 30 24
 FUSE=0.25 node scripts/check-skybleed.js 12 14
+# the arena's other two styles — STYLE=mixed|overlap works on every validator
+STYLE=mixed node scripts/check-void.js 20 24
+STYLE=overlap node scripts/check-reachability.js
+node scripts/check-arena.js             # styles in the seed, hand-made levels rebuild byte for byte, hostile input
+node scripts/check-relay-lobby.mjs      # the relay's lobby code on in-memory storage
+node scripts/check-arena-flow.mjs       # arena page + editor + that lobby, in a browser: host WAD == joiner WAD
+node scripts/check-player-input.js      # the wheel and STRAFE | RUN bar, real multi-touch
 ```
 
 `check-tjunctions.js` counts every vertex in the map, so a vertex nothing uses is
@@ -363,6 +411,18 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.60: **arena level styles, hand-made arena levels, and a motion wheel.**
+  - *Styles*: corridors / mixed (complexes joined by corridors) / overlapped, carried in
+    the seed's low bits. `placeOverlap` replaces the old "78–92% of a span at a random
+    angle" overlap with one that is chosen. Corridor levels are byte-identical.
+    100 rooms measures 96% / 71% / 43% of the blockmap limit.
+  - *Hand-made levels*: EDIT IN SHAPESHIFTER and BUILD MY OWN on the arena page, an ARENA
+    button in the editor, `arenaBuildCustom`, relay-4 level storage, a sanitizer on
+    everything that arrives.
+  - *EtherWad*: a Structure select (scattered / complexes).
+  - *Player P15*: motion wheel + STRAFE | RUN bar replace the d-pad.
+  - *Validators*: `check-arena.js`, `check-relay-lobby.mjs`, `check-arena-flow.mjs`,
+    `check-player-input.js`; `STYLE=` on all the others.
 - V0.59: **fusion you can trust, a light plan, and a player that fits the phone.**
   - *Fusion*: real-outline overlap test; ring and island features survive a clip;
     group-aware corridor rescue; reserved teleporter pads; corridors snap to the grid
@@ -484,9 +544,12 @@ Classic Doom combat-space ideas, applied when adding a structure:
   a building that straddles the seam falls back to a block or is not stamped. A room
   buried entirely under later rooms contributes nothing.
 
-- **The arena stays corridor-only** (`fuseChance: 0`). Not for cleanliness any more —
-  overlap is clean — but because corridor levels spread players out and that is what
-  the deathmatch rules want. Turning overlap on there is now a design choice.
+- **A private multiplayer game has no way in.** Joining is only through the public
+  lobby row; an unlisted game creates a room nobody can be sent to. Older than V0.60.
+
+- **Turning on the wheel is digital** (the engine only has turn keys). Fine aiming is
+  the same as it was on the d-pad; pulsing the turn key for a slow turn is the idea
+  not yet tried.
 
 - **No monster closets, no secrets** — researched, not built. See SKILL.md §9.
 

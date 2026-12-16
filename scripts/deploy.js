@@ -194,7 +194,14 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
         ['overlapped: cracks',   ['scripts/check-tjunctions.js', '6', '20'], { FUSE: '0.45' }],
         ['overlapped: reachability', ['scripts/check-reachability.js'], { FUSE: '0.45' }],
         ['overlapped: light',    ['scripts/check-light.js', '10', '20'], { FUSE: '0.45' }],
+        ['arena styles + hand-made levels', ['scripts/check-arena.js', '4']],
+        ['mixed style: walls + sectors', ['scripts/check-void.js', '10', '20'], { STYLE: 'mixed' }],
+        ['mixed style: reachability', ['scripts/check-reachability.js'], { STYLE: 'mixed' }],
+        ['overlap style: reachability', ['scripts/check-reachability.js'], { STYLE: 'overlap' }],
+        ['relay lobby (hand-made levels)', ['scripts/check-relay-lobby.mjs']],
+        ['arena + editor + relay, in a browser', ['scripts/check-arena-flow.mjs']],
         ['player layout + audio', ['scripts/check-player-layout.js']],
+        ['touch controls (wheel, strafe, run)', ['scripts/check-player-input.js']],
         ['real engine loads a level', ['scripts/check-engine-boot.js', '30']],
       ];
       let bad = 0;

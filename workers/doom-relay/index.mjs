@@ -1,7 +1,7 @@
 // Bump on every worker deploy. /api/health echoes it so the arena page — and
 // you — can confirm which build is actually live at doom.yuccabucca.com,
 // rather than guessing from the dashboard's version list.
-const BUILD = 'relay-3'
+const BUILD = 'relay-4'
 
 export default {
   async fetch(request, env) {
@@ -244,10 +244,16 @@ export class Router {
 
 // ---------------------------------------------------------------------------
 // Arena lobby — a single global Durable Object holding the public level
-// registry. Levels carry {seed, rooms, enemies} so joiners rebuild the WAD
-// locally (deterministic generator) — no level data is ever uploaded.
+// registry. Generated levels carry {seed, rooms, enemies} so joiners rebuild
+// the WAD locally (deterministic generator). A hand-made level (relay-4)
+// carries its packed description instead — see `level` below.
 // Entries expire after 4 hours, or after 10 minutes with zero players.
 // ---------------------------------------------------------------------------
+// A packed level is at most this many base64url characters (the arena page
+// uses the same number), and the lobby keeps at most this many of them.
+const LEVEL_MAX = 60000
+const LEVEL_SLOTS = 40
+
 export class Lobby {
   constructor(controller, env) {
     this.storage = controller.storage
@@ -260,6 +266,10 @@ export class Lobby {
     const action = parts[2]
 
     if (action === 'register' && request.method === 'POST') {
+      // nothing this endpoint accepts is bigger than a packed level
+      if (+(request.headers.get('content-length') || 0) > LEVEL_MAX + 4096) {
+        return jsonReply({ reason: 'too large' }, 413)
+      }
       let body
       try {
         body = await request.json()
@@ -287,8 +297,38 @@ export class Lobby {
         dm: !!body.dm,
         created: Date.now(),
       }
+      // relay-4: a hand-made level. The host sends its packed description
+      // (deflate + base64url of a sanitized JSON spec); joiners fetch it from
+      // /api/lobby/level/<room> and rebuild the WAD themselves. It is opaque
+      // here and never interpreted — only bounded: base64url alphabet, at most
+      // LEVEL_MAX characters, stored under its own key so the lobby list
+      // stays small, and deleted with the entry. Clients treat it as
+      // untrusted (size-capped inflate, whitelist rebuild).
+      let level = null
+      if (body.level != null) {
+        if (typeof body.level !== 'string' || body.level.length > LEVEL_MAX ||
+            !/^[A-Za-z0-9_-]+$/.test(body.level)) {
+          return jsonReply({ reason: 'bad level' }, 400)
+        }
+        const n = (await this.storage.list({ prefix: 'blob:' })).size
+        if (n >= LEVEL_SLOTS && !(await this.storage.get('blob:' + entry.room))) {
+          return jsonReply({ reason: 'too many custom levels right now' }, 503)
+        }
+        level = body.level
+        entry.custom = true
+      }
       await this.storage.put('lvl:' + entry.room, entry)
+      if (level) await this.storage.put('blob:' + entry.room, level)
+      else await this.storage.delete('blob:' + entry.room)
       return jsonReply({ ok: true }, 200)
+    }
+
+    if (action === 'level' && request.method === 'GET') {
+      const room = String(parts[3] || '').slice(0, 80)
+      const entry = room && await this.storage.get('lvl:' + room)
+      const level = entry && entry.custom && await this.storage.get('blob:' + room)
+      if (!level) return jsonReply({ reason: 'no such level' }, 404)
+      return jsonReply({ level }, 200)
     }
 
     if (action === 'list') {
@@ -298,6 +338,7 @@ export class Lobby {
       for (const [key, entry] of all) {
         if (now - entry.created > 4 * 3600 * 1000) {
           await this.storage.delete(key)
+          await this.storage.delete('blob:' + entry.room)
           continue
         }
         // Live player count from the room's Router DO.
@@ -309,6 +350,7 @@ export class Lobby {
         } catch (e) { /* room gone */ }
         if (players === 0 && now - entry.created > 10 * 60 * 1000) {
           await this.storage.delete(key)
+          await this.storage.delete('blob:' + entry.room)
           continue
         }
         levels.push({ ...entry, players })

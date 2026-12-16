@@ -30,7 +30,9 @@ const PORT = +(process.env.PORT || 8185);
 
 const arenaSrc = fs.readFileSync(path.join(G.ROOT, 'arena/index.html'), 'utf8');
 const pm = arenaSrc.match(/E\.SHAPESHIFTER_PRESETS\.filter\(\s*([\s\S]*?)\);/);
-const presets = pm ? E.SHAPESHIFTER_PRESETS.filter(eval('(' + pm[1] + ')')) : E.SHAPESHIFTER_PRESETS;
+// V0.60 moved the arena's preset pool into the engine; older pages carried it inline.
+const presets = E.arenaPresets ? E.arenaPresets()
+  : pm ? E.SHAPESHIFTER_PRESETS.filter(eval('(' + pm[1] + ')')) : E.SHAPESHIFTER_PRESETS;
 // MODE=sp boots a single-player level instead: every preset, key doors,
 // skill-flagged monsters — the EtherWad path rather than the arena's.
 const MODE = process.env.MODE === 'sp' ? 'sp' : 'arena';

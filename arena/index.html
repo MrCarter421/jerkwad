@@ -28,6 +28,10 @@
   .btn.gen  { background: #9966ff; border-color: #9966ff; color: #0a0e1a; }
   .btn.play { background: #ff5c5c; border-color: #ff5c5c; color: #0a0e1a; }
   .btn.join { background: #7fffd4; border-color: #7fffd4; color: #0a0e1a; padding: 8px 14px; }
+  .btn.alt  { border-color: #7fffd4; color: #7fffd4; }
+  .btn.sm   { padding: 9px 12px; font-size: 11px; }
+  #customtag { display: none; font-size: 11px; font-weight: 700; letter-spacing: 0.1em; color: #0a0e1a;
+    background: #7fff7f; border-radius: 3px; padding: 3px 8px; }
   .btn:disabled { background: #152033; border-color: #243759; color: #6b7d99; cursor: default; }
   .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; }
@@ -62,6 +66,14 @@
         <input type="range" id="enemies" min="0" max="100" value="30">
       </div>
       <div>
+        <label class="lbl">Level style</label>
+        <select id="style" style="width:100%">
+          <option value="corridor">Corridors — separate rooms joined by doors</option>
+          <option value="mixed" selected>Mixed — overlapped complexes joined by corridors</option>
+          <option value="overlap">Overlapped — one sprawling interlocked space</option>
+        </select>
+      </div>
+      <div>
         <label class="lbl">Level name</label>
         <input type="text" id="lvlname" maxlength="24" placeholder="MY ARENA" value="">
       </div>
@@ -82,7 +94,13 @@
     <div class="row" style="margin-top: 14px;">
       <button class="btn gen" id="generate">⚛ GENERATE LEVEL</button>
       <button class="btn play" id="play" disabled>PLAY</button>
+      <span id="customtag">CUSTOM LEVEL</span>
       <span class="stat" id="genstat"></span>
+    </div>
+    <div class="row" style="margin-top: 10px;">
+      <button class="btn alt sm" id="edit" disabled>✎ EDIT IN SHAPESHIFTER</button>
+      <button class="btn alt sm" id="own">＋ BUILD MY OWN</button>
+      <span class="stat" style="margin-top:0">open the full editor — change this level or draw one, then send it back here</span>
     </div>
     <div class="hintline" id="hint"></div>
   </div>
@@ -107,8 +125,10 @@
 // ---------------------------------------------------------------------------
 // JerkWad Arena. Generates a multiplayer-ready ShapeShifter level from two
 // sliders, renders its automap, and hosts/joins netgames over the Cloudflare
-// WebSocket relay (workers/doom-relay). JOIN never transfers the WAD — the
-// level is rebuilt locally, byte-identical, from {seed, rooms, enemies}.
+// WebSocket relay (workers/doom-relay). JOIN never transfers the WAD — a
+// generated level is rebuilt locally, byte-identical, from {seed, rooms,
+// enemies}; a hand-made one from its packed description (see the engine's
+// ARENA section). Three level styles; EDIT / BUILD MY OWN open ShapeShifter.
 // ---------------------------------------------------------------------------
 const E = window.JerkwadEngine;
 // Arena preset pool: everything except 'terrain', whose tightly-packed
@@ -123,14 +143,6 @@ const RELAY_HOST = qs.get('relay') || 'doom.yuccabucca.com';
 const API = 'https://' + RELAY_HOST;
 const WSS = 'wss://' + RELAY_HOST;
 
-// Arena preset pool. Excludes:
-//  - 'terrain': tightly-packed concentric rings, worst visplane pressure.
-//  - hexagons: their E/W sides meet at a VERTEX with no flat wall, so a
-//    hexagon anchored east-west can take no corridor at all; when it also
-//    can't host a teleport pad it strands itself and everything past it.
-//    (Measured: the sole remaining unreachable-room case at 12 rooms.)
-const ARENA_PRESETS = E.SHAPESHIFTER_PRESETS.filter(
-  p => p.feature !== 'terrain' && p.type !== 'hexagon');
 $('rooms').oninput = () => $('roomsv').textContent = $('rooms').value;
 $('enemies').oninput = () => $('enemiesv').textContent = $('enemies').value;
 
@@ -149,48 +161,78 @@ const quantumSeed = () => {
 
 // ---- level build ------------------------------------------------------------
 // One engine call lays the level out, builds it, and runs the DIRECTOR over
-// the real geometry in 'arena' mode: co-op starts together, ten deathmatch
-// starts far apart on verified ground, a shotgun by every start, the power
-// weapons as far from each other as the level allows, small ammo along the
-// routes. Host and joiners call this with the same seed and dials and get
-// the same level, byte for byte.
-function buildArena(seed, roomCount, enemyCount) {
-  const rng = mulberry32(seed);
-  const difficulty = enemyCount > 60 ? 'hard' : enemyCount > 25 ? 'medium' : 'easy';
-  return E.etherBuildLevel({
-    rng, presets: ARENA_PRESETS, roomCount, enemyCount, difficulty, seed, mode: 'arena',
-    // Corridor-only (fuseChance 0): every room is provably reachable and
-    // door-gated sightlines keep the visplane count safe. Room-shape variety
-    // comes from the preset mix instead. Must match on host and joiner.
-    fuseChance: 0,
-  });
-}
+// the real geometry in 'arena' mode. Host and joiners call it with the same
+// three numbers and get the same level, byte for byte. The STYLE (corridor /
+// mixed / overlap) is not a fourth number: it rides in the seed's low bits.
+const buildArena = (seed, roomCount, enemyCount) => E.arenaBuildLevel(seed, roomCount, enemyCount);
+const STYLE_LABEL = { corridor: 'corridors', mixed: 'mixed', overlap: 'overlapped' };
 
-let current = null;   // { seed, roomCount, enemyCount, map, wadBuf }
+let current = null;   // { seed, roomCount, enemyCount, built, map, wadBuf, budget, custom }
 
-function generate(seed) {
-  const roomCount = +$('rooms').value;
-  const enemyCount = +$('enemies').value;
-  seed = seed || quantumSeed();
-  const t0 = performance.now();
-  const built = buildArena(seed, roomCount, enemyCount);
+// Show a built level: stats line, budget, automap. `custom` is the sanitized
+// description of a hand-made level, or null for a generated one.
+function show(built, info, ms) {
   const map = built.map;
   const wadBuf = E.buildWad({ MAP01: map });
-  const ms = Math.round(performance.now() - t0);
   // Measure the built lumps against the engine's hard 16-bit limits. The
   // blockmap is the one that binds: past 100% the level builds and exports
   // perfectly and then Doom's collision reads garbage in the far end of it.
   const budget = E.measureBudget ? E.measureBudget(E.buildWad.lastStats.MAP01) : null;
-  current = { seed, roomCount, enemyCount, map, wadBuf, budget };
-  $('genstat').textContent = 'seed ' + seed + ' · ' + map.sectors.length + ' sectors · '
+  current = { ...info, built, map, wadBuf, budget };
+  $('genstat').textContent = (info.custom ? 'hand-made' : 'seed ' + info.seed + ' · ' + STYLE_LABEL[E.arenaStyleOfSeed(info.seed)])
+    + ' · ' + built.rooms.length + ' rooms · ' + map.sectors.length + ' sectors · '
     + map.linedefs.length + ' lines · ' + (wadBuf.byteLength >> 10) + ' KB · ' + ms + ' ms'
     + (budget ? ' · engine budget ' + budget.pct + '% (' + budget.worst.label + ')' : '');
   const over = !!(budget && budget.level === 'over');
   $('genstat').style.color = over ? '#ff5c5c' : (budget && budget.level === 'warn') ? '#ff9d3d' : '';
-  if (over) $('hint').textContent = E.budgetText(budget) + ' Lower ROOMS and generate again.';
+  if (over) $('hint').textContent = E.budgetText(budget) + (info.custom ? ' Remove some rooms in the editor.' : ' Lower ROOMS and generate again.');
+  else if (info.custom && built.report && built.report.notes.length) $('hint').textContent = 'Custom level: ' + built.report.notes.join('; ') + '.';
   $('play').disabled = over;
+  $('edit').disabled = false;
+  $('customtag').style.display = info.custom ? 'inline-block' : 'none';
   drawMap(map);
   return current;
+}
+
+function generate(seed) {
+  const roomCount = +$('rooms').value;
+  const enemyCount = +$('enemies').value;
+  // a fresh seed carries the chosen style; a given one keeps its own
+  seed = seed || E.arenaSeedWithStyle(quantumSeed(), $('style').value);
+  const t0 = performance.now();
+  const built = buildArena(seed, roomCount, enemyCount);
+  try { localStorage.removeItem('jerkwadArenaLevel'); } catch (e) {}
+  return show(built, { seed, roomCount, enemyCount, custom: null }, Math.round(performance.now() - t0));
+}
+
+// A level made or edited in ShapeShifter, handed over in localStorage (same
+// origin — nothing is uploaded until you publish it). It is rebuilt through
+// the engine's sanitizer like any other outside data.
+function loadCustom() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem('jerkwadArenaLevel') || 'null'); } catch (e) {}
+  if (!raw || !Array.isArray(raw.rooms) || !raw.rooms.length) return false;
+  // ENEMIES only matters if the level arrives empty and the arena stocks it.
+  if (!(raw.enemies > 0)) raw.enemies = +$('enemies').value;
+  const t0 = performance.now();
+  const built = E.arenaBuildCustom(raw);
+  show(built, { seed: built.spec.seed, roomCount: built.rooms.length, enemyCount: built.spec.enemies, custom: built.spec },
+    Math.round(performance.now() - t0));
+  return true;
+}
+
+// Open the full editor. EDIT carries the level on screen; BUILD MY OWN
+// starts from nothing. Either way the editor's ARENA button comes back here.
+function openEditor(withLevel) {
+  try {
+    if (withLevel && current) {
+      const b = current.built;
+      localStorage.setItem('jerkwadArenaEdit', JSON.stringify({
+        rooms: b.rooms, connections: b.connections, things: b.things,
+        seed: current.seed, mood: current.custom ? current.custom.mood : 'classic' }));
+    } else localStorage.removeItem('jerkwadArenaEdit');
+  } catch (e) { $('hint').textContent = 'could not hand the level to the editor: ' + e.message; return; }
+  location.href = '../?arena=1';
 }
 
 // ---- automap render --------------------------------------------------------
@@ -258,11 +300,21 @@ function saveWad(buf) {
 }
 
 let relayUp = false;
+// Custom levels are stored by the relay for joiners to fetch; that arrived in
+// build relay-4. An older relay would silently drop the level and joiners
+// would build something else, so publishing one is refused until it is known.
+let relayBuild = 0;
 async function checkRelay() {
   try {
     const r = await fetch(API + '/api/lobby/list', { signal: AbortSignal.timeout(6000) });
     relayUp = r.ok;
   } catch (e) { relayUp = false; }
+  if (relayUp && !relayBuild) {
+    try {
+      const h = await (await fetch(API + '/api/health', { signal: AbortSignal.timeout(6000) })).json();
+      relayBuild = +String(h.build || '').replace(/^relay-/, '') || 0;
+    } catch (e) {}
+  }
   $('relaystat').innerHTML = relayUp
     ? '<span class="dot ok"></span>relay online (' + RELAY_HOST + ')'
     : '<span class="dot err"></span>relay offline — solo play only';
@@ -275,32 +327,47 @@ $('generate').onclick = () => {
   catch (e) { $('hint').textContent = 'generation failed: ' + e.message; }
 };
 
+$('edit').onclick = () => openEditor(true);
+$('own').onclick = () => openEditor(false);
+
 $('play').onclick = () => {
   if (!current) return;
   const nodes = +$('players').value;
   const isPublic = $('pub').checked;
   const dm = $('dm').checked;
+  if (current.custom && isPublic && relayUp && nodes > 1 && relayBuild < 4) {
+    $('hint').textContent = 'Publishing a hand-made level needs the relay updated to relay-4 '
+      + '(cd workers/doom-relay && npx wrangler deploy). Solo play and generated levels work as they are.';
+    return;
+  }
   // Synchronous open inside the tap (popup rules), then stage everything.
   const win = window.open('', '_blank');
   (async () => {
     try {
       await saveWad(current.wadBuf);
       let playUrl = '../play/?wait=1';
+      let packed = null;
+      if (current.custom && isPublic) {
+        packed = await E.arenaPackLevel(current.custom);
+        if (!packed) throw new Error('this level is too big to share — remove some rooms or things');
+      }
       if (relayUp && nodes > 1) {
         const nr = await (await fetch(API + '/api/newroom')).json();
         const room = nr.room;
         playUrl += '&ws=' + encodeURIComponent(WSS + '/api/ws/' + room)
           + '&server=1&nodes=' + nodes + (dm ? '&dm=1' : '');
         if (isPublic) {
-          await fetch(API + '/api/lobby/register', {
+          const reg = await fetch(API + '/api/lobby/register', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               room, name: ($('lvlname').value || 'UNNAMED ARENA').toUpperCase(),
-              seed: current.seed, rooms: current.roomCount, enemies: current.enemyCount,
+              seed: current.seed, rooms: Math.min(100, current.roomCount), enemies: current.enemyCount,
               maxPlayers: nodes, dm,
+              ...(packed ? { level: packed } : {}),
             }),
           });
+          if (!reg.ok) throw new Error('the relay refused the level (' + reg.status + ')');
           $('hint').textContent = 'Published — waiting for ' + nodes + ' player(s) to join. Game starts when everyone is in.';
         } else {
           $('hint').textContent = 'Private game — share this page and give friends the seed. Game starts when ' + nodes + ' are in.';
@@ -349,7 +416,9 @@ async function refreshLobby() {
       }
       const tdStat = document.createElement('td');
       tdStat.className = 'stat';
-      tdStat.textContent = (lv.rooms | 0) + ' rooms · ' + (lv.enemies | 0) + ' mobs';
+      // lv.custom / lv.seed come from the relay: read as a boolean and an int.
+      tdStat.textContent = (lv.rooms | 0) + ' rooms · ' + (lv.custom ? 'hand-made'
+        : (lv.enemies | 0) + ' mobs · ' + STYLE_LABEL[E.arenaStyleOfSeed(lv.seed | 0)]);
       const tdPlayers = document.createElement('td');
       tdPlayers.textContent = (lv.players | 0) + ' / ' + (lv.maxPlayers | 0);
       const tdJoin = document.createElement('td');
@@ -378,8 +447,22 @@ function joinLevel(lv, btn) {
   const win = window.open('', '_blank');
   (async () => {
     try {
-      // Rebuild the host's level locally — deterministic from the seed.
-      const map = buildArena(lv.seed, lv.rooms, lv.enemies).map;
+      // Rebuild the host's level locally. A generated one is deterministic
+      // from the seed; a hand-made one is fetched as a packed description,
+      // which is unpacked with a size ceiling and rebuilt field by field from
+      // a whitelist before the generator sees it.
+      let map;
+      if (lv.custom) {
+        const r = await fetch(API + '/api/lobby/level/' + encodeURIComponent(String(lv.room)), { signal: AbortSignal.timeout(10000) });
+        if (!r.ok) throw new Error('the host\'s level is no longer on the relay');
+        const spec = await E.arenaUnpackLevel((await r.json()).level);
+        const built = E.arenaBuildCustom(spec);
+        const b = E.measureBudget ? E.measureBudget((E.buildWad({ MAP01: built.map }), E.buildWad.lastStats.MAP01)) : null;
+        if (b && b.level === 'over') throw new Error('that level is too big for the engine');
+        map = built.map;
+      } else {
+        map = buildArena(lv.seed | 0, lv.rooms | 0, lv.enemies | 0).map;
+      }
       await saveWad(E.buildWad({ MAP01: map }));
       const url = '../play/?wait=1&join=1&ws=' + encodeURIComponent(WSS + '/api/ws/' + lv.room);
       if (win) win.location = url;
@@ -390,6 +473,13 @@ function joinLevel(lv, btn) {
       $('hint').textContent = 'join failed: ' + e.message;
     }
   })();
+}
+
+// Came back from the editor (?custom=1) or reloaded with a hand-made level
+// still in hand: show it instead of an empty page.
+if (qs.get('custom') === '1') {
+  try { if (!loadCustom()) $('hint').textContent = 'No level came back from the editor — generate one, or BUILD MY OWN.'; }
+  catch (e) { $('hint').textContent = 'that level could not be built: ' + e.message; }
 }
 
 checkRelay().then(refreshLobby);

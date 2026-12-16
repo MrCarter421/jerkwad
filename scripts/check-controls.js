@@ -98,35 +98,16 @@ const report = (ok, label, detail) => {
     if (!found) return ['(no such control)'];
     return m.evaluate(() => window.__keys.slice());
   };
+  // The wheel and the STRAFE | RUN bar are gestures, not taps: they are
+  // driven with real multi-touch in scripts/check-player-input.js (P15).
+  // The buttons that ARE taps:
   for (const [sel, want, what] of [
-    ['#dpad .l', 'D188', 'main LEFT  = strafe left'],
-    ['#dpad .r', 'D190', 'main RIGHT = strafe right'],
-    ['#dpad .tl', 'D37', 'corner TL  = turn left'],
-    ['#dpad .tr', 'D39', 'corner TR  = turn right'],
-    ['#dpad .u', 'D38', 'UP         = forward'],
-    ['#dpad .d', 'D40', 'DOWN       = back'],
+    ['#acts .fire', 'D17', 'FIRE = Ctrl'],
+    ['#acts .use', 'D32', 'USE  = Space'],
   ]) {
     const got = await tap(sel);
     report(got.includes(want), what, 'sent ' + JSON.stringify(got));
   }
-
-  // RUN latches Shift down, and only releases on a second tap.
-  const runOn = await m.evaluate(() => {
-    const b = document.getElementById('btn-run');
-    if (!b) return { keys: ['(no RUN button)'], on: false };
-    window.__keys = []; b.click();
-    return { keys: window.__keys.slice(), on: b.classList.contains('on') };
-  });
-  report(runOn.keys.includes('D16') && !runOn.keys.includes('U16') && runOn.on,
-    'RUN tap 1   = Shift held down (latched)', JSON.stringify(runOn.keys));
-  const runOff = await m.evaluate(() => {
-    const b = document.getElementById('btn-run');
-    if (!b) return { keys: ['(no RUN button)'], on: false };
-    window.__keys = []; b.click();
-    return { keys: window.__keys.slice(), on: b.classList.contains('on') };
-  });
-  report(runOff.keys.includes('U16') && !runOff.on,
-    'RUN tap 2   = Shift released', JSON.stringify(runOff.keys));
 
   // Nothing may overlap: a mis-tap during a firefight is a lost game.
   const overlaps = await m.evaluate(() => {

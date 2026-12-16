@@ -299,8 +299,10 @@ for (const c of CASES) {
       'x  ambushers ' + (mons ? Math.round(100 * deaf / mons) : 0) + '%';
     // The feature has to EXIST, not merely not break: corridor-only levels of
     // this size always have a path long enough to lock.
-    if (!c.fuse && E.etherBuildLevel && locks === 0) { line += '  << no key doors at all'; levelsBad++; }
-    if (!c.fuse && E.etherBuildLevel && gating < Math.ceil(N * 0.8)) { line += '  << too few levels kept a working lock'; levelsBad++; }
+    // The lock quota is a promise about corridor levels: an overlapped level
+    // (c.fuse, or STYLE=mixed|overlap) has few or no doors to lock.
+    if (!c.fuse && !process.env.STYLE && E.etherBuildLevel && locks === 0) { line += '  << no key doors at all'; levelsBad++; }
+    if (!c.fuse && !process.env.STYLE && E.etherBuildLevel && gating < Math.ceil(N * 0.8)) { line += '  << too few levels kept a working lock'; levelsBad++; }
     if (c.difficulty !== 'easy' && E.etherBuildLevel && deaf === 0) { line += '  << no ambushers'; levelsBad++; }
   } else line += '  | closest pair of deathmatch starts ' + (isFinite(dmMin) ? Math.round(dmMin) : '-');
   console.log(line);

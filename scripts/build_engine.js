@@ -21,6 +21,9 @@ window.JerkwadEngine = {
   DIR_MONSTERS, DIR_AMMO, DIR_WEAPONS, KEY_DOORS,
   buildSectorLoops, sectorAt, SHORT_TEX_H,
   fusedFeatureFate, roomOutline, FUSE_RING, FUSE_ISLAND,
+  // the arena (V0.60): styles in the seed, hand-made levels
+  ARENA_STYLES, arenaStyleOfSeed, arenaSeedWithStyle, arenaBuildLevel, arenaPresets,
+  arenaSanitizeLevel, arenaBuildCustom, arenaPackLevel, arenaUnpackLevel, ARENA_LEVEL_MAX_CHARS,
   // optional surface — present from V0.57 on
   ENGINE_LIMITS: (typeof ENGINE_LIMITS !== 'undefined') ? ENGINE_LIMITS : null,
   measureBudget: (typeof measureBudget !== 'undefined') ? measureBudget : null,

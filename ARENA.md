@@ -14,7 +14,34 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
 
 ## How it works
 
-- **Size.** The rooms slider goes to 100. Arena levels are corridor-only, which costs
+- **Level style** (V0.60) — three kinds of generated level:
+  - *Corridors*: every room separate, joined by doored corridors (the only
+    style before V0.60; these levels are byte-identical to before).
+  - *Mixed*: a string of **complexes** — one room, or two to five rooms
+    overlapped into a single intricate space — joined to each other by
+    corridors.
+  - *Overlapped*: everything overlapped that can be; one sprawling space.
+  Overlaps are placed on purpose: the shared floor is a real opening, no room
+  is buried, an older room keeps its centrepiece when it can, and nothing
+  lands on a corridor's doorway. The style rides in the **two low bits of the
+  seed**, so a joiner still needs only `{seed, rooms, enemies}`.
+- **EDIT IN SHAPESHIFTER / BUILD MY OWN** (V0.60) open the full editor
+  (`../?arena=1`) with the level on screen, or empty. The editor's green
+  **ARENA** button brings the level back here as a **CUSTOM LEVEL**. What you
+  placed is kept exactly; the arena only adds what a netgame cannot start
+  without (player 2–4 starts, deathmatch starts, an exit if there is none).
+  A level with rooms and nothing in them is stocked like a generated one.
+  The hand-off is `localStorage` on your own device.
+- **Hosting a hand-made level** — there are no three numbers to rebuild it
+  from, so its *description* (rooms, connections, things; a few KB packed) is
+  stored by the relay with the lobby entry and each joiner fetches it and
+  builds the WAD locally. **This needs relay build `relay-4`** — the page
+  checks `/api/health` and refuses to publish a hand-made level to an older
+  relay rather than let joiners build the wrong map. What a joiner receives
+  is treated as hostile: size-capped inflate, then rebuilt field by field
+  from a whitelist (`arenaSanitizeLevel`) before the generator sees it.
+- **Size.** The rooms slider goes to 100. Measured at 100 rooms (blockmap, worst of 8
+  seeds): corridors 96%, mixed 71%, overlapped 43%. Corridor levels cost
   about 290 blockmap words a room; 100 rooms measures 86% of the engine's hard limit
   (worst seed 93%). GENERATE shows the measured budget and PLAY is disabled if a level
   comes out over 100% — it would build and start, then lose collision at the far end.
@@ -89,8 +116,11 @@ GET  /api/newroom                 → { room }                  create signed ro
 GET  /api/room/<room>             → { room, gameStarted, players }
 WS   /api/ws/<room>               → per-room packet relay (Durable Object)
 POST /api/lobby/register          → { ok }    body: { room, name, seed, rooms,
-                                               enemies, maxPlayers, dm }
-GET  /api/lobby/list              → { levels: [ …entry, players ] }
+                                               enemies, maxPlayers, dm, level? }
+                                    level (relay-4): packed hand-made level,
+                                    base64url, <= 60000 chars, 40 kept at once
+GET  /api/lobby/list              → { levels: [ …entry, players ] }   custom: true, never the level itself
+GET  /api/lobby/level/<room>      → { level }                 relay-4: the packed level for a custom entry
 ```
 
 `health` and `echo` exist to diagnose "cannot connect". `health` is a plain GET
@@ -171,7 +201,14 @@ asserts nobody is dropped. With `RELAY_LEGACY=1` (the pre-fix logic) it
 reproduces the failure exactly — `doom: 9, disconnected from server` on the
 joiner and `doom: 12, client timed out` on the host. `SCENARIO=sustain` holds a
 game for 40s. **These need a worker redeploy**; confirm with `/api/health`
-reporting `"build":"relay-3"`.
+reporting `"build":"relay-3"` or later.
+
+**Hand-made levels (relay-4).** `cd workers/doom-relay && npx wrangler deploy`,
+then `/api/health` should report `"build":"relay-4"`. `DOOM_KEY` persists;
+do not set it again. `node scripts/check-relay-lobby.mjs` runs the lobby code
+against in-memory storage, and `scripts/check-arena-flow.mjs` runs the arena
+page, the editor and that same lobby code together in a browser and compares
+the host's WAD with the joiner's.
 
 The fix: the host's start control moved onto a WAITING FOR PLAYERS overlay that
 shows the live count from `/api/room/<room>`, and starting without everyone

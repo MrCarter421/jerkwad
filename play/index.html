@@ -76,21 +76,42 @@
     border-radius: 50%; font-size: 15px; font-weight: 700;
     width: 58px; height: 58px; touch-action: none; }
   .pad button:active, .pad button.on { background: rgba(127,255,212,0.35); }
-  #dpad { left: calc(env(safe-area-inset-left) + 14px); bottom: calc(env(safe-area-inset-bottom) + 20px);
-    width: 180px; height: 180px; }
-  #dpad .u { left: 61px; top: 0; }  #dpad .d { left: 61px; bottom: 0; }
-  /* Middle row = TURN, top corners = STRAFE (build P14: strafe above turn). */
-  #dpad .l { left: 0; top: 61px; }
-  #dpad .r { right: 0; top: 61px; }
-  #dpad .tl { left: 0; top: 0; font-size: 11px; }
-  #dpad .tr { right: 0; top: 0; font-size: 11px; }
-  #acts { right: calc(env(safe-area-inset-right) + 14px); bottom: calc(env(safe-area-inset-bottom) + 20px);
-    width: 190px; height: 200px; }
-  #acts .fire { right: 0; bottom: 62px; width: 72px; height: 72px; color: #ff5c5c; border-color: rgba(255,92,92,0.55); }
-  #acts .use  { right: 84px; bottom: 8px; }
-  #acts .run  { right: 84px; bottom: 72px; font-size: 11px; color: #9fd0ff; border-color: rgba(159,208,255,0.55); }
-  #acts .run.on { background: rgba(159,208,255,0.42); color: #eaf4ff; }
-  #acts .wpn  { right: 84px; bottom: 136px; font-size: 11px; color: #ffb74d; border-color: rgba(255,183,77,0.55); }
+  /* THE MOTION WHEEL (build P15). One thumb: push up/down to walk, left/right
+     to turn. The ring is the reach; the knob follows the thumb. */
+  #wheel { left: calc(env(safe-area-inset-left) + 14px); bottom: calc(env(safe-area-inset-bottom) + 18px);
+    width: 176px; height: 176px; border-radius: 50%; touch-action: none;
+    background: radial-gradient(circle, rgba(20,32,51,0.25) 0 30%, rgba(20,32,51,0.5) 31% 100%);
+    border: 1px solid rgba(127,255,212,0.45); }
+  #wheel .tick { position: absolute; color: rgba(127,255,212,0.55); font-size: 13px; pointer-events: none;
+    transform: translate(-50%, -50%); }
+  #wheel .tick.n { left: 50%; top: 11%; } #wheel .tick.s { left: 50%; top: 89%; }
+  #wheel .tick.w { left: 11%; top: 50%; } #wheel .tick.e { left: 89%; top: 50%; }
+  #wheel.strafe .tick.w, #wheel.strafe .tick.e { color: #ffe680; }
+  #wheel.strafe { border-color: rgba(255,230,128,0.7); }
+  #knob { position: absolute; left: 50%; top: 50%; width: 64px; height: 64px; margin: -32px 0 0 -32px;
+    border-radius: 50%; background: rgba(127,255,212,0.28); border: 1px solid rgba(127,255,212,0.7);
+    pointer-events: none; will-change: transform; }
+  #wheel.on #knob { background: rgba(127,255,212,0.5); }
+  #acts { right: calc(env(safe-area-inset-right) + 14px); bottom: calc(env(safe-area-inset-bottom) + 18px);
+    width: 196px; height: 206px; }
+  #acts .fire { right: 0; bottom: 34px; width: 76px; height: 76px; color: #ff5c5c; border-color: rgba(255,92,92,0.55); }
+  #acts .use  { right: 88px; bottom: 0; }
+  #acts .wpn  { right: 88px; bottom: 66px; font-size: 11px; color: #ffb74d; border-color: rgba(255,183,77,0.55); }
+  /* STRAFE | RUN — one bar, three places to put a thumb: the left end
+     strafes, the right end runs, the middle does both. Slide between them
+     without lifting. HOLD is momentary; a quick TAP locks (●) or unlocks. */
+  #mods { position: absolute; right: 0; bottom: 142px; width: 196px; height: 60px; display: flex;
+    border-radius: 30px; overflow: hidden; touch-action: none;
+    border: 1px solid rgba(159,208,255,0.55); background: rgba(20,32,51,0.55); }
+  #mods .mod { flex: 1; display: flex; align-items: center; justify-content: center; pointer-events: none;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.04em; }
+  #mods .mod.s { color: #ffe680; padding-right: 8px; }
+  #mods .mod.r { color: #9fd0ff; padding-left: 8px; }
+  #mods .mod.s.on { background: rgba(255,230,128,0.34); color: #fff6c8; }
+  #mods .mod.r.on { background: rgba(159,208,255,0.40); color: #eaf4ff; }
+  #mods::after { content: '+'; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: 30px; height: 30px; line-height: 28px; text-align: center; border-radius: 50%; font-size: 15px;
+    color: #c5d4e8; background: rgba(10,14,26,0.75); border: 1px solid rgba(197,212,232,0.45); pointer-events: none; }
   #topbar { position: fixed; top: calc(env(safe-area-inset-top) + 8px); right: 10px; z-index: 40;
     display: flex; gap: 6px; }
   #topbar button { background: rgba(20,32,51,0.55); color: #c5d4e8; border: 1px solid #243759;
@@ -108,7 +129,7 @@
   <h1>JERKWAD PLAYER</h1>
   <div class="bar"><div id="bootbar"></div></div>
   <div class="msg" id="bootmsg">loading engine…</div>
-  <div class="msg" style="opacity:0.5">player build P14</div>
+  <div class="msg" style="opacity:0.5">player build P15</div>
 </div>
 <div id="stage"><canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas></div>
 <div id="hint"></div>
@@ -120,20 +141,14 @@
   <button id="btn-yes">Y</button>
   <button id="btn-enter">ENTER</button>
 </div>
-<div class="pad" id="dpad">
-  <button class="u" data-key="38">▲</button>
-  <button class="d" data-key="40">▼</button>
-  <!-- Turning sits on the main left/right (the positions your thumb rests on);
-       strafe is in the corners above it. -->
-  <button class="l" data-key="37">◀</button>
-  <button class="r" data-key="39">▶</button>
-  <button class="tl" data-key="188">⟨STR</button>
-  <button class="tr" data-key="190">STR⟩</button>
+<div class="pad" id="wheel">
+  <span class="tick n">▲</span><span class="tick s">▼</span><span class="tick w">◀</span><span class="tick e">▶</span>
+  <div id="knob"></div>
 </div>
 <div class="pad" id="acts">
+  <div id="mods"><div class="mod s" id="mod-strafe">STRAFE</div><div class="mod r" id="mod-run">RUN</div></div>
   <button class="fire" data-key="17">FIRE</button>
   <button class="use"  data-key="32">USE</button>
-  <button class="run"  id="btn-run">RUN</button>
   <button class="wpn"  id="btn-wpn">WPN</button>
 </div>
 
@@ -621,15 +636,15 @@ function sendKey(type, keyCode) {
   } catch (e) {}
   window.dispatchEvent(ev);
   document.dispatchEvent(ev);
-  Module.canvas.dispatchEvent(ev);
+  if (Module.canvas) Module.canvas.dispatchEvent(ev);   // not there until the engine boots
 }
 // ---------------------------------------------------------------------------
 // WASD. Chocolate Doom's vanilla bindings are arrows + , / . for strafe, and
 // it reads them from its own config, which we can't edit from here. So instead
 // of rebinding the engine, translate WASD into the keys it already knows:
 //   W/S -> forward/back (same as up/down arrow)
-//   A/D -> strafe left/right (the modern convention). On the touch pad the
-//          main left/right turn and the corners above them strafe.
+//   A/D -> strafe left/right (the modern convention). On a touchscreen the
+//          motion wheel turns, and strafes while STRAFE is held or locked.
 // Arrow keys keep working exactly as before, so both schemes are live at once.
 // ---------------------------------------------------------------------------
 const WASD = { KeyW: 38, KeyS: 40, KeyA: 188, KeyD: 190 };
@@ -657,7 +672,7 @@ window.addEventListener('blur', () => {
 });
 
 document.querySelectorAll('.pad button').forEach((b) => {
-  if (!b.dataset.key) return;   // WPN / RUN have their own handlers
+  if (!b.dataset.key) return;   // WPN has its own handler
   const kc = +b.dataset.key;
   const down = (e) => { e.preventDefault(); b.classList.add('on'); sendKey('keydown', kc); };
   const up = (e) => { e.preventDefault(); b.classList.remove('on'); sendKey('keyup', kc); };
@@ -683,29 +698,135 @@ document.getElementById('btn-yes').addEventListener('click', () => {
 });
 // WPN button cycles weapon slots 2→3→4→5→6→7→1. Selecting an unowned slot
 // is a harmless no-op in Doom, so tapping again advances to the next one.
-// RUN LOCK. Doom's "speed" key is Shift, normally held. On a touchscreen there
-// is no spare thumb for that, so this latches it: one tap sends keydown and
-// never releases, so the engine sees Shift held until you tap again. The
-// choice is remembered, and re-asserted after boot and whenever the tab is
-// re-focused — a keydown with no matching keyup can otherwise be forgotten if
-// the page loses focus while it is latched.
+// ---------------------------------------------------------------------------
+// THE MOTION WHEEL + STRAFE | RUN (build P15).
+//
+// Left thumb, the wheel: up/down walks, left/right TURNS. Right side, one
+// bar: hold STRAFE and the wheel's left/right SIDESTEP instead; hold RUN to
+// run; hold the middle for both. The engine is never rebound — the page just
+// decides which of the keys it already knows are down:
+//   forward 38 · back 40 · turn 37/39 · sidestep 188/190 (, .) · run 16 (Shift)
+//
+// Strafe OR run OR both, with one thumb that is also needed for FIRE:
+//   - the bar has three zones (STRAFE · both · RUN) and you can slide along it;
+//   - HOLD is momentary, a quick TAP locks that zone on (●) until tapped again.
+// So "circle-strafe while firing" is: tap STRAFE once, then the thumb is free.
+// Run lock is remembered between visits (as before); strafe lock is not — a
+// level that opens with the turn keys sidestepping would look broken.
+// ---------------------------------------------------------------------------
 const RUN_KEY = 16;
-let runLocked = false;
+const K = { fwd: 38, back: 40, tl: 37, tr: 39, sl: 188, sr: 190 };
+const wheel = document.getElementById('wheel'), knob = document.getElementById('knob');
+const modsEl = document.getElementById('mods');
+const modStrafe = document.getElementById('mod-strafe'), modRun = document.getElementById('mod-run');
+let runLocked = false, strafeLocked = false;
 try { runLocked = localStorage.getItem('jerkwadRun') === '1'; } catch (e) {}
-const runBtn = document.getElementById('btn-run');
-function applyRunLock() {
-  runBtn.classList.toggle('on', runLocked);
-  runBtn.textContent = runLocked ? 'RUN●' : 'RUN';
-  sendKey(runLocked ? 'keydown' : 'keyup', RUN_KEY);
+const modTouches = new Map();          // pointerId -> { zone, t0, moved }
+let wheelPtr = null, wheelVec = { x: 0, y: 0 };
+const keysDown = new Set();            // movement keys the page is holding
+let runDown = false;
+
+const zoneHeld = (z) => { for (const m of modTouches.values()) if (m.zone === z || m.zone === 'both') return true; return false; };
+const strafeOn = () => strafeLocked || zoneHeld('strafe');
+const runOn = () => runLocked || zoneHeld('run');
+// Push past a third of the way on an axis and that axis is on. Diagonals
+// are simply both axes: forward + turn is the corner, not a special case.
+const WHEEL_ON = 0.33;
+function wantedKeys() {
+  const out = new Set();
+  if (wheelPtr == null) return out;
+  const s = strafeOn();
+  if (wheelVec.y < -WHEEL_ON) out.add(K.fwd); else if (wheelVec.y > WHEEL_ON) out.add(K.back);
+  if (wheelVec.x < -WHEEL_ON) out.add(s ? K.sl : K.tl); else if (wheelVec.x > WHEEL_ON) out.add(s ? K.sr : K.tr);
+  return out;
 }
-runBtn.addEventListener('click', () => {
-  runLocked = !runLocked;
-  try { localStorage.setItem('jerkwadRun', runLocked ? '1' : '0'); } catch (e) {}
-  applyRunLock();
+function syncInput() {
+  const want = wantedKeys();
+  // release first: turn -> sidestep must never leave both down for a frame
+  for (const k of [...keysDown]) if (!want.has(k)) { keysDown.delete(k); sendKey('keyup', k); }
+  for (const k of want) if (!keysDown.has(k)) { keysDown.add(k); sendKey('keydown', k); }
+  const r = runOn();
+  if (r !== runDown) { runDown = r; sendKey(r ? 'keydown' : 'keyup', RUN_KEY); }
+  const s = strafeOn();
+  wheel.classList.toggle('strafe', s);
+  modStrafe.classList.toggle('on', s); modRun.classList.toggle('on', r);
+  modStrafe.textContent = strafeLocked ? 'STRAFE●' : 'STRAFE';
+  modRun.textContent = runLocked ? 'RUN●' : 'RUN';
+}
+function wheelMove(e) {
+  const r = wheel.getBoundingClientRect(), R = r.width / 2;
+  let x = (e.clientX - (r.left + R)) / R, y = (e.clientY - (r.top + R)) / R;
+  const m = Math.hypot(x, y);
+  if (m > 1) { x /= m; y /= m; }
+  wheelVec = { x, y };
+  knob.style.transform = 'translate(' + (x * (R - 32)).toFixed(1) + 'px,' + (y * (R - 32)).toFixed(1) + 'px)';
+  syncInput();
+}
+function wheelEnd(e) {
+  if (e.pointerId !== wheelPtr) return;
+  wheelPtr = null; wheelVec = { x: 0, y: 0 };
+  knob.style.transform = ''; wheel.classList.remove('on');
+  syncInput();
+}
+wheel.addEventListener('pointerdown', (e) => {
+  if (wheelPtr != null) return;
+  e.preventDefault();
+  wheelPtr = e.pointerId; wheel.classList.add('on');
+  try { wheel.setPointerCapture(e.pointerId); } catch (err) {}
+  wheelMove(e);
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && runLocked) applyRunLock(); });
-runBtn.classList.toggle('on', runLocked);
-runBtn.textContent = runLocked ? 'RUN●' : 'RUN';
+wheel.addEventListener('pointermove', (e) => { if (e.pointerId === wheelPtr) { e.preventDefault(); wheelMove(e); } });
+wheel.addEventListener('pointerup', wheelEnd);
+wheel.addEventListener('pointercancel', wheelEnd);
+wheel.addEventListener('lostpointercapture', wheelEnd);
+
+// the bar: left 40% strafe, right 40% run, the 20% between them both
+const zoneAt = (e) => {
+  const r = modsEl.getBoundingClientRect(), f = (e.clientX - r.left) / r.width;
+  return f < 0.4 ? 'strafe' : f > 0.6 ? 'run' : 'both';
+};
+const TAP_MS = 260;
+modsEl.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  try { modsEl.setPointerCapture(e.pointerId); } catch (err) {}
+  modTouches.set(e.pointerId, { zone: zoneAt(e), t0: performance.now(), moved: false });
+  syncInput();
+});
+modsEl.addEventListener('pointermove', (e) => {
+  const m = modTouches.get(e.pointerId); if (!m) return;
+  const z = zoneAt(e);
+  if (z !== m.zone) { m.zone = z; m.moved = true; syncInput(); }
+});
+function modEnd(e, cancelled) {
+  const m = modTouches.get(e.pointerId); if (!m) return;
+  modTouches.delete(e.pointerId);
+  if (!cancelled && !m.moved && performance.now() - m.t0 < TAP_MS) {
+    // a tap: lock or unlock what was tapped. The middle sets both the same way.
+    if (m.zone === 'both') { const on = !(strafeLocked && runLocked); strafeLocked = on; runLocked = on; }
+    else if (m.zone === 'strafe') strafeLocked = !strafeLocked;
+    else runLocked = !runLocked;
+    try { localStorage.setItem('jerkwadRun', runLocked ? '1' : '0'); } catch (err) {}
+  }
+  syncInput();
+}
+modsEl.addEventListener('pointerup', (e) => modEnd(e, false));
+modsEl.addEventListener('pointercancel', (e) => modEnd(e, true));
+
+// A keydown with no keyup is forgotten if the page loses focus while it is
+// held, and a keyup can be missed the same way. Coming back: drop what the
+// page thinks is down and assert it again from scratch.
+function releaseAllInput() {
+  for (const k of [...keysDown]) sendKey('keyup', k);
+  keysDown.clear();
+  if (runDown) { sendKey('keyup', RUN_KEY); runDown = false; }
+  modTouches.clear(); wheelPtr = null; wheelVec = { x: 0, y: 0 };
+  knob.style.transform = ''; wheel.classList.remove('on');
+}
+function applyRunLock() { runDown = false; syncInput(); }   // name kept: boot code calls it
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllInput(); else applyRunLock(); });
+window.addEventListener('blur', releaseAllInput);
+modStrafe.textContent = 'STRAFE'; modRun.textContent = runLocked ? 'RUN●' : 'RUN';
+modRun.classList.toggle('on', runLocked);
 
 const WPN_KEYS = [50, 51, 52, 53, 54, 55, 49];   // '2'..'7', then '1'
 let wpnIdx = 0;

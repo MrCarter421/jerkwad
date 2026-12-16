@@ -32,6 +32,10 @@ const SEEDS = parseInt(process.argv[2] || '12', 10);
 const ROOMS = parseInt(process.argv[3] || '14', 10);
 const FUSE = parseFloat(process.env.FUSE || '0');
 const MOOD = process.env.MOOD || undefined;   // bright | classic | dark
+// How much darker the far third must be than the near third, on average.
+// Bright is flat on purpose. So are heavily overlapped levels: CONTINUITY
+// (one floor, no hard line) outranks DEPTH, and a complex is one floor.
+const DEPTH_GAP = (MOOD === 'bright' || process.env.STYLE || FUSE >= 0.6) ? 4 : 8;
 const DR = new Set([1, 26, 27, 28, 31, 32, 33, 34]), KEYED = new Set([26, 27, 28, 32, 33, 34]);
 const STROBES = new Set([2, 3, 4, 12, 13]), LIGHTFX = new Set([1, 2, 3, 8, 12, 13, 17]);
 
@@ -134,7 +138,7 @@ const mean = a => a.length ? a.reduce((t, v) => t + v, 0) / a.length : 0;
 console.log(`  ${levels} levels x ${ROOMS} rooms${FUSE ? ', ' + Math.round(FUSE * 100) + '% overlap' : ''}${MOOD ? ', mood ' + MOOD : ''}`);
 console.log(`  doors ${doors}  key doors ${keyDoors}  teleporter pads ${pads}  open seams ${seams}  sectors with a light effect ${fx}`);
 console.log(`  indoor rooms near the start: ${mean(nearL).toFixed(0)} (${nearL.length})   far from it: ${mean(farL).toFixed(0)} (${farL.length})`);
-if (nearL.length >= 10 && farL.length >= 10 && mean(farL) > mean(nearL) - (MOOD === 'bright' ? 4 : 8)) fail('far rooms are not darker than near ones', `near ${mean(nearL).toFixed(0)}, far ${mean(farL).toFixed(0)}`);
+if (nearL.length >= 10 && farL.length >= 10 && mean(farL) > mean(nearL) - DEPTH_GAP) fail('far rooms are not darker than near ones', `near ${mean(nearL).toFixed(0)}, far ${mean(farL).toFixed(0)}`);
 if (roomsSeen && fx > roomsSeen * 0.6) fail('light effects everywhere', `${fx} effects for ${roomsSeen} rooms`);
 if (!fails.size) { console.log('\nOK — lit doorways, dim corridors, pulsing locks and pads, darker with depth, nothing black'); process.exit(0); }
 console.log('');

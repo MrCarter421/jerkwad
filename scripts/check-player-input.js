@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ============================================================================
-// check-player-input.js — the touch controls (player build P15), driven with
+// check-player-input.js — the touch controls (player build P16), driven with
 // real multi-touch in an emulated phone. A stub stands in for the engine; the
 // test listens for the same synthetic key events the engine would receive and
 // tracks which keys are DOWN after each gesture.
@@ -59,7 +59,9 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       window.__down = new Set(); window.__clash = 0;
       window.addEventListener('keydown', (e) => { window.__down.add(e.keyCode);
         const d = window.__down; if ((d.has(37) && d.has(188)) || (d.has(39) && d.has(190)) || (d.has(37) && d.has(39)) || (d.has(38) && d.has(40))) window.__clash++; }, true);
-      window.addEventListener('keyup', (e) => { window.__down.delete(e.keyCode); }, true);
+      window.addEventListener('keyup', (e) => { window.__down.delete(e.keyCode); window.__log.push([performance.now(), e.keyCode, 0]); }, true);
+      window.__log = [];
+      window.addEventListener('keydown', (e) => { window.__log.push([performance.now(), e.keyCode, 1]); }, true);
     });
     await page.goto(`http://localhost:${PORT}/play/`, { waitUntil: 'networkidle2' });
     await sleep(700);
@@ -95,7 +97,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     // the wheel
     await put(1, at(0, 0));        await expect('wheel touched at the centre: nothing', '');
     await put(1, at(0, -0.8));     await expect('push up: forward', '38');
-    await put(1, at(0.8, 0));      await expect('push right: turn right', '39');
+    await put(1, at(1, 0));        await expect('push right to the rim: turn right, held', '39');
     await put(1, at(-0.7, -0.7));  await expect('up-left corner: forward + turn left', '37,38');
     await put(1, at(0, 0.8));      await expect('pull down: back', '40');
     await put(1, at(3, 0));        await expect('thumb slides off the ring: still turning right', '39');
@@ -120,6 +122,34 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     await tap(0.5);                await expect('tap the middle: both locked at once', '16,38,188');
     await tap(0.5);                await expect('tap the middle again: both off', '37,38');
     await lift(1);                 await expect('lift the wheel: nothing is down', '');
+    // gradual turning: the share of time the turn key is down grows with the push
+    const duty = async (fx, fy, key, ms) => {
+      await put(1, at(fx, fy));
+      const t0 = await page.evaluate(() => { window.__log.length = 0; return performance.now(); });
+      const wasDown = (await down()).split(',').includes(String(key));
+      await sleep(ms || 1500);
+      return page.evaluate((key, t0, wasDown) => { const t1 = performance.now(); let on = wasDown, last = t0, sum = 0, ups38 = 0, pulses = 0;
+        for (const [t, k, d] of window.__log) { if (k === 38 && !d) ups38++; if (k !== key) continue; if (on) sum += t - last; last = t; if (d && !on) pulses++; on = !!d; }
+        if (on) sum += t1 - last; return { duty: sum / (t1 - t0), ups38, pulses }; }, key, t0, wasDown);
+    };
+    const d0 = await duty(0.1, 0, 39), d1 = await duty(0.35, 0, 39), d2 = await duty(0.55, 0, 39), d3 = await duty(0.75, 0, 39), d4 = await duty(0.88, 0, 39), d5 = await duty(1, 0, 39);
+    const ds = [d0, d1, d2, d3, d4, d5].map(d => d.duty);
+    const pct = ds.map(d => Math.round(d * 100) + '%').join(' ');
+    report(ds[0] === 0, 'a nudge inside the dead zone does not turn', pct);
+    report(ds[1] > 0.01 && ds[1] < 0.3, 'a light push turns slowly', pct);
+    report(ds.every((d, i) => i === 0 || d > ds[i - 1] + 0.01), 'the further the push, the more the turn key is down', pct);
+    report(ds[5] > 0.97, 'at the rim the key is simply held', pct);
+    report(d2.pulses >= 8, 'a half push is many short pulses, not a few long ones', d2.pulses + ' pulses in 1.5 s');
+    const dl = await duty(-0.55, 0, 37);
+    report(Math.abs(dl.duty - ds[2]) < 0.12, 'left turns like right', Math.round(dl.duty * 100) + '% vs ' + Math.round(ds[2] * 100) + '%');
+    const df = await duty(0.35, -0.9, 39);
+    report(df.duty > 0.02 && df.duty < 0.6 && df.ups38 === 0 && (await down()).split(',').includes('38'), 'walking forward while turning gently: forward never lets go', Math.round(df.duty * 100) + '%, forward released ' + df.ups38 + 'x');
+    await put(2, bar(0.15)); await sleep(320);
+    const dsf = await duty(0.55, 0, 39, 700);
+    report(dsf.duty === 0 && dsf.pulses === 0, 'with STRAFE held there are no turn pulses at all');
+    await expect('...and the sidestep is steady', '190');
+    await lift(2); await lift(1); await sleep(120);
+    await expect('lift everything: nothing is down', '');
     await tap(0.85); await page.evaluate(() => window.dispatchEvent(new Event('blur')));
     await expect('losing focus releases a locked run', '');
     const clash = await page.evaluate(() => window.__clash);

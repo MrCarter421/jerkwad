@@ -129,7 +129,7 @@
   <h1>JERKWAD PLAYER</h1>
   <div class="bar"><div id="bootbar"></div></div>
   <div class="msg" id="bootmsg">loading engine…</div>
-  <div class="msg" style="opacity:0.5">player build P15</div>
+  <div class="msg" style="opacity:0.5">player build P16</div>
 </div>
 <div id="stage"><canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas></div>
 <div id="hint"></div>
@@ -729,15 +729,63 @@ let runDown = false;
 const zoneHeld = (z) => { for (const m of modTouches.values()) if (m.zone === z || m.zone === 'both') return true; return false; };
 const strafeOn = () => strafeLocked || zoneHeld('strafe');
 const runOn = () => runLocked || zoneHeld('run');
-// Push past a third of the way on an axis and that axis is on. Diagonals
-// are simply both axes: forward + turn is the corner, not a special case.
+// WALKING and SIDESTEPPING are on/off (the engine has one walk speed and a run
+// key): push past a third of the way on an axis and that axis is on.
+//
+// TURNING is gradual (build P16). The engine only has turn KEYS, but it reads
+// them once a tic (35 a second) and turns slowly — 320 units a tic — for the
+// first five tics a key is held, then 640. So the page pulses the key:
+//   rate 0..0.83   the key is down on that share of tics (error diffusion, so
+//                  0.5 is every other tic, not half a second on, half off)
+//   rate 0.83..2   held for N tics then let go for one; a longer N spends more
+//                  of its time at the fast speed.  N = (5 + r) / (2 - r)
+//   rate 2         simply held: the engine's own full-speed turn
+// A nudge on the wheel is a few degrees a second, the rim is the old turn.
 const WHEEL_ON = 0.33;
+const TIC_MS = 1000 / 35, TURN_DEAD = 0.15, TURN_FULL = 0.92;
+let turnKey = null, turnAcc = 0, turnHeld = 0, turnTimer = null, turnLast = 0;
+// -2..2, negative = left. The ring is a circle but a thumb in the corner means
+// "forward AND full turn", so the turn axis is read off the circle stretched
+// to a square: the corner is 1, not 0.71.
+function turnRate() {
+  if (wheelPtr == null || strafeOn()) return 0;
+  const ax = Math.abs(wheelVec.x), ay = Math.abs(wheelVec.y), m = Math.hypot(ax, ay), big = Math.max(ax, ay);
+  const x = big > 0 ? ax * m / big : 0;
+  const t = Math.min(1, Math.max(0, (x - TURN_DEAD) / (TURN_FULL - TURN_DEAD)));
+  return (wheelVec.x < 0 ? -2 : 2) * Math.pow(t, 1.8);
+}
+// one tic's decision: is the turn key down for this tic, and which
+function turnStep() {
+  const rate = turnRate(), r = Math.abs(rate), key = r > 0 ? (rate < 0 ? K.tl : K.tr) : null;
+  let on;
+  if (!key) { on = false; turnAcc = 0; turnHeld = 0; }
+  else if (r >= 1.98) { on = true; turnHeld++; }
+  else if (r <= 0.83) { turnAcc += r; on = turnAcc >= 1; if (on) turnAcc -= 1; turnHeld = 0; }
+  else {
+    const n = Math.round((5 + r) / (2 - r));
+    if (turnHeld >= n) { on = false; turnHeld = 0; } else { on = true; turnHeld++; }
+  }
+  const next = on ? key : null;
+  if (next !== turnKey) { turnKey = next; syncInput(); }
+}
+// Timers on a phone are not a metronome: run as many steps as tics have
+// really passed (at most 3 — after a stall, catch up to now, do not replay it).
+function turnTick() {
+  const now = performance.now();
+  let n = Math.min(3, Math.floor((now - turnLast) / TIC_MS));
+  if (n < 1) return;
+  turnLast += n * TIC_MS; if (now - turnLast > 3 * TIC_MS) turnLast = now;
+  turnStep();                // one decision per wake: two in one wake would be a down+up the engine never sees
+}
+function turnStart() { if (turnTimer == null) { turnLast = performance.now() - TIC_MS; turnAcc = 0.999; turnTimer = setInterval(turnTick, 10); } }
+function turnStop() { if (turnTimer != null) { clearInterval(turnTimer); turnTimer = null; } turnKey = null; turnAcc = 0; turnHeld = 0; }
 function wantedKeys() {
   const out = new Set();
   if (wheelPtr == null) return out;
   const s = strafeOn();
   if (wheelVec.y < -WHEEL_ON) out.add(K.fwd); else if (wheelVec.y > WHEEL_ON) out.add(K.back);
-  if (wheelVec.x < -WHEEL_ON) out.add(s ? K.sl : K.tl); else if (wheelVec.x > WHEEL_ON) out.add(s ? K.sr : K.tr);
+  if (s) { if (wheelVec.x < -WHEEL_ON) out.add(K.sl); else if (wheelVec.x > WHEEL_ON) out.add(K.sr); }
+  else if (turnKey && turnRate() !== 0 && (turnKey === K.tl) === (wheelVec.x < 0)) out.add(turnKey);
   return out;
 }
 function syncInput() {
@@ -760,12 +808,14 @@ function wheelMove(e) {
   if (m > 1) { x /= m; y /= m; }
   wheelVec = { x, y };
   knob.style.transform = 'translate(' + (x * (R - 32)).toFixed(1) + 'px,' + (y * (R - 32)).toFixed(1) + 'px)';
+  if (Math.abs(turnRate()) >= 1.98 && turnKey !== (wheelVec.x < 0 ? K.tl : K.tr)) { turnKey = wheelVec.x < 0 ? K.tl : K.tr; turnHeld = 0; }
   syncInput();
 }
 function wheelEnd(e) {
   if (e.pointerId !== wheelPtr) return;
   wheelPtr = null; wheelVec = { x: 0, y: 0 };
   knob.style.transform = ''; wheel.classList.remove('on');
+  turnStop();
   syncInput();
 }
 wheel.addEventListener('pointerdown', (e) => {
@@ -773,6 +823,7 @@ wheel.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   wheelPtr = e.pointerId; wheel.classList.add('on');
   try { wheel.setPointerCapture(e.pointerId); } catch (err) {}
+  turnStart();
   wheelMove(e);
 });
 wheel.addEventListener('pointermove', (e) => { if (e.pointerId === wheelPtr) { e.preventDefault(); wheelMove(e); } });
@@ -819,7 +870,7 @@ function releaseAllInput() {
   for (const k of [...keysDown]) sendKey('keyup', k);
   keysDown.clear();
   if (runDown) { sendKey('keyup', RUN_KEY); runDown = false; }
-  modTouches.clear(); wheelPtr = null; wheelVec = { x: 0, y: 0 };
+  modTouches.clear(); wheelPtr = null; wheelVec = { x: 0, y: 0 }; turnStop();
   knob.style.transform = ''; wheel.classList.remove('on');
 }
 function applyRunLock() { runDown = false; syncInput(); }   // name kept: boot code calls it

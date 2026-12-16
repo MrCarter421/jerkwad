@@ -47,9 +47,11 @@ keys are passed through untouched, never duplicated or `preventDefault`ed.
 
 Touch (mobile), appearing automatically on touch devices:
 
-- **The motion wheel** (left thumb, build P15) — push up/down to walk,
+- **The motion wheel** (left thumb, build P16) — push up/down to walk,
   left/right to **turn**; a corner does both. The knob follows your thumb and
-  keeps working if it slides off the ring.
+  keeps working if it slides off the ring. Turning is **gradual**: a nudge
+  is a few degrees a second, the rim is the full-speed turn. (The engine only
+  has turn keys, so the page pulses them tic by tic — see `turnStep()`.)
 - **STRAFE | RUN** (right side, one bar with three zones) — hold the left end
   and the wheel's left/right **sidestep** instead of turning; hold the right
   end to **run**; hold the middle (＋) for **both**; slide along it without

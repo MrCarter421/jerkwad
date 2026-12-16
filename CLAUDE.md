@@ -274,7 +274,7 @@ only calls them.
   `GET /api/lobby/level/<room>` serves it. The page refuses to publish a hand-made level
   to an older relay. **Needs `npx wrangler deploy` in `workers/doom-relay`.**
 
-## The player's touch controls (build P15)
+## The player's touch controls (build P16)
 
 `play/index.html`: a motion wheel (walk + turn) and one STRAFE | RUN bar (left end
 strafe, right end run, middle both; hold = momentary, tap = lock). The engine is never
@@ -547,9 +547,10 @@ Classic Doom combat-space ideas, applied when adding a structure:
 - **A private multiplayer game has no way in.** Joining is only through the public
   lobby row; an unlisted game creates a room nobody can be sent to. Older than V0.60.
 
-- **Turning on the wheel is digital** (the engine only has turn keys). Fine aiming is
-  the same as it was on the d-pad; pulsing the turn key for a slow turn is the idea
-  not yet tried.
+- **Gradual turning is pulsed turn keys** (P16, `turnStep()` in `play/index.html`): the
+  key is down on a share of the 35 Hz tics, using the engine's own slow-turn for the
+  first five tics of a hold. Measured only as key timing against a stub engine; the feel
+  on a real phone, and under a busy frame rate, is untested.
 
 - **No monster closets, no secrets** — researched, not built. See SKILL.md §9.
 

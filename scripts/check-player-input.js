@@ -1,23 +1,27 @@
 #!/usr/bin/env node
 // ============================================================================
-// check-player-input.js — the touch controls (player build P16), driven with
+// check-player-input.js — the touch controls (player build P17), driven with
 // real multi-touch in an emulated phone. A stub stands in for the engine; the
 // test listens for the same synthetic key events the engine would receive and
 // tracks which keys are DOWN after each gesture.
 //
 //   forward 38 · back 40 · turn 37/39 · sidestep 188/190 · run 16 · fire 17
 //
-//   - the wheel: up walks, left/right turn, a corner does both, centre is still
-//   - holding STRAFE turns the wheel's left/right into sidesteps, live, and
-//     releasing it turns them back — never with a turn and a sidestep both down
-//   - holding RUN runs; holding the middle of the bar does both; sliding along
-//     the bar changes which
-//   - a quick TAP locks strafe / run / both, and a second tap unlocks
+//   - the wheel: up walks, left/right turn (gradually), a corner does both
+//   - STRAFE and RUN are two small buttons under FIRE; holding STRAFE turns the
+//     wheel's left/right into sidesteps, live — never with a turn and a
+//     sidestep both down; holding RUN runs; two fingers hold both
+//   - a quick TAP locks either one, and a second tap unlocks
 //   - FIRE works at the same time as the wheel and a lock (three fingers' worth)
-//   - lifting everything leaves no key stuck down
-//   - nothing overlaps: wheel, bar, FIRE, USE, WPN, in landscape and portrait
+//   - A LONG PRESS IS NOT A GESTURE: every control consumes its touchstart, no
+//     text can be selected, no context menu, and a thumb held on the wheel for
+//     a second and a half is still walking
+//   - a touch whose end never arrives is released the next time no finger is
+//     on the glass; lifting everything leaves no key stuck down
+//   - nothing overlaps, in landscape and portrait
 //
 //   node scripts/check-player-input.js          exit 2 = no browser here
+//   PLAY_PAGE=<old page> ...                    negative control
 // ============================================================================
 const http = require('http'), fs = require('fs'), path = require('path');
 let puppeteer;
@@ -60,7 +64,12 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       window.addEventListener('keydown', (e) => { window.__down.add(e.keyCode);
         const d = window.__down; if ((d.has(37) && d.has(188)) || (d.has(39) && d.has(190)) || (d.has(37) && d.has(39)) || (d.has(38) && d.has(40))) window.__clash++; }, true);
       window.addEventListener('keyup', (e) => { window.__down.delete(e.keyCode); window.__log.push([performance.now(), e.keyCode, 0]); }, true);
-      window.__log = [];
+      window.__log = []; window.__gest = { ctx: 0, sel: 0, selstart: 0, unconsumed: [] };
+      // bubble phase on window = after every handler on the page has had its say
+      window.addEventListener('contextmenu', (e) => { if (!e.defaultPrevented) window.__gest.ctx++; });
+      window.addEventListener('selectstart', (e) => { if (!e.defaultPrevented) window.__gest.selstart++; });
+      window.addEventListener('touchstart', (e) => { if (!e.defaultPrevented) window.__gest.unconsumed.push(e.target.id || e.target.className || e.target.tagName); });
+      document.addEventListener('selectionchange', () => { if (String(getSelection())) window.__gest.sel++; });
       window.addEventListener('keydown', (e) => { window.__log.push([performance.now(), e.keyCode, 1]); }, true);
     });
     await page.goto(`http://localhost:${PORT}/play/`, { waitUntil: 'networkidle2' });
@@ -76,14 +85,14 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     const down = () => page.evaluate(() => [...window.__down].sort((a, b) => a - b).join(','));
     const box = (sel) => page.evaluate((sel) => { const e = document.querySelector(sel); if (!e) return null; const r = e.getBoundingClientRect();
       return { x: r.left, y: r.top, w: r.width, h: r.height, cx: r.left + r.width / 2, cy: r.top + r.height / 2 }; }, sel);
-    const W = await box('#wheel'), M = await box('#mods'), F = await box('#acts .fire'), U = await box('#acts .use'), P = await box('#acts .wpn');
-    if (!W || !M) { report(false, 'the page has a motion wheel and a STRAFE | RUN bar'); await ctx.close(); continue; }
+    const W = await box('#wheel'), SB = await box('button#mod-strafe'), RB = await box('button#mod-run'), F = await box('#acts .fire'), U = await box('#acts .use'), P = await box('#acts .wpn');
+    if (!W || !SB || !RB) { report(false, 'the page has a motion wheel and separate STRAFE and RUN buttons'); await ctx.close(); continue; }
     const at = (fx, fy) => ({ x: W.cx + fx * W.w / 2, y: W.cy + fy * W.h / 2 });
-    const bar = (f) => ({ x: M.x + f * M.w, y: M.cy });
+    const STRAFE = { x: SB.cx, y: SB.cy }, RUN = { x: RB.cx, y: RB.cy };
     const expect = async (label, want) => { const got = await down(); report(got === want, label, got === want ? '' : 'keys down: [' + got + '] expected [' + want + ']'); };
 
     // layout
-    const boxes = { wheel: W, bar: M, FIRE: F, USE: U, WPN: P };
+    const boxes = { wheel: W, STRAFE: SB, RUN: RB, FIRE: F, USE: U, WPN: P };
     const names = Object.keys(boxes); let overlap = null;
     for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) {
       const a = boxes[names[i]], b = boxes[names[j]];
@@ -91,8 +100,11 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     }
     report(!overlap, 'no two controls overlap', overlap || '');
     report(Object.values(boxes).every(b => b.x >= 0 && b.y >= 0 && b.x + b.w <= vp.width + 0.5 && b.y + b.h <= vp.height + 0.5), 'every control is on the screen');
-    report(W.cx < vp.width / 2 && M.cx > vp.width / 2 && F.cx > vp.width / 2, 'the wheel is on the left, the bar and FIRE on the right');
-    report(M.h >= 48 && W.w >= 150 && F.w >= 60, 'thumb-sized targets', 'wheel ' + W.w + ', bar ' + M.w + 'x' + M.h + ', fire ' + F.w);
+    report(W.cx < vp.width / 2 && F.cx > vp.width / 2, 'the wheel is on the left, FIRE on the right');
+    report(SB.y >= F.y + F.h && RB.y >= F.y + F.h && SB.x + SB.w <= RB.x && Math.abs((SB.x + RB.x + RB.w) / 2 - F.cx) <= 8,
+      'STRAFE and RUN sit side by side directly under FIRE', 'fire ' + Math.round(F.x) + '..' + Math.round(F.x + F.w) + ', strafe ' + Math.round(SB.x) + ', run ' + Math.round(RB.x) + '..' + Math.round(RB.x + RB.w));
+    report(SB.w < F.w && RB.w < F.w && SB.w >= 44 && SB.h >= 44 && RB.w >= 44 && RB.h >= 44 && W.w >= 150 && F.w >= 60,
+      'they are smaller than FIRE and still thumb-sized', 'wheel ' + W.w + ', fire ' + F.w + ', strafe ' + SB.w + 'x' + SB.h + ', run ' + RB.w + 'x' + RB.h);
 
     // the wheel
     await put(1, at(0, 0));        await expect('wheel touched at the centre: nothing', '');
@@ -102,25 +114,25 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     await put(1, at(0, 0.8));      await expect('pull down: back', '40');
     await put(1, at(3, 0));        await expect('thumb slides off the ring: still turning right', '39');
     // strafe, held
-    await put(2, bar(0.15));       await expect('hold STRAFE: the turn becomes a sidestep', '190');
+    await put(2, STRAFE);          await expect('hold STRAFE: the turn becomes a sidestep', '190');
     await put(1, at(-0.8, -0.6));  await expect('...forward + sidestep left', '38,188');
     await sleep(320);              // a HOLD: longer than the 260 ms that counts as a tap
     await lift(2);                 await expect('release STRAFE: back to turning', '37,38');
-    // run, both, sliding
-    await put(2, bar(0.85));       await expect('hold RUN: run + what the wheel says', '16,37,38');
-    await put(2, bar(0.5));        await expect('slide to the middle: run AND strafe', '16,38,188');
-    await put(2, bar(0.15));       await expect('slide to STRAFE: strafe only', '38,188');
-    await lift(2);                 await expect('lift: neither', '37,38');
+    // run, and both with two fingers
+    await put(2, RUN);             await expect('hold RUN: run + what the wheel says', '16,37,38');
+    await put(5, STRAFE);          await expect('a second finger on STRAFE: run AND strafe', '16,38,188');
+    await sleep(320);
+    await lift(2);                 await expect('lift RUN: strafe only', '38,188');
+    await lift(5);                 await expect('lift STRAFE: neither', '37,38');
     // taps lock
-    const tap = async (f) => { await put(3, bar(f)); await lift(3); };
-    await tap(0.15);               await expect('tap STRAFE: strafe is locked', '38,188');
+    const tap = async (p) => { await put(3, p); await lift(3); };
+    await tap(STRAFE);             await expect('tap STRAFE: strafe is locked', '38,188');
     await put(4, { x: F.cx, y: F.cy }); await expect('FIRE with the freed thumb, strafe still locked', '17,38,188');
     await lift(4);
-    await tap(0.85);               await expect('tap RUN as well: both locked', '16,38,188');
-    await tap(0.15);               await expect('tap STRAFE again: unlocked, run stays', '16,37,38');
-    await tap(0.85);               await expect('tap RUN again: unlocked', '37,38');
-    await tap(0.5);                await expect('tap the middle: both locked at once', '16,38,188');
-    await tap(0.5);                await expect('tap the middle again: both off', '37,38');
+    await tap(RUN);                await expect('tap RUN as well: both locked', '16,38,188');
+    report(await page.evaluate(() => document.getElementById('mod-strafe').classList.contains('locked') && document.getElementById('mod-run').classList.contains('locked')), 'both buttons show their lock');
+    await tap(STRAFE);             await expect('tap STRAFE again: unlocked, run stays', '16,37,38');
+    await tap(RUN);                await expect('tap RUN again: unlocked', '37,38');
     await lift(1);                 await expect('lift the wheel: nothing is down', '');
     // gradual turning: the share of time the turn key is down grows with the push
     const duty = async (fx, fy, key, ms) => {
@@ -144,19 +156,47 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     report(Math.abs(dl.duty - ds[2]) < 0.12, 'left turns like right', Math.round(dl.duty * 100) + '% vs ' + Math.round(ds[2] * 100) + '%');
     const df = await duty(0.35, -0.9, 39);
     report(df.duty > 0.02 && df.duty < 0.6 && df.ups38 === 0 && (await down()).split(',').includes('38'), 'walking forward while turning gently: forward never lets go', Math.round(df.duty * 100) + '%, forward released ' + df.ups38 + 'x');
-    await put(2, bar(0.15)); await sleep(320);
+    await put(2, STRAFE); await sleep(320);
     const dsf = await duty(0.55, 0, 39, 700);
     report(dsf.duty === 0 && dsf.pulses === 0, 'with STRAFE held there are no turn pulses at all');
     await expect('...and the sidestep is steady', '190');
     await lift(2); await lift(1); await sleep(120);
     await expect('lift everything: nothing is down', '');
-    await tap(0.85); await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    // a long press must not become the browser's gesture
+    await page.evaluate(() => { document.getElementById('hint').textContent = 'Some words a long press could select'; });
+    const H = await box('#hint'), C = await box('canvas');
+    await put(1, at(0, -0.8)); await sleep(1500);
+    await expect('a thumb held on the wheel for 1.5 s is still walking', '38');
+    await lift(1);
+    for (const [, p] of [['tick', at(0, -0.78)], ['strafe', STRAFE], ['run', RUN], ['fire', { x: F.cx, y: F.cy }], ['picture', { x: C.cx, y: C.cy }], ['hint', { x: H.cx, y: H.cy }]]) {
+      await put(6, p); await sleep(900); await lift(6); }
+    await sleep(350);              // long holds on STRAFE / RUN are holds, not taps: nothing is locked
+    await expect('long presses on every control, the picture and the hint text: nothing left down', '');
+    const g = await page.evaluate(() => ({ ...window.__gest, selNow: String(getSelection()) }));
+    const padMiss = g.unconsumed.filter(t => t !== 'hint');
+    report(padMiss.length === 0, 'the wheel, every button and the picture consume their touchstart (no long-press gesture)', padMiss.length ? 'not consumed: ' + [...new Set(padMiss)].join(', ') : '');
+    report(g.ctx === 0, 'no context menu was allowed', g.ctx ? g.ctx + ' got through' : '');
+    report(g.selstart === 0 && g.sel === 0 && g.selNow === '', 'no text could be selected anywhere', 'selectstart ' + g.selstart + ', selections ' + g.sel);
+    report(await page.evaluate(() => [...document.querySelectorAll('body *')].every(e => { const u = getComputedStyle(e).userSelect || getComputedStyle(e).webkitUserSelect; return u === 'none'; })), 'nothing on the page is selectable text');
+    // WPN is a touch too now (a consumed touchstart never becomes a click)
+    const w0 = await page.evaluate(() => window.__log.filter((l, i, a) => l[1] >= 49 && l[1] <= 55 && l[2] && !(i && a[i - 1][1] === l[1] && a[i - 1][2] === l[2] && l[0] - a[i - 1][0] < 20)).length);
+    await put(6, { x: P.cx, y: P.cy }); await lift(6); await sleep(120);
+    const w1 = await page.evaluate(() => window.__log.filter((l, i, a) => l[1] >= 49 && l[1] <= 55 && l[2] && !(i && a[i - 1][1] === l[1] && a[i - 1][2] === l[2] && l[0] - a[i - 1][0] < 20)).length);
+    report(w1 === w0 + 1, 'a tap on WPN picks the next weapon, once', (w1 - w0) + ' weapon keys');
+    // a touch whose end never arrives
+    const lost = await page.evaluate((x, y) => { try { wheelBegin('t99', x, y); return true; } catch (e) { return false; } }, at(0, -0.8).x, at(0, -0.8).y);
+    if (lost) {
+      await expect('a touch the page never sees end: still walking...', '38');
+      await put(6, { x: F.cx, y: F.cy }); await lift(6);
+      await expect('...until the next time no finger is on the glass', '');
+    } else report(false, 'a touch whose end never arrives is released on the next lift', 'the page has no wheelBegin');
+    await tap(RUN); await page.evaluate(() => window.dispatchEvent(new Event('blur')));
     await expect('losing focus releases a locked run', '');
     const clash = await page.evaluate(() => window.__clash);
     report(clash === 0, 'a turn and a sidestep (or both turns) were never down together', clash ? clash + ' times' : '');
     await ctx.close();
   }
   await browser.close(); server.close();
-  console.log(failures ? '\nFAIL — ' + failures + ' check(s)' : '\nOK — wheel, strafe, run, both, locks and FIRE all behave, and nothing sticks');
+  console.log(failures ? '\nFAIL — ' + failures + ' check(s)' : '\nOK — wheel, STRAFE, RUN, locks and FIRE all behave, a long press is not a gesture, and nothing sticks');
   process.exit(failures ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

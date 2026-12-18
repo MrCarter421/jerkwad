@@ -52,13 +52,12 @@ Touch (mobile), appearing automatically on touch devices:
   keeps working if it slides off the ring. Turning is **gradual**: a nudge
   is a few degrees a second, the rim is the full-speed turn. (The engine only
   has turn keys, so the page pulses them tic by tic — see `turnStep()`.)
-- **STRAFE | RUN** (right side, one bar with three zones) — hold the left end
-  and the wheel's left/right **sidestep** instead of turning; hold the right
-  end to **run**; hold the middle (＋) for **both**; slide along it without
-  lifting. *Hold* is momentary. A quick *tap* **locks** that zone on (shown
-  as `STRAFE●` / `RUN●`) until you tap it again — that is how you
-  circle-strafe and still have a thumb for FIRE. Run lock is remembered
-  between visits; strafe lock is not.
+- **STRAFE** and **RUN** (build P17) — two small buttons side by side under
+  FIRE. Hold STRAFE and the wheel's left/right **sidestep** instead of
+  turning; hold RUN to **run**. *Hold* is momentary. A quick *tap* **locks**
+  that button on (bright ring and a dot) until you tap it again — that is
+  how you circle-strafe and still have a thumb for FIRE. Run lock is
+  remembered between visits; strafe lock is not.
 - **FIRE / USE**, and **WPN** cycles weapons.
 - Nothing is rebound in the engine: the page decides which of the keys Doom
   already knows are down (↑ ↓ ← → , . Shift), releases before it presses so
@@ -66,12 +65,18 @@ Touch (mobile), appearing automatically on touch devices:
   the page loses focus.
 - **MENU / ENTER / Y** drive the Doom menus.
 
-`scripts/check-player-input.js` drives the wheel and the bar with real
-multi-touch (hold, slide, tap-lock, FIRE at the same time, nothing stuck).
-`scripts/check-controls.js` asserts the exact keyCodes each control emits
-(instrumenting `sendKey`, not counting window events — the same event is
-dispatched on window, document and canvas, so a naive listener sees each key
-three times), and that no two touch buttons overlap.
+- **A long press is not a gesture** (P17). A thumb resting on the wheel is a
+  long press, and Chrome answered it by selecting a word, raising its
+  selection handles and taking the touch away — the wheel went dead with a
+  key still down. Every control and the picture now consume their
+  `touchstart` (the one thing that takes a touch out of the browser's gesture
+  detection), nothing on the page is selectable, the context menu is refused,
+  and if a touch's end ever goes missing the control is released the next
+  time no finger is on the glass.
+
+`scripts/check-player-input.js` drives the wheel and the buttons with real
+multi-touch (hold, two fingers, tap-lock, FIRE at the same time, long
+presses everywhere, a touch that never ends, nothing stuck).
 
 **Orientation is the player's choice** — portrait and landscape both play.
 There is no rotate-to-landscape gate and no orientation lock (build P8 removed

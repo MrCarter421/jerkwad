@@ -13,6 +13,15 @@
   html, body { width: 100%; height: 100%; overflow: hidden;
     background: #0a0e1a; color: #c5d4e8;
     font-family: system-ui, sans-serif; touch-action: none; }
+  /* NOTHING ON THIS PAGE IS TEXT TO SELECT (build P17). A thumb resting on a
+     control is a long press, and Chrome answers a long press by selecting the
+     nearest word and raising its selection handles — after which the browser
+     owns the touch and the control under it is dead until you lift. So: no
+     element is selectable, no callout, no tap flash; and the controls consume
+     their own touchstart (see the script), which is what stops the browser
+     looking for a long press at all. */
+  *, *::before, *::after { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent; }
   #stage { position: fixed; inset: 0; display: flex;
     align-items: center; justify-content: center; overflow: hidden; }
   /* THE PICTURE (build P13).
@@ -93,25 +102,21 @@
     pointer-events: none; will-change: transform; }
   #wheel.on #knob { background: rgba(127,255,212,0.5); }
   #acts { right: calc(env(safe-area-inset-right) + 14px); bottom: calc(env(safe-area-inset-bottom) + 18px);
-    width: 196px; height: 206px; }
-  #acts .fire { right: 0; bottom: 34px; width: 76px; height: 76px; color: #ff5c5c; border-color: rgba(255,92,92,0.55); }
-  #acts .use  { right: 88px; bottom: 0; }
-  #acts .wpn  { right: 88px; bottom: 66px; font-size: 11px; color: #ffb74d; border-color: rgba(255,183,77,0.55); }
-  /* STRAFE | RUN — one bar, three places to put a thumb: the left end
-     strafes, the right end runs, the middle does both. Slide between them
-     without lifting. HOLD is momentary; a quick TAP locks (●) or unlocks. */
-  #mods { position: absolute; right: 0; bottom: 142px; width: 196px; height: 60px; display: flex;
-    border-radius: 30px; overflow: hidden; touch-action: none;
-    border: 1px solid rgba(159,208,255,0.55); background: rgba(20,32,51,0.55); }
-  #mods .mod { flex: 1; display: flex; align-items: center; justify-content: center; pointer-events: none;
-    font-size: 11px; font-weight: 700; letter-spacing: 0.04em; }
-  #mods .mod.s { color: #ffe680; padding-right: 8px; }
-  #mods .mod.r { color: #9fd0ff; padding-left: 8px; }
-  #mods .mod.s.on { background: rgba(255,230,128,0.34); color: #fff6c8; }
-  #mods .mod.r.on { background: rgba(159,208,255,0.40); color: #eaf4ff; }
-  #mods::after { content: '+'; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
-    width: 30px; height: 30px; line-height: 28px; text-align: center; border-radius: 50%; font-size: 15px;
-    color: #c5d4e8; background: rgba(10,14,26,0.75); border: 1px solid rgba(197,212,232,0.45); pointer-events: none; }
+    width: 200px; height: 156px; }
+  #acts .fire { right: 12px; bottom: 60px; width: 76px; height: 76px; color: #ff5c5c; border-color: rgba(255,92,92,0.55); }
+  #acts .use  { right: 112px; bottom: 26px; }
+  #acts .wpn  { right: 112px; bottom: 92px; font-size: 11px; color: #ffb74d; border-color: rgba(255,183,77,0.55); }
+  /* STRAFE and RUN (build P17): two small buttons side by side under FIRE.
+     HOLD is momentary; a quick TAP locks it on (bright ring + dot) until
+     tapped again. They are independent — hold or lock either, or both. */
+  #acts .mod { bottom: 0; width: 48px; height: 48px; border-radius: 14px; font-size: 9px; letter-spacing: 0.02em; }
+  #mod-strafe { right: 52px; color: #ffe680; border-color: rgba(255,230,128,0.55); }
+  #mod-run    { right: 0;    color: #9fd0ff; border-color: rgba(159,208,255,0.55); }
+  #mod-strafe.on { background: rgba(255,230,128,0.34); color: #fff6c8; }
+  #mod-run.on    { background: rgba(159,208,255,0.40); color: #eaf4ff; }
+  #acts .mod.locked { border-width: 2px; border-color: currentColor; }
+  #acts .mod.locked::after { content: ''; position: absolute; top: 5px; right: 5px; width: 6px; height: 6px;
+    border-radius: 50%; background: currentColor; }
   #topbar { position: fixed; top: calc(env(safe-area-inset-top) + 8px); right: 10px; z-index: 40;
     display: flex; gap: 6px; }
   #topbar button { background: rgba(20,32,51,0.55); color: #c5d4e8; border: 1px solid #243759;
@@ -129,7 +134,7 @@
   <h1>JERKWAD PLAYER</h1>
   <div class="bar"><div id="bootbar"></div></div>
   <div class="msg" id="bootmsg">loading engine…</div>
-  <div class="msg" style="opacity:0.5">player build P16</div>
+  <div class="msg" style="opacity:0.5">player build P17</div>
 </div>
 <div id="stage"><canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas></div>
 <div id="hint"></div>
@@ -146,10 +151,11 @@
   <div id="knob"></div>
 </div>
 <div class="pad" id="acts">
-  <div id="mods"><div class="mod s" id="mod-strafe">STRAFE</div><div class="mod r" id="mod-run">RUN</div></div>
+  <button class="wpn"  id="btn-wpn">WPN</button>
   <button class="fire" data-key="17">FIRE</button>
   <button class="use"  data-key="32">USE</button>
-  <button class="wpn"  id="btn-wpn">WPN</button>
+  <button class="mod"  id="mod-strafe">STRAFE</button>
+  <button class="mod"  id="mod-run">RUN</button>
 </div>
 
 <script>
@@ -521,7 +527,7 @@ function updateSoundHint() {
 }
 // capture:true so a control that calls preventDefault/stopPropagation on its
 // own touch handling can never starve the resume.
-['pointerdown', 'touchstart', 'mousedown', 'keydown', 'click'].forEach(ev =>
+['pointerdown', 'pointerup', 'touchstart', 'touchend', 'mousedown', 'keydown', 'click'].forEach(ev =>
   window.addEventListener(ev, resumeAudio, { capture: true, passive: true }));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) resumeAudio(); });
 if (audioCtx) audioCtx.onstatechange = updateSoundHint;
@@ -699,36 +705,41 @@ document.getElementById('btn-yes').addEventListener('click', () => {
 // WPN button cycles weapon slots 2→3→4→5→6→7→1. Selecting an unowned slot
 // is a harmless no-op in Doom, so tapping again advances to the next one.
 // ---------------------------------------------------------------------------
-// THE MOTION WHEEL + STRAFE | RUN (build P15).
+// THE MOTION WHEEL + STRAFE and RUN (wheel P15, gradual turn P16, buttons P17).
 //
-// Left thumb, the wheel: up/down walks, left/right TURNS. Right side, one
-// bar: hold STRAFE and the wheel's left/right SIDESTEP instead; hold RUN to
-// run; hold the middle for both. The engine is never rebound — the page just
+// Left thumb, the wheel: up/down walks, left/right TURNS. Right side, under
+// FIRE, two small buttons: hold STRAFE and the wheel's left/right SIDESTEP
+// instead; hold RUN to run. The engine is never rebound — the page just
 // decides which of the keys it already knows are down:
 //   forward 38 · back 40 · turn 37/39 · sidestep 188/190 (, .) · run 16 (Shift)
 //
-// Strafe OR run OR both, with one thumb that is also needed for FIRE:
-//   - the bar has three zones (STRAFE · both · RUN) and you can slide along it;
-//   - HOLD is momentary, a quick TAP locks that zone on (●) until tapped again.
+// Each button: HOLD is momentary, a quick TAP locks it on until tapped again.
 // So "circle-strafe while firing" is: tap STRAFE once, then the thumb is free.
 // Run lock is remembered between visits (as before); strafe lock is not — a
 // level that opens with the turn keys sidestepping would look broken.
+//
+// THE CONTROLS ARE DRIVEN BY TOUCH EVENTS, AND CONSUME THEM (P17). They used
+// to listen for pointer events, and calling preventDefault on a pointerdown
+// does not stop the browser treating a resting thumb as a LONG PRESS: Chrome
+// selected a word somewhere, raised its selection handles, cancelled the
+// pointer and kept the touch for itself — wheel dead, a key left down. A
+// consumed touchstart is the one thing that takes a touch out of gesture
+// detection altogether, and a touch stays with the element it started on
+// wherever the finger goes, so no capture is needed either.
 // ---------------------------------------------------------------------------
 const RUN_KEY = 16;
 const K = { fwd: 38, back: 40, tl: 37, tr: 39, sl: 188, sr: 190 };
 const wheel = document.getElementById('wheel'), knob = document.getElementById('knob');
-const modsEl = document.getElementById('mods');
 const modStrafe = document.getElementById('mod-strafe'), modRun = document.getElementById('mod-run');
 let runLocked = false, strafeLocked = false;
 try { runLocked = localStorage.getItem('jerkwadRun') === '1'; } catch (e) {}
-const modTouches = new Map();          // pointerId -> { zone, t0, moved }
-let wheelPtr = null, wheelVec = { x: 0, y: 0 };
+const modHeld = { strafe: new Map(), run: new Map() };   // finger id -> time it went down
+let wheelPtr = null, wheelVec = { x: 0, y: 0 };          // wheelPtr: 't<touch id>' | 'm' (mouse) | null
 const keysDown = new Set();            // movement keys the page is holding
 let runDown = false;
 
-const zoneHeld = (z) => { for (const m of modTouches.values()) if (m.zone === z || m.zone === 'both') return true; return false; };
-const strafeOn = () => strafeLocked || zoneHeld('strafe');
-const runOn = () => runLocked || zoneHeld('run');
+const strafeOn = () => strafeLocked || modHeld.strafe.size > 0;
+const runOn = () => runLocked || modHeld.run.size > 0;
 // WALKING and SIDESTEPPING are on/off (the engine has one walk speed and a run
 // key): push past a third of the way on an axis and that axis is on.
 //
@@ -798,12 +809,11 @@ function syncInput() {
   const s = strafeOn();
   wheel.classList.toggle('strafe', s);
   modStrafe.classList.toggle('on', s); modRun.classList.toggle('on', r);
-  modStrafe.textContent = strafeLocked ? 'STRAFE●' : 'STRAFE';
-  modRun.textContent = runLocked ? 'RUN●' : 'RUN';
+  modStrafe.classList.toggle('locked', strafeLocked); modRun.classList.toggle('locked', runLocked);
 }
-function wheelMove(e) {
+function wheelMove(cx, cy) {
   const r = wheel.getBoundingClientRect(), R = r.width / 2;
-  let x = (e.clientX - (r.left + R)) / R, y = (e.clientY - (r.top + R)) / R;
+  let x = (cx - (r.left + R)) / R, y = (cy - (r.top + R)) / R;
   const m = Math.hypot(x, y);
   if (m > 1) { x /= m; y /= m; }
   wheelVec = { x, y };
@@ -811,57 +821,80 @@ function wheelMove(e) {
   if (Math.abs(turnRate()) >= 1.98 && turnKey !== (wheelVec.x < 0 ? K.tl : K.tr)) { turnKey = wheelVec.x < 0 ? K.tl : K.tr; turnHeld = 0; }
   syncInput();
 }
-function wheelEnd(e) {
-  if (e.pointerId !== wheelPtr) return;
+function wheelBegin(id, cx, cy) {
+  if (wheelPtr != null) return;
+  wheelPtr = id; wheel.classList.add('on');
+  turnStart();
+  wheelMove(cx, cy);
+}
+function wheelEnd(id) {
+  if (id !== wheelPtr) return;
   wheelPtr = null; wheelVec = { x: 0, y: 0 };
   knob.style.transform = ''; wheel.classList.remove('on');
   turnStop();
   syncInput();
 }
-wheel.addEventListener('pointerdown', (e) => {
-  if (wheelPtr != null) return;
-  e.preventDefault();
-  wheelPtr = e.pointerId; wheel.classList.add('on');
-  try { wheel.setPointerCapture(e.pointerId); } catch (err) {}
-  turnStart();
-  wheelMove(e);
-});
-wheel.addEventListener('pointermove', (e) => { if (e.pointerId === wheelPtr) { e.preventDefault(); wheelMove(e); } });
-wheel.addEventListener('pointerup', wheelEnd);
-wheel.addEventListener('pointercancel', wheelEnd);
-wheel.addEventListener('lostpointercapture', wheelEnd);
+const NP = { passive: false };
+const eat = (e) => { if (e.cancelable) e.preventDefault(); };
+wheel.addEventListener('touchstart', (e) => { eat(e); const t = e.changedTouches[0]; wheelBegin('t' + t.identifier, t.clientX, t.clientY); }, NP);
+wheel.addEventListener('touchmove', (e) => { eat(e);
+  for (const t of e.changedTouches) if ('t' + t.identifier === wheelPtr) wheelMove(t.clientX, t.clientY); }, NP);
+const wheelTouchEnd = (e) => { eat(e); for (const t of e.changedTouches) wheelEnd('t' + t.identifier); };
+wheel.addEventListener('touchend', wheelTouchEnd, NP);
+wheel.addEventListener('touchcancel', wheelTouchEnd, NP);
+// a mouse, for the laptops that have both
+wheel.addEventListener('mousedown', (e) => { e.preventDefault(); wheelBegin('m', e.clientX, e.clientY); });
+window.addEventListener('mousemove', (e) => { if (wheelPtr === 'm') wheelMove(e.clientX, e.clientY); });
+window.addEventListener('mouseup', () => wheelEnd('m'));
 
-// the bar: left 40% strafe, right 40% run, the 20% between them both
-const zoneAt = (e) => {
-  const r = modsEl.getBoundingClientRect(), f = (e.clientX - r.left) / r.width;
-  return f < 0.4 ? 'strafe' : f > 0.6 ? 'run' : 'both';
-};
+// STRAFE and RUN
 const TAP_MS = 260;
-modsEl.addEventListener('pointerdown', (e) => {
-  e.preventDefault();
-  try { modsEl.setPointerCapture(e.pointerId); } catch (err) {}
-  modTouches.set(e.pointerId, { zone: zoneAt(e), t0: performance.now(), moved: false });
-  syncInput();
-});
-modsEl.addEventListener('pointermove', (e) => {
-  const m = modTouches.get(e.pointerId); if (!m) return;
-  const z = zoneAt(e);
-  if (z !== m.zone) { m.zone = z; m.moved = true; syncInput(); }
-});
-function modEnd(e, cancelled) {
-  const m = modTouches.get(e.pointerId); if (!m) return;
-  modTouches.delete(e.pointerId);
-  if (!cancelled && !m.moved && performance.now() - m.t0 < TAP_MS) {
-    // a tap: lock or unlock what was tapped. The middle sets both the same way.
-    if (m.zone === 'both') { const on = !(strafeLocked && runLocked); strafeLocked = on; runLocked = on; }
-    else if (m.zone === 'strafe') strafeLocked = !strafeLocked;
-    else runLocked = !runLocked;
+function modDown(which, id) { modHeld[which].set(id, performance.now()); syncInput(); }
+function modUp(which, id, cancelled) {
+  const t0 = modHeld[which].get(id); if (t0 == null) return;
+  modHeld[which].delete(id);
+  if (!cancelled && performance.now() - t0 < TAP_MS) {          // a tap: lock or unlock
+    if (which === 'strafe') strafeLocked = !strafeLocked; else runLocked = !runLocked;
     try { localStorage.setItem('jerkwadRun', runLocked ? '1' : '0'); } catch (err) {}
   }
   syncInput();
 }
-modsEl.addEventListener('pointerup', (e) => modEnd(e, false));
-modsEl.addEventListener('pointercancel', (e) => modEnd(e, true));
+[['strafe', modStrafe], ['run', modRun]].forEach(([which, el]) => {
+  el.addEventListener('touchstart', (e) => { eat(e); for (const t of e.changedTouches) modDown(which, 't' + t.identifier); }, NP);
+  el.addEventListener('touchend', (e) => { eat(e); for (const t of e.changedTouches) modUp(which, 't' + t.identifier, false); }, NP);
+  el.addEventListener('touchcancel', (e) => { eat(e); for (const t of e.changedTouches) modUp(which, 't' + t.identifier, true); }, NP);
+  el.addEventListener('mousedown', (e) => { e.preventDefault(); modDown(which, 'm'); });
+  el.addEventListener('mouseup', () => modUp(which, 'm', false));
+  el.addEventListener('mouseleave', () => modUp(which, 'm', true));
+});
+
+// ---------------------------------------------------------------------------
+// The browser must never get a gesture out of the play surface (P17).
+//   - the picture and both pads consume touchstart: no long press, no
+//     double-tap zoom, no selection, no context menu
+//   - belt and braces for whatever still gets through: refuse the context
+//     menu and the start of a selection, and drop any selection that appears
+//   - and a watchdog: the moment NO finger is on the glass, nothing a finger
+//     was holding may still be down. If a touchend ever goes missing (a system
+//     gesture, a notification shade) the control frees itself on the next lift
+//     instead of staying stuck until reload.
+// ---------------------------------------------------------------------------
+[document.getElementById('stage'), wheel, document.getElementById('acts')].forEach(el =>
+  el.addEventListener('touchstart', eat, NP));
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+document.addEventListener('selectstart', (e) => e.preventDefault());
+document.addEventListener('selectionchange', () => {
+  const sel = window.getSelection && window.getSelection();
+  if (sel && !sel.isCollapsed) sel.removeAllRanges();
+});
+function releaseTouchHeld() {
+  if (typeof wheelPtr === 'string' && wheelPtr[0] === 't') wheelEnd(wheelPtr);
+  for (const which of ['strafe', 'run']) for (const id of [...modHeld[which].keys()]) if (id[0] === 't') modUp(which, id, true);
+  document.querySelectorAll('.pad button.on[data-key]').forEach((b) => { b.classList.remove('on'); sendKey('keyup', +b.dataset.key); });
+}
+const noFingers = (e) => { if (e.touches.length === 0) releaseTouchHeld(); };
+window.addEventListener('touchend', noFingers, { capture: true, passive: true });
+window.addEventListener('touchcancel', noFingers, { capture: true, passive: true });
 
 // A keydown with no keyup is forgotten if the page loses focus while it is
 // held, and a keyup can be missed the same way. Coming back: drop what the
@@ -870,22 +903,28 @@ function releaseAllInput() {
   for (const k of [...keysDown]) sendKey('keyup', k);
   keysDown.clear();
   if (runDown) { sendKey('keyup', RUN_KEY); runDown = false; }
-  modTouches.clear(); wheelPtr = null; wheelVec = { x: 0, y: 0 }; turnStop();
+  modHeld.strafe.clear(); modHeld.run.clear(); wheelPtr = null; wheelVec = { x: 0, y: 0 }; turnStop();
+  document.querySelectorAll('.pad button.on[data-key]').forEach((b) => { b.classList.remove('on'); sendKey('keyup', +b.dataset.key); });
   knob.style.transform = ''; wheel.classList.remove('on');
 }
 function applyRunLock() { runDown = false; syncInput(); }   // name kept: boot code calls it
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllInput(); else applyRunLock(); });
 window.addEventListener('blur', releaseAllInput);
-modStrafe.textContent = 'STRAFE'; modRun.textContent = runLocked ? 'RUN●' : 'RUN';
-modRun.classList.toggle('on', runLocked);
+modRun.classList.toggle('on', runLocked); modRun.classList.toggle('locked', runLocked);
 
 const WPN_KEYS = [50, 51, 52, 53, 54, 55, 49];   // '2'..'7', then '1'
 let wpnIdx = 0;
-document.getElementById('btn-wpn').addEventListener('click', () => {
+const nextWeapon = () => {
   const kc = WPN_KEYS[wpnIdx++ % WPN_KEYS.length];
   sendKey('keydown', kc);
   setTimeout(() => sendKey('keyup', kc), 80);
-});
+};
+// The pad consumes its touchstart (no long press), so a touch never becomes a
+// click here: act on the touch itself, and keep click for a mouse.
+const wpnBtn = document.getElementById('btn-wpn');
+wpnBtn.addEventListener('touchstart', (e) => { if (e.cancelable) e.preventDefault(); wpnBtn.classList.add('on'); nextWeapon(); }, { passive: false });
+['touchend', 'touchcancel'].forEach(ev => wpnBtn.addEventListener(ev, () => wpnBtn.classList.remove('on')));
+wpnBtn.addEventListener('click', nextWeapon);
 document.getElementById('btn-fs').addEventListener('click', () => {
   const el = document.documentElement;
   const req = el.requestFullscreen || el.webkitRequestFullscreen;

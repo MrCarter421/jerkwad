@@ -274,13 +274,21 @@ only calls them.
   `GET /api/lobby/level/<room>` serves it. The page refuses to publish a hand-made level
   to an older relay. **Needs `npx wrangler deploy` in `workers/doom-relay`.**
 
-## The player's touch controls (build P16)
+## The player's touch controls (build P17)
 
-`play/index.html`: a motion wheel (walk + turn) and one STRAFE | RUN bar (left end
-strafe, right end run, middle both; hold = momentary, tap = lock). The engine is never
-rebound: `syncInput()` computes the set of keys that should be down from the wheel
-vector and the bar, releases before pressing, and `releaseAllInput()` drops everything
-on blur. Guard: `scripts/check-player-input.js` (real multi-touch).
+`play/index.html`: a motion wheel (walk + gradual turn) and two small buttons under
+FIRE, STRAFE and RUN (hold = momentary, tap = lock). The engine is never rebound:
+`syncInput()` computes the set of keys that should be down from the wheel vector and
+the buttons, releases before pressing, and `releaseAllInput()` drops everything on blur.
+
+**Controls are driven by touch events and consume `touchstart`** (P17). Pointer events
+with `preventDefault` do not stop Chrome's long press: it selected text, raised the
+selection handles and cancelled the pointer, leaving the wheel dead and a key down.
+Do not move a control back to pointer events, and do not add a control that relies on
+`click` inside `.pad` — a consumed touchstart never becomes a click (WPN acts on the
+touch). Also: nothing on the page is selectable, `contextmenu`/`selectstart` are
+refused, and `releaseTouchHeld()` frees anything a finger held once no finger is down.
+Guard: `scripts/check-player-input.js` (real multi-touch, long presses included).
 
 ## The director (V0.58) — what goes in the rooms
 

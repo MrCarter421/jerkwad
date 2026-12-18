@@ -35,7 +35,7 @@ function inspect(preset, seed) {
     conns.push({ id: 'c' + i, fromId: 'main', toId: 'n' + i, kind: 'corridor' });
   });
   const things = [{ type: 1, x: gap, y: 0, angle: 180, flags: 7 }];
-  const map = E.generateShapeShifterMap(rooms, conns, things, { seed });
+  const map = E.generateShapeShifterMap(rooms, conns, things, { seed, relief: process.env.RELIEF || undefined });
   const problems = [];
   const sec = new Map(map.sectors.map(s => [s.id, s])), sd = new Map(map.sidedefs.map(s => [s.id, s]));
   const V = new Map(map.vertices.map(v => [v.id, v]));
@@ -101,8 +101,13 @@ function inspect(preset, seed) {
     for (const v of [V.get(l.v1), V.get(l.v2)]) { e.x0 = Math.min(e.x0, v.x); e.x1 = Math.max(e.x1, v.x); e.y0 = Math.min(e.y0, v.y); e.y1 = Math.max(e.y1, v.y); }
   }
   const isProp = (s) => { const e = box.get(s.id); return !e || Math.min(e.x1 - e.x0, e.y1 - e.y0) <= 112; };
+  // TOWERS (V0.61) are skyline too, but only the towers: anything more than
+  // 128 above the highest floor that IS walked on. The terraces under them
+  // are ground and still have to be reachable.
+  let topWalk = -Infinity;
+  for (const id of F) { const s = sec.get(id); if (s && !closed(s) && s.floorH > topWalk) topWalk = s.floorH; }
   const unreachable = ROOFED.has(preset.feature) ? [] : map.sectors.filter(s =>
-    !closed(s) && s.ceilH - s.floorH >= HEADROOM && !F.has(s.id) && !isProp(s));
+    !closed(s) && s.ceilH - s.floorH >= HEADROOM && !F.has(s.id) && !isProp(s) && s.floorH < topWalk + 128);
   if (process.env.DEBUG) for (const s of unreachable) {
     const nb = [];
     for (const l of map.linedefs) { if (l.back === -1) continue;

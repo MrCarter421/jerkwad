@@ -1079,22 +1079,49 @@ function generateShapeShifterMap(roomSpecs, connectionSpecs, thingSpecs, genOpts
     w: s.w, h: s.h, r: s.r,
     _userFeature: s.feature || null,
     _customSpec: s.customSpec || null,
+    // A floor height the author asked for (ShapeShifter's FLOOR control),
+    // relative to the level's zero. The elevation plan builds round it.
+    _elev: typeof s.elev === 'number' && isFinite(s.elev) ? clampElev(s.elev) : null,
   }));
   const idIndex = new Map(roomSpecs.map((s, i) => [s.id, i]));
   const corridors = [];
   const teleporters = [];
+  const windows = [];
   if (connectionSpecs) {
     for (const c of connectionSpecs) {
       const a = idIndex.get(c.fromId), b = idIndex.get(c.toId);
       if (a == null || b == null || a === b) continue;
       if (c.kind === 'teleporter') teleporters.push({ a, b });
+      else if (c.kind === 'window') windows.push({ a, b });
       else corridors.push({ a, b, key: KEY_DOORS[c.key] ? c.key : null });
     }
   }
   const userThings = thingSpecs && thingSpecs.length ? thingSpecs : null;
   return _generateDungeonOnce({ rooms, corridors, teleporters, userThings,
-    seed: genOpts && genOpts.seed, mood: genOpts && genOpts.mood });
+    windows: windows.length ? windows : null,
+    seed: genOpts && genOpts.seed, mood: genOpts && genOpts.mood, relief: genOpts && genOpts.relief });
 }
+
+// A room's asked-for floor height: a multiple of 8 within what the WAD's
+// 16-bit heights and a sane staircase can carry.
+const ELEV_MIN = -512, ELEV_MAX = 768;
+function clampElev(v) { return Math.max(ELEV_MIN, Math.min(ELEV_MAX, Math.round(v / 8) * 8)); }
+// RELIEF — how much the level's floors rise and fall from room to room.
+//   change    share of corridors that change level at all
+//   steps     how big a change is, weighted (map units, multiples of 16)
+//   stairMax  the tallest flight a corridor may carry as stairs
+//   liftMax   the tallest climb a lift corridor may make (0 = no lifts)
+//   lift      share of level changes that are made by lift when one fits
+//   terrace   how overlapped rooms step: units per room, 0 = one flat floor
+//   run       how often the next ring of a terraced complex keeps going the
+//             same way (the rest: level, or a step back)
+const RELIEFS = {
+  rolling: { change: 0.62, steps: [[16, 2], [32, 4], [48, 3], [64, 2]], stairMax: 64, liftMax: 0, lift: 0, terrace: 16, run: 0.68 },
+  steep:   { change: 0.85, steps: [[32, 2], [48, 3], [64, 4], [96, 4], [128, 3]], stairMax: 136, liftMax: 192, lift: 0.3, terrace: 24, run: 0.86 },
+};
+// Rooms pinned to heights by hand, with the relief dial at flat: nothing is
+// moved that was not asked for, but whatever climb the pins need gets built.
+const RELIEF_MANUAL = { change: 0, steps: [[16, 1]], stairMax: 184, liftMax: 256, lift: 0, terrace: 0 };
 
 // Room presets — the predefined "library" the user picks from in
 // ShapeShifter. Each entry knows how to render a preview thumbnail and
@@ -1137,6 +1164,10 @@ const SHAPESHIFTER_PRESETS = [
   { id: 'amphitheater', label: 'Amphitheater', type: 'square', w: 1024, h: 1024, feature: 'amphitheater' },
   { id: 'crossfire',   label: 'Crossfire',    type: 'square',  w: 1152, h: 768,  feature: 'crossfire' },
   { id: 'keep',        label: 'Moated Keep',  type: 'square',  w: 1024, h: 1024, feature: 'keep' },
+  // V0.61 — height you can walk on. An open hillside in three terraces
+  // under two towers, and a hall whose floor is a court sunk below a gallery.
+  { id: 'terraces',    label: 'Terraced Heights', type: 'square', w: 1408, h: 1152, feature: 'terraces' },
+  { id: 'sunkencourt', label: 'Sunken Court', type: 'square',  w: 1024, h: 1024, feature: 'sunkencourt' },
 ];
 function _generateDungeonOnce(opts) {
   // ShapeShifter passes opts.rooms with user-placed rooms (type/cx/cy/size/
@@ -1155,6 +1186,10 @@ function _generateDungeonOnce(opts) {
   // builds the same walls whether or not the plan runs.
   let lseed = ((seed ^ 0x2545F491) & 0x7fffffff) || 7;
   const lrand = () => { lseed = (lseed * 1103515245 + 12345) & 0x7fffffff; return (lseed >>> 8) / 0x800000; };
+  // ...and so does the elevation plan. It moves floors up and down; it never
+  // moves a wall, so a seed has the same plan view at every relief.
+  let eseed = ((seed ^ 0x51ED270B) & 0x7fffffff) || 11;
+  const erand = () => { eseed = (eseed * 1103515245 + 12345) & 0x7fffffff; return (eseed >>> 8) / 0x800000; };
   const pick = (arr) => arr[Math.floor(rand() * arr.length)];
   const sn = v => Math.round(v / 32) * 32;
 
@@ -1307,7 +1342,11 @@ function _generateDungeonOnce(opts) {
 
   // -------- 2. pairwise corridor feasibility --------
   const ends = co => co.orient === 'H' ? [co.wIdx, co.eIdx] : [co.sIdx, co.nIdx];
-  function tryCorridor(ai, bi) {
+  function tryCorridor(ai, bi, width, shift) {
+    const CW = width || 64;       // (a window's gallery is wider than a corridor)
+    // shift: along the shared wall, off the middle — a window makes room for
+    // the door that is already there. Corridors never pass one.
+    const off = shift || 0;
     const ra = rooms[ai], rb = rooms[bi];
     const ba = roomBBox(ra), bb = roomBBox(rb);
     // horizontal corridor: rooms X-separated, Y-overlap ≥ CW + 96 margin
@@ -1322,7 +1361,8 @@ function _generateDungeonOnce(opts) {
       const yLow = Math.max(west.cy - wSpan, east.cy - eSpan) + 32;
       const yHigh = Math.min(west.cy + wSpan, east.cy + eSpan) - 32;
       if (yHigh - yLow >= CW) {
-        const cy = sn((yLow + yHigh) / 2);
+        const cy = sn((yLow + yHigh) / 2 + off);
+        if (off && (cy - CW / 2 < yLow - 0.5 || cy + CW / 2 > yHigh + 0.5)) return null;
         const co = {
           orient: 'H', wIdx: rooms.indexOf(west), eIdx: rooms.indexOf(east),
           minX: wbb.maxX, maxX: ebb.minX, minY: cy - CW / 2, maxY: cy + CW / 2,
@@ -1340,7 +1380,8 @@ function _generateDungeonOnce(opts) {
       const xLow = Math.max(south.cx - sSpan, north.cx - nSpan) + 32;
       const xHigh = Math.min(south.cx + sSpan, north.cx + nSpan) - 32;
       if (xHigh - xLow >= CW) {
-        const cx = sn((xLow + xHigh) / 2);
+        const cx = sn((xLow + xHigh) / 2 + off);
+        if (off && (cx - CW / 2 < xLow - 0.5 || cx + CW / 2 > xHigh + 0.5)) return null;
         const co = {
           orient: 'V', sIdx: rooms.indexOf(south), nIdx: rooms.indexOf(north),
           minX: cx - CW / 2, maxX: cx + CW / 2, minY: sbb.maxY, maxY: nbb.minY,
@@ -1836,6 +1877,26 @@ function _generateDungeonOnce(opts) {
         wall: pick(['STARTAN2', 'BROWN1', 'TEKWALL1', 'METAL1']),
         trim: 'FLOOR4_8', accent: pick(['CEIL5_2', 'FLOOR3_3', 'FLAT23']) };
     }
+    // Terraced Heights — a hillside under open sky. The sky plane is far up:
+    // the towers on the top terrace have to stand against it.
+    if (r.feature === 'terraces') {
+      r.hasSky = true;
+      r.ceilH = r.floorH + 704;
+      r.light = pick([192, 208]);
+      r.palette = { ...r.palette, ceil: 'F_SKY1',
+        floor: pick(['GRASS1', 'RROCK19', 'FLAT5_4', 'RROCK16']),
+        wall: pick(['STONE2', 'STONE3', 'BROWN1', 'TANROCK5']),
+        trim: pick(['FLAT5_4', 'FLOOR0_1', 'FLAT1']), accent: pick(['FLOOR1_6', 'FLAT5', 'CEIL5_2']) };
+    }
+    // Sunken Court — a tall hall; the light falls into the court.
+    if (r.feature === 'sunkencourt') {
+      r.ceilH = r.floorH + 176;
+      r.light = pick([128, 144]);
+      r.palette = { ...r.palette, ceil: pick(['CEIL3_3', 'CEIL5_1', 'CEIL3_5']),
+        floor: pick(['FLAT5_4', 'FLOOR0_1', 'FLAT1', 'FLOOR4_8']),
+        wall: pick(['STONE2', 'STONE3', 'BROWN1', 'GRAY7', 'METAL']),
+        trim: 'FLAT5_4', accent: pick(['FLOOR1_6', 'FLAT5', 'CEIL5_2', 'FLOOR3_3']) };
+    }
     // Moated Keep — open courtyard under sky, toxic moat round a bright keep.
     if (r.feature === 'keep') {
       r.hasSky = true;
@@ -1889,19 +1950,305 @@ function _generateDungeonOnce(opts) {
     r.special = 0; if (!(rand() < 0.15)) rand();
   });
 
-  // -------- 5. constrain heights for traversal --------
-  for (let iter = 0; iter < 12; iter++) {
-    let changed = false;
-    for (const co of corridors) {
-      const [ai, bi] = ends(co);
-      const delta = Math.abs(rooms[ai].floorH - rooms[bi].floorH);
-      if (delta > MAX_STEP) {
-        const low = rooms[ai].floorH < rooms[bi].floorH ? rooms[ai] : rooms[bi];
-        low.floorH = Math.max(rooms[ai].floorH, rooms[bi].floorH) - MAX_STEP;
-        changed = true;
+  // -------- 5. THE ELEVATION PLAN: how high each room's floor is --------
+  // Until V0.61 every room sat within 24 units of every other: a level was
+  // one flat sheet with furniture on it. Now each room has an elevation, and
+  // the corridor between two rooms becomes whatever the difference needs —
+  // a threshold step, a flight of stairs, or a lift.
+  //   PLATEAUS   rooms that share floor (overlapped) or a wall (touching) are
+  //              one plateau and move together.
+  //   WALK       from the start room outward, each corridor rolls: stay
+  //              level, or change by a step drawn from the relief's table.
+  //              A level has a TREND (climb, descend, or roll) so the changes
+  //              add up to a shape instead of cancelling out.
+  //   CAPACITY   a corridor can only carry the climb its length allows
+  //              (risers of 16, treads of 32, a landing inside each door);
+  //              loops are pulled in until every corridor can make its climb.
+  //   NEVER      a height that cannot be walked both ways. Stairs go both
+  //              ways by nature; a lift is called from below and ridden from
+  //              above.
+  // The plan draws from its own dice (erand) and moves no wall: the same
+  // seed has the same plan view at every relief.
+  const pinnedElev = rooms.some(r => r._elev != null);
+  const reliefName = RELIEFS[opts && opts.relief] ? opts.relief : (pinnedElev ? 'manual' : 'flat');
+  const RELIEF = RELIEFS[reliefName] || (pinnedElev ? RELIEF_MANUAL : null);
+  const heightStats = { relief: reliefName, stairs: 0, lifts: 0, steepStairs: 0, cliffs: 0, windows: 0, windowsDropped: 0, terraced: 0 };
+  const corLen = (co) => co.orient === 'H' ? co.maxX - co.minX : co.maxY - co.minY;
+  const STAIR_LAND = 32, STAIR_TREAD = 32, LIFT_LEN = 64;
+  // Risers for a climb of D. The first is 8: the low landing's ceiling is
+  // pinned at door height (72, so DOOR1 does not tile), and an 8 riser under
+  // it leaves 64 of headroom — a baron gets through. Then 16s, the classic
+  // step, then whatever is left.
+  const stairRisers = (D) => {
+    const out = [Math.min(8, D)];
+    let left = D - out[0];
+    while (left >= 16) { out.push(16); left -= 16; }
+    if (left > 0) out.push(left);
+    return out;
+  };
+  // The tallest flight a body of length Lb takes at full comfort.
+  const stairCapOf = (Lb) => {
+    const n = Math.floor((Lb - 2 * STAIR_LAND) / STAIR_TREAD) + 1;
+    return n >= 1 ? 8 + 16 * (n - 1) : 0;
+  };
+  // How a corridor body of length Lb gets between two floors D apart.
+  // Comfortable stairs first; a lift where the climb is too tall for the
+  // run; then tighter stairs. null = it cannot be done in this length.
+  const corridorClimb = (Lb, D, wantLift, liftOK) => {
+    if (D <= MAX_STEP) return { mode: 'flat' };
+    const risers = stairRisers(D), treads = risers.length - 1;
+    const stairs = (land, minTread) => {
+      const t = Math.floor((Lb - 2 * land) / treads / 8) * 8;
+      return t >= minTread ? { mode: 'stairs', risers, tread: Math.min(64, t), land, tight: minTread < STAIR_TREAD } : null;
+    };
+    const lift = (land) => (liftOK !== false && Lb >= LIFT_LEN + 2 * land ? { mode: 'lift', land } : null);
+    return (wantLift && D >= 64 && lift(32)) || stairs(32, 32) || (D >= 48 && lift(32)) ||
+      stairs(32, 24) || (D >= 48 && lift(16)) || stairs(16, 24) || stairs(16, 16) || null;
+  };
+  // A round room that ends up fused is redrawn on the 32 grid, which can
+  // move the wall a corridor ends on by up to half a cell.
+  const climbSlack = (co) => { const [a, b] = ends(co);
+    return (rooms[a].type !== 'square' ? 16 : 0) + (rooms[b].type !== 'square' ? 16 : 0); };
+  // THE LIFT BUDGET. Vanilla moves at most 30 platforms at once and quits
+  // with "P_AddActivePlat: no more plats!" on the 31st. A switch needs a
+  // player, but the line at the top of a corridor lift (WR 88) is one a
+  // MONSTER can cross as well, so a big steep level could in principle set
+  // every lift it has going together. MAX_LIFTS corridors may be lifts, the
+  // plan hands out MAX_PLAN_LIFTS of them (spread evenly through the level,
+  // not first come first served) and the rest are kept for corridors that
+  // turn up after the plan. 20 moving, and four players on the building
+  // lifts, cannot make 31.
+  const MAX_LIFTS = 20, MAX_PLAN_LIFTS = 16;
+  let liftPromised = 0;
+  const corridorCanClimb = (co) => {
+    if (!RELIEF) return true;
+    const [a, b] = ends(co);
+    const c = corridorClimb(corLen(co) - 2 * DOOR_THICK - climbSlack(co), Math.abs(rooms[a].floorH - rooms[b].floorH), false,
+      co._liftOK === true || (co._liftOK == null && liftPromised < MAX_LIFTS));
+    if (c && c.mode === 'lift' && co._liftOK !== true) { co._liftOK = true; liftPromised++; }
+    return !!c;
+  };
+  if (!RELIEF) {
+    for (let iter = 0; iter < 12; iter++) {
+      let changed = false;
+      for (const co of corridors) {
+        const [ai, bi] = ends(co);
+        const delta = Math.abs(rooms[ai].floorH - rooms[bi].floorH);
+        if (delta > MAX_STEP) {
+          const low = rooms[ai].floorH < rooms[bi].floorH ? rooms[ai] : rooms[bi];
+          low.floorH = Math.max(rooms[ai].floorH, rooms[bi].floorH) - MAX_STEP;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+  } else {
+    const N = rooms.length;
+    // Level zero is the room the player starts in.
+    const p1e = ((opts && opts.userThings) || []).find(t => t.type === 1);
+    let startRoom = 0;
+    if (p1e) for (let i = N - 1; i >= 0; i--) {
+      if (pointInPolygon(p1e.x, p1e.y, roomPoly(rooms[i]))) { startRoom = i; break; }
+    }
+    // PLATEAUS
+    const pl = rooms.map((_, i) => i);
+    const pf = (i) => { while (pl[i] !== i) { pl[i] = pl[pl[i]]; i = pl[i]; } return i; };
+    const boxes = rooms.map(r => roomBBox(r));
+    const beside = rooms.map(() => []);      // rooms that overlap or touch this one
+    for (let i = 0; i < N; i++) for (let j = i + 1; j < N; j++) {
+      if (bboxOverlap(boxes[i], boxes[j], 1)) {
+        const x = pf(i), y = pf(j); if (x !== y) pl[x] = y;
+        beside[i].push(j); beside[j].push(i);
       }
     }
-    if (!changed) break;
+    // TERRACES. The rooms of a plateau need not share one floor: they step.
+    // Walk the plateau outward from a root; every ring of rooms sits one
+    // terrace step above or below the ring before it (mostly one way, so a
+    // complex reads as a hillside or a bowl, with the odd level stretch).
+    // Two rooms that overlap or touch are at most one ring apart, so the
+    // seam between them is never more than one step: no stairs to build,
+    // nothing a player or a monster cannot walk both ways.
+    const terr = rooms.map(() => 0);
+    if (RELIEF.terrace) {
+      const T = RELIEF.terrace, seenT = new Set();
+      const rootsT = [startRoom]; for (let i = 0; i < N; i++) if (i !== startRoom) rootsT.push(i);
+      for (const root of rootsT) {
+        if (seenT.has(root)) continue;
+        seenT.add(root);
+        if (!beside[root].length) continue;
+        const dir = erand() < 0.5 ? 1 : -1, levels = [0];
+        const q = [[root, 0]];
+        while (q.length) {
+          const [u, d] = q.shift();
+          while (levels.length <= d) { const x = erand(), run = RELIEF.run || 0.68; levels.push(levels[levels.length - 1] + (x < run ? dir * T : x < run + (1 - run) * 0.6 ? 0 : -dir * T)); }
+          terr[u] = levels[d];
+          if (levels[d]) heightStats.terraced++;
+          for (const v of beside[u]) if (!seenT.has(v)) { seenT.add(v); q.push([v, d + 1]); }
+        }
+      }
+    }
+    // The old 0/8/16/24 jitter goes: every step in the level now comes from
+    // the plan. A custom room keeps the floor its designer gave it.
+    rooms.forEach((r) => {
+      const gap = r.ceilH - r.floorH;
+      const base = (r._customSpec && typeof r._customSpec.floorH === 'number') ? r.floorH : 0;
+      r.floorH = base; r.ceilH = base + gap;
+    });
+    rooms.forEach((r, i) => { r.floorH += terr[i]; r.ceilH += terr[i]; });
+    const baseFloor = rooms.map(r => r.floorH);
+    const pin = new Map();
+    rooms.forEach((r, i) => { if (r._elev != null && !pin.has(pf(i))) pin.set(pf(i), r._elev); });
+    const adj = new Map(), edgeList = [];
+    const link = (k, e) => { const a = adj.get(k); if (a) a.push(e); else adj.set(k, [e]); };
+    for (const co of corridors) {
+      const [a, b] = ends(co);
+      const u = pf(a), v = pf(b);
+      if (u === v) continue;
+      const Lb = corLen(co) - 2 * DOOR_THICK - climbSlack(co);
+      const stair = Math.max(MAX_STEP, Math.min(RELIEF.stairMax, stairCapOf(Lb)));
+      const lift = (RELIEF.liftMax && Lb >= LIFT_LEN + 2 * STAIR_LAND) ? RELIEF.liftMax : 0;
+      const e = { u, v, co, stair, lift, cap: Math.max(stair, lift) };
+      edgeList.push(e); link(u, e); link(v, e);
+    }
+    // (the corridors that keep the right to be a lift are then that much
+    // likelier to use it, so a big level still has its dozen)
+    const liftable = edgeList.filter(e => e.lift > 0);
+    if (liftable.length > MAX_PLAN_LIFTS) {
+      const p = Math.min(0.9, RELIEF.lift * liftable.length / MAX_PLAN_LIFTS);
+      liftable.forEach((e, k) => {
+        const keep = Math.floor((k + 1) * MAX_PLAN_LIFTS / liftable.length) > Math.floor(k * MAX_PLAN_LIFTS / liftable.length);
+        if (keep) e.liftP = p; else { e.lift = 0; e.cap = e.stair; }
+      });
+    }
+    for (const e of edgeList) e.co._liftOK = e.lift > 0;
+    liftPromised = Math.min(liftable.length, MAX_PLAN_LIFTS);
+    const stepTotal = RELIEF.steps.reduce((t, x) => t + x[1], 0);
+    const pickStep = () => {
+      let x = erand() * stepTotal;
+      for (const [v, w] of RELIEF.steps) { x -= w; if (x < 0) return v; }
+      return RELIEF.steps[RELIEF.steps.length - 1][0];
+    };
+    const tr = erand();
+    const trend = tr < 0.36 ? 1 : tr < 0.62 ? -1 : 0;     // climb / descend / roll
+    const elev = new Map(), depth = new Map(), dirOf = new Map();
+    const roots = [pf(startRoom)];
+    for (let i = 0; i < N; i++) if (!roots.includes(pf(i))) roots.push(pf(i));
+    for (const st of roots) {
+      if (elev.has(st)) continue;
+      elev.set(st, pin.has(st) ? pin.get(st) : 0); depth.set(st, 0); dirOf.set(st, erand() < 0.5 ? 1 : -1);
+      const q = [st];
+      while (q.length) {
+        const u = q.shift();
+        for (const e of adj.get(u) || []) {
+          const v = e.u === u ? e.v : e.u;
+          if (elev.has(v)) continue;
+          let sign = dirOf.get(u), d = 0;
+          if (pin.has(v)) elev.set(v, pin.get(v));
+          else {
+            if (erand() < RELIEF.change) {
+              sign = trend ? (erand() < 0.8 ? trend : -trend) : (erand() < 0.65 ? sign : -sign);
+              const byLift = e.lift > 0 && erand() < (e.liftP || RELIEF.lift);
+              let m = pickStep();
+              if (byLift) { m = 64 + 32 * Math.floor(erand() * ((e.lift - 64) / 32 + 1)); e.co._wantLift = true; }
+              m = Math.min(m, Math.floor((byLift ? e.lift : e.stair) / 16) * 16);
+              d = sign * m;
+            }
+            // With no relief asked for, only the pinned rooms move: a room
+            // left on AUTO stays at zero. (Inheriting the neighbour's floor
+            // here raised everything downstream of a pin along with it, and
+            // a pin on the start room raised the whole level and showed
+            // nothing at all.)
+            elev.set(v, RELIEF === RELIEF_MANUAL ? 0 : elev.get(u) + d);
+          }
+          depth.set(v, depth.get(u) + 1); dirOf.set(v, sign); q.push(v);
+        }
+      }
+    }
+    // LOOPS. A corridor that closes a loop joins two plateaus the walk set
+    // independently. Pull the deeper one toward the other until every
+    // corridor can make its climb; if that will not settle, flatten the
+    // plan by halves — zero always works.
+    const floorOf = (i) => baseFloor[i] + elev.get(pf(i));
+    const over = (e) => { const [a, b] = ends(e.co); return Math.abs(floorOf(a) - floorOf(b)) - e.cap; };
+    for (let it = 0; it < 48; it++) {
+      let moved = false;
+      for (const e of edgeList) {
+        const ex = over(e);
+        if (ex <= 0) continue;
+        const [a, b] = ends(e.co);
+        const pa = pf(a), pb = pf(b);
+        let mv = depth.get(pa) >= depth.get(pb) ? pa : pb;
+        if (pin.has(mv) && !pin.has(mv === pa ? pb : pa)) mv = mv === pa ? pb : pa;
+        const me = mv === pa ? a : b, other = mv === pa ? b : a;
+        const stepBy = Math.ceil(ex / 16) * 16;
+        elev.set(mv, elev.get(mv) + (floorOf(me) > floorOf(other) ? -stepBy : stepBy));
+        moved = true;
+      }
+      if (!moved) break;
+    }
+    for (let g = 0; g < 12 && edgeList.some(e => over(e) > 0); g++) {
+      for (const [k, v] of elev) elev.set(k, Math.trunc(v / 32) * 16);
+    }
+    // Keep the whole level inside what a WAD's heights and the sky can carry.
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < N; i++) { const f = floorOf(i); if (f < lo) lo = f; if (f > hi) hi = f; }
+    for (let g = 0; g < 6 && hi - lo > ELEV_MAX - ELEV_MIN; g++) {
+      for (const [k, v] of elev) elev.set(k, Math.trunc(v / 32) * 16);
+      lo = Infinity; hi = -Infinity;
+      for (let i = 0; i < N; i++) { const f = floorOf(i); if (f < lo) lo = f; if (f > hi) hi = f; }
+    }
+    rooms.forEach((r, i) => { const e = elev.get(pf(i)); r.floorH += e; r.ceilH += e; r._plateau = pf(i); });
+    // A floor the designer set by hand is that floor, whatever it is fused to.
+    rooms.forEach((r) => { if (r._elev != null) { const gap = r.ceilH - r.floorH; r.floorH = r._elev; r.ceilH = r._elev + gap; } });
+    // Last word (a designer's own floors can still be further apart than a
+    // short corridor will carry): bring the low side up, as the flat build
+    // always has.
+    for (let iter = 0; iter < 12; iter++) {
+      let changed = false;
+      for (const e of edgeList) {
+        const [ai, bi] = ends(e.co);
+        const delta = Math.abs(rooms[ai].floorH - rooms[bi].floorH);
+        if (delta > e.cap) {
+          const low = rooms[ai].floorH < rooms[bi].floorH ? rooms[ai] : rooms[bi];
+          const up = delta - e.cap;
+          low.floorH += up; low.ceilH += up;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+  }
+
+  // -------- 5a. WINDOWS: who looks at whom (V0.61) --------
+  // A window joins two rooms the way a corridor does, except that nothing
+  // walks through it. The HIGHER room gets a gallery — its own floor carried
+  // out across the gap, 128 wide — and where the gallery meets the other
+  // room's wall there is an opening with a sill: you stand in the gallery
+  // and look down into the room below. (Level floors: the smaller room looks
+  // into the larger.) The room being looked into needs a ceiling above the
+  // opening; a low room has its roof raised for it, within reason.
+  // Decided here because it can raise a ceiling; checked again once every
+  // corridor and alcove exists.
+  const WIN_W = 128, WIN_SLOT = 32, WIN_SILL = 32;
+  const windowLinks = [];
+  for (const req of (opts && opts.windows) || []) {
+    if (!rooms[req.a] || !rooms[req.b] || req.a === req.b) continue;
+    const w = tryCorridor(req.a, req.b, WIN_W);
+    if (!w || corLen(w) < 128 || windowLinks.some(o => (o.a === req.a && o.b === req.b) || (o.a === req.b && o.b === req.a))) { heightStats.windowsDropped++; continue; }
+    w.a = req.a; w.b = req.b;
+    const [e0, e1] = ends(w);
+    const area = (r) => { const b = roomBBox(r); return (b.maxX - b.minX) * (b.maxY - b.minY); };
+    let U = e0, V = e1;
+    if (rooms[e1].floorH > rooms[e0].floorH ||
+        (rooms[e1].floorH === rooms[e0].floorH && area(rooms[e1]) < area(rooms[e0]))) { U = e1; V = e0; }
+    const ru = rooms[U], rv = rooms[V];
+    const wantCeil = ru.floorH + WIN_SILL + 64 + 8;       // a 64 opening and a lintel over it
+    if (rv.ceilH < wantCeil) {
+      if (wantCeil + 8 - rv.floorH > 320) { heightStats.windowsDropped++; continue; }
+      rv.ceilH = wantCeil + 8;
+    }
+    w.isWindow = true; w.U = U; w.V = V;
+    windowLinks.push(w);
   }
 
   // -------- 5b. detect overlapping (fused) rooms --------
@@ -1947,13 +2294,17 @@ function _generateDungeonOnce(opts) {
       // Equalize FLOOR only — so the player walks between fused rooms with
       // no step. Preserve each room's own height (so kept island features
       // still fit under the ceiling) but flatten to a common floor.
+      // (V0.61: when the elevation plan has terraced the group, or the
+      // designer pinned a floor in it, the floors are already what they
+      // should be. Each room keeps its own.)
+      const ownFloors = RELIEF && (RELIEF.terrace > 0 || [...g].some(idx => rooms[idx]._elev != null));
       let fh = -Infinity;
       for (const idx of g) fh = Math.max(fh, rooms[idx].floorH);
       for (const idx of g) {
         const rm = rooms[idx];
         const gap = rm.ceilH - rm.floorH;
-        rm.floorH = fh;
-        rm.ceilH = fh + Math.max(128, gap);
+        if (!ownFloors) rm.floorH = fh;
+        rm.ceilH = rm.floorH + Math.max(128, gap);
         rm.trimLayers = 0;  // concentric rings don't fit a fused shape
         // What survives: see fusedFeatureFate(). Only LATER rooms of the
         // group take cells from this one.
@@ -2124,7 +2475,7 @@ function _generateDungeonOnce(opts) {
                  : r.type === 'hexagon' ? r.r * 2 * 0.866
                  : Math.min(r.w, r.h);
     const maxTrim = Math.max(0, Math.floor((minDim - 128) / (2 * TRIM_W)));
-    const flatYard = r.feature === 'courtyard' || r.feature === 'plaza' || r.feature === 'ziggurat' || r.feature === 'lift' || r.feature === 'depot' || r.feature === 'canal' || r.feature === 'bunker' || r.feature === 'cityblock' || r.feature === 'custom' || r.feature === 'catacombs' || r.feature === 'library' || r.feature === 'chasm' || r.feature === 'amphitheater' || r.feature === 'crossfire' || r.feature === 'keep';
+    const flatYard = r.feature === 'courtyard' || r.feature === 'plaza' || r.feature === 'ziggurat' || r.feature === 'lift' || r.feature === 'depot' || r.feature === 'canal' || r.feature === 'bunker' || r.feature === 'cityblock' || r.feature === 'custom' || r.feature === 'catacombs' || r.feature === 'library' || r.feature === 'chasm' || r.feature === 'amphitheater' || r.feature === 'crossfire' || r.feature === 'keep' || r.feature === 'terraces' || r.feature === 'sunkencourt';
     if (!r._fused && !flatYard) r.trimLayers = Math.min(1 + Math.floor(rand() * 3), maxTrim);
     else if (flatYard) r.trimLayers = 0;
     // Terrain rooms pack many tightly-spaced rings for the rolling-hills look.
@@ -2828,6 +3179,91 @@ function _generateDungeonOnce(opts) {
           floorTex: r.palette.accent, ceilTex: r.palette.ceil,
           light: Math.min(255, r.light + 48), special: 0 }) });
     }
+    // ---- TERRACED HEIGHTS (V0.61) ---------------------------------------
+    // A hillside in a walled yard: three broad terraces, each 48 above the
+    // last, with the stairs of each level set ACROSS from the stairs of the
+    // one below, so the way up is a switchback walked in full view of
+    // whoever holds the top. Two towers stand on the top terrace — the
+    // landmark you can see from anywhere in the yard, and the only cover up
+    // there. The back and sides of the hill are sheer.
+    //
+    // Nested rectangles again. Terrace k is everything from its front edge
+    // to the back of the hill, so each contains the next and they share the
+    // back and side edges. A stair is cut INTO the terrace it climbs to:
+    // steps that telescope from that terrace's front edge, every one of them
+    // sharing the notch's far end and sides — the escape stair, turned up.
+    if (r.feature === 'terraces' && minDim >= 896) {
+      const sn = v => Math.round(v / 32) * 32;
+      const longX = (r.w || 0) >= (r.h || 0);
+      const dir = rand() < 0.5 ? 1 : -1;                 // which end is the top
+      const YARD = 128;                                  // level ground all the way round
+      const U = sn((longX ? r.w : r.h) - 2 * YARD), Vh = sn((longX ? r.h : r.w) / 2 - YARD);
+      // u: 0 at the foot of the hill .. U at its back; v: across, -Vh .. Vh
+      const rect = (u0, u1, v0, v1) => {
+        const uc = (u0 + u1) / 2 - U / 2, vc = (v0 + v1) / 2, hu = (u1 - u0) / 2, hv = (v1 - v0) / 2;
+        return longX ? { cx: sn(r.cx) + dir * uc, cy: sn(r.cy) + vc, hw: hu, hh: hv }
+                     : { cx: sn(r.cx) + vc, cy: sn(r.cy) + dir * uc, hw: hv, hh: hu };
+      };
+      const TIERS = 3, RISE = 48, TREAD = 64, STEPS = 2;   // 3 risers of 16 a level
+      const D = Math.floor(U / TIERS / 64) * 64;           // depth of a terrace
+      const lip = pick(['STONE2', 'STONE3', 'BROWN1', 'GSTONE1']);
+      const sideV = Math.floor((Vh - 128) / 64) * 64;      // where the side stairs go
+      for (let k = 1; k <= TIERS; k++) {
+        const u0 = (k - 1) * D, top = k === TIERS;
+        const h = r.floorH + k * RISE;
+        r.terrains.push({ ...rect(u0, U, -Vh, Vh), kind: 'terrace', riserTex: lip,
+          secId: allocSec({ floorH: h, ceilH: r.ceilH,
+            floorTex: top ? r.palette.accent : (k % 2 ? r.palette.trim : r.palette.floor),
+            ceilTex: r.palette.ceil, light: r.light, special: 0 }) });
+        // odd levels: a stair out toward each side; even levels: one wide
+        // stair in the middle
+        const stairs = (k % 2) ? [[-sideV, 64], [sideV, 64]] : [[0, 96]];
+        for (const [vc, hwS] of stairs) {
+          for (let j = 1; j <= STEPS; j++) {
+            r.terrains.push({ ...rect(u0 + (j - 1) * TREAD, u0 + STEPS * TREAD, vc - hwS, vc + hwS), kind: 'step',
+              secId: allocSec({ floorH: h - RISE + j * 16, ceilH: r.ceilH,
+                floorTex: 'STEP2', ceilTex: r.palette.ceil, light: r.light, special: 0 }) });
+          }
+        }
+      }
+      // The towers: a base and a setback upper stage, both far above
+      // anything a player stands on, open to the sky like the roofs of the
+      // city block. Clear of the stairs that arrive on the top terrace.
+      const topU = (TIERS - 1) * D, towU = sn(topU + STEPS * TREAD + (U - topU - STEPS * TREAD) / 2);
+      const towV = Math.floor((Vh * 0.5) / 32) * 32;
+      const towerTex = pick(['BROWN1', 'STONE2', 'GRAY7', 'METAL', 'TANROCK5']);
+      const topH = r.floorH + TIERS * RISE;
+      if (U - topU - STEPS * TREAD >= 256 && towV >= 160) {
+        for (const sv of [-1, 1]) {
+          const vc = sv * towV;
+          r.terrains.push({ ...rect(towU - 96, towU + 96, vc - 96, vc + 96), kind: 'tower', riserTex: towerTex,
+            secId: allocSec({ floorH: topH + 288, ceilH: r.ceilH, floorTex: 'CEIL5_1', ceilTex: r.palette.ceil,
+              light: r.light, special: 0 }) });
+          r.terrains.push({ ...rect(towU - 64, towU + 64, vc - 64, vc + 64), kind: 'tower', riserTex: towerTex,
+            secId: allocSec({ floorH: topH + 448, ceilH: r.ceilH, floorTex: 'CEIL5_1', ceilTex: r.palette.ceil,
+              light: r.light, special: 0 }) });
+        }
+      }
+    }
+    // ---- SUNKEN COURT (V0.61) -------------------------------------------
+    // The room's floor is a gallery; most of the room is a court 96 below
+    // it. You come in on the gallery and look down on whatever is in the
+    // court, or you are in the court and everything on the gallery is
+    // looking down on you. Two broad stairs, on opposite sides, so there is
+    // always a way up that is not the one being watched.
+    if (r.feature === 'sunkencourt' && minDim >= 768) {
+      const sn = v => Math.round(v / 32) * 32;
+      const GAL = 160;                                     // the gallery's width
+      const hw = sn((r.w || minDim) / 2 - GAL), hh = sn((r.h || minDim) / 2 - GAL);
+      const alongX = hw >= hh;
+      r.terrains.push({ cx: sn(r.cx), cy: sn(r.cy), hw, hh, kind: 'pit',
+        // stairs on the two SHORT ends (they run down the long axis)
+        stairSides: alongX ? ['W', 'E'] : ['S', 'N'], stairHalf: 64,
+        riserTex: pick(['STONE2', 'BROWN1', 'METAL', 'GRAY7']),
+        secId: allocSec({ floorH: r.floorH - 96, ceilH: r.ceilH,
+          floorTex: r.palette.accent, ceilTex: pick(['TLITE6_5', 'TLITE6_6', 'CEIL1_2']),
+          light: Math.min(255, r.light + 48), special: 0 }) });
+    }
     if (r.feature === 'plaza' && minDim >= 640) {
       const sn = v => Math.round(v / 32) * 32;
       const bHalf = sn(minDim * 0.15);
@@ -2895,7 +3331,7 @@ function _generateDungeonOnce(opts) {
     // edge lying on the parent's boundary borders whatever is OUTSIDE the
     // parent. A pit too small to take a staircase is made shallow instead.
     {
-      const MAX_CLIMB = 24, RISE = 16, TREAD = 32, STAIR_HALF = 32;
+      const MAX_CLIMB = 24, RISE = 16, TREAD = 32;
       const secOfId = (id) => sectors[+id.slice(1)];
       const contains = (o, t) =>
         (t.cx - t.hw) >= (o.cx - o.hw) && (t.cx + t.hw) <= (o.cx + o.hw) &&
@@ -2918,13 +3354,20 @@ function _generateDungeonOnce(opts) {
         const dx = t.cx - r.cx, dy = t.cy - r.cy;
         const first = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'W' : 'E')
           : (dy > 0 ? 'S' : dy < 0 ? 'N' : 'S');
-        const order = [first, ...['S', 'N', 'W', 'E'].filter(k => k !== first)];
+        // A pit that is a PLACE (the sunken court) asks for its stairs:
+        // which sides, how wide. Every side asked for that fits gets one.
+        const asked = Array.isArray(t.stairSides) && t.stairSides.length ? t.stairSides : null;
+        const STAIR_HALF = t.stairHalf || 32;
+        const order = asked ? [...asked, ...['S', 'N', 'W', 'E'].filter(k => !asked.includes(k))]
+          : [first, ...['S', 'N', 'W', 'E'].filter(k => k !== first)];
         const kids = base.filter(o => o !== t && contains(t, o));
-        let built = false;
+        let built = false, builtN = 0;
         for (const side of order) {
+          if (built && !(asked && asked.includes(side))) break;
           const horiz = side === 'N' || side === 'S';   // stair runs along x
           const across = horiz ? t.hh : t.hw, along = horiz ? t.hw : t.hh;
-          if (across * 2 < n * TREAD + 32 || along < STAIR_HALF) continue;
+          // (two stairs facing each other must leave floor between them)
+          if (across * 2 < n * TREAD * (asked ? 2 : 1) + 32 + (asked ? 96 : 0) || along < STAIR_HALF) continue;
           // Stair centre along the edge, snapped so the steps stay on the
           // 32 grid (the fused rasterizer samples cell centres).
           const mid = Math.round((horiz ? t.cx : t.cy) / 32) * 32;
@@ -2949,8 +3392,8 @@ function _generateDungeonOnce(opts) {
             secId: allocSec({ floorH: pit.floorH + (i + 1) * RISE, ceilH: pit.ceilH,
               floorTex: r.palette.trim || 'FLOOR4_8', ceilTex: pit.ceilTex,
               light: Math.min(255, pit.light + 16), special: 0 }) }));
-          built = true;
-          break;
+          built = true; builtN++;
+          if (!asked) break;
         }
         // No room for stairs anywhere: bring the floor up until it is climbable.
         if (!built) pit.floorH = rimH - MAX_CLIMB;
@@ -3589,7 +4032,7 @@ function _generateDungeonOnce(opts) {
       let linked = false;
       for (const c of cross) {
         const co = tryCorridor(c.i, c.j);
-        if (co && corridorFree(co)) {
+        if (co && corridorFree(co) && corridorCanClimb(co)) {
           const [a, b] = ends(co);
           const dup = corridors.some(t => {
             const [ta, tb] = ends(t);
@@ -3619,7 +4062,7 @@ function _generateDungeonOnce(opts) {
         for (const c of cross) {
           const ra = rooms[c.i], rb = rooms[c.j];
           const co = tryCorridorRelaxed(c.i, c.j);
-          if (co && corridorFree(co)) {
+          if (co && corridorFree(co) && corridorCanClimb(co)) {
             const [a, b] = ends(co);
             const dup = corridors.some(t => {
               const [ta, tb] = ends(t);
@@ -3661,7 +4104,35 @@ function _generateDungeonOnce(opts) {
       }
       return best;
     };
-    for (const co of corridors) {
+    // WINDOWS, second look: the guarantee may have run a corridor where a
+    // window was going, and a room may have pushed an alcove into the gap.
+    // Corridors and other rooms' alcoves win; an alcove on the window's own
+    // wall gives way to it (that wall is walked once, for one or the other).
+    // So the window is PLACED here: the middle of the shared wall if that is
+    // free, else stepped along it either way until it is.
+    const WIN_SHIFTS = [0, 128, -128, 96, -96, 160, -160, 192, -192, 224, -224, 256, -256, 320, -320, 384, -384];
+    const placedW = [];
+    for (const w of windowLinks) {
+      const sideAt = (ri) => w.orient === 'H' ? (w.wIdx === ri ? 'E' : 'W') : (w.sIdx === ri ? 'N' : 'S');
+      const own = (o, a) => (o === rooms[w.U] && a.side === sideAt(w.U)) || (o === rooms[w.V] && a.side === sideAt(w.V));
+      let spot = null;
+      for (const sh of WIN_SHIFTS) {
+        const c = tryCorridor(w.a, w.b, WIN_W, sh);
+        if (!c || c.orient !== w.orient || corLen(c) < 128) continue;
+        if (corridors.some(t => bboxOverlap(t, c, 16)) || placedW.some(t => bboxOverlap(t, c, 16))) continue;
+        if (rooms.some(o => (o.alcoves || []).some(a => a.bb && !own(o, a) && bboxOverlap(a.bb, c, 16)))) continue;
+        spot = c; break;
+      }
+      if (!spot) { heightStats.windowsDropped++; continue; }
+      w.minX = spot.minX; w.maxX = spot.maxX; w.minY = spot.minY; w.maxY = spot.maxY;
+      for (const ri of [w.U, w.V]) {
+        const r = rooms[ri];
+        if (r.alcoves && r.alcoves.length) r.alcoves = r.alcoves.filter(a => a.side !== sideAt(ri));
+      }
+      placedW.push(w);
+    }
+    windowLinks.length = 0; for (const w of placedW) windowLinks.push(w);
+    for (const co of corridors.concat(windowLinks)) {
       const isH = co.orient === 'H';
       const ends = isH ? [[co.wIdx, 'E', 'minX'], [co.eIdx, 'W', 'maxX']] : [[co.sIdx, 'N', 'minY'], [co.nIdx, 'S', 'maxY']];
       for (const [ri, side, key] of ends) {
@@ -3700,6 +4171,36 @@ function _generateDungeonOnce(opts) {
       hostId: padB.hostId, padSecId: padB.padSecId, ownTag: tagB, destTag: tagA });
   }
 
+  // WINDOWS: two sectors each. The GALLERY is the higher room's floor run
+  // out to the other room's wall; the SLOT is the last 32 of it, the hole in
+  // that wall: floor at the sill, ceiling at the lintel. Sill 32 above the
+  // gallery (an eye at 41 sees over it, nothing steps onto it), and both of
+  // the slot's faces block monsters, so shots cross and bodies do not.
+  for (let k = windowLinks.length - 1; k >= 0; k--) {
+    const w = windowLinks[k];
+    const ru = rooms[w.U], rv = rooms[w.V];
+    const fU = ru.floorH;
+    const bayCeil = Math.min(fU + 104, ru.ceilH);
+    const sill = fU + WIN_SILL;
+    const top = Math.min(bayCeil - 8, rv.ceilH - 8, sill + 72);
+    if (top - sill < 48 || rv.floorH > fU || corLen(w) < 96) { windowLinks.splice(k, 1); heightStats.windowsDropped++; continue; }
+    const roof = (p) => (p.ceil === 'F_SKY1' ? 'CEIL3_5' : p.ceil);
+    w.baySec = allocSec({ floorH: fU, ceilH: bayCeil, floorTex: ru.palette.floor, ceilTex: roof(ru.palette),
+      light: Math.max(LIGHT_FLOOR, ru.light - 16), special: 0 });
+    w.slotSec = allocSec({ floorH: sill, ceilH: top, floorTex: 'FLAT20', ceilTex: 'FLAT20',
+      light: Math.max(ru.light, rv.light), special: 0 });
+    w.sill = sill; w.top = top;
+    // the opening in each room's wall (front = the room)
+    w.propsU = { flags: 16 };
+    // (flag 2 = block monsters: nothing flies through. NOT flag 1: the sill
+    // already keeps a player out, and an impassable two-sided line is what
+    // the editor's walk check reports as a broken wall.)
+    w.propsV = { flags: 2 | 8 | 16, frontSide: { lower: rv.palette.wall, upper: rv.palette.wall } };
+  }
+  heightStats.windows = windowLinks.length;
+  // Everything that opens a room's wall: corridors, and windows at both ends.
+  const wallOpeners = windowLinks.length ? corridors.concat(windowLinks) : corridors;
+
   // Corridors: floor = max of two rooms' floors, ceiling = floor + 96 (canon).
   // Light 32 below the brighter neighbour for that "darker corridor → bright
   // room" contrast (Romero's doorway-light-delta rule).
@@ -3717,6 +4218,69 @@ function _generateDungeonOnce(opts) {
     const corDepth = Math.max(lightDepth[ai] || 0, lightDepth[bi] || 0);
     const faulty = ai !== lightStart && bi !== lightStart && lrand() < (0.06 + 0.24 * corDepth) * MOOD_FX;
     const doorLight = Math.max(64, corLight - (faulty ? 48 : 16));
+    // THE CLIMB (V0.61). Rooms more than a step apart: the corridor carries
+    // the difference. Each door then stands at its OWN room's floor, and the
+    // body between them is a run of pieces from the low end to the high end
+    // — landing, treads, landing; or landing, lift, landing.
+    let fhA = fh, fhB = fh;
+    const Lbody = corLen(co) - 2 * DOOR_THICK;
+    const rise = Math.abs(ra.floorH - rb.floorH);
+    let climb = RELIEF ? corridorClimb(Lbody, rise, co._wantLift,
+      co._liftOK === true || (co._liftOK == null && liftPromised < MAX_LIFTS)) : null;
+    if (climb && climb.mode === 'lift' && co._liftOK !== true) { co._liftOK = true; liftPromised++; }
+    if (RELIEF && !climb) {
+      // Should not happen (the plan and the guarantee both check): the run
+      // is too short for the climb. Steepest stairs a player can still walk,
+      // and if even that will not fit, say so rather than build a wall.
+      const n = Math.ceil(rise / MAX_STEP);
+      const t = n > 1 ? Math.floor((Lbody - 16) / (n - 1) / 8) * 8 : 0;
+      if (n > 1 && t >= 8) {
+        const risers = []; let left = rise;
+        for (let k = 0; k < n; k++) { const r = Math.min(MAX_STEP, left); risers.push(r); left -= r; }
+        climb = { mode: 'stairs', risers, tread: t, land: 8, tight: true, steep: true };
+      } else { climb = { mode: 'flat' }; heightStats.cliffs++; }
+    }
+    if (climb && climb.mode !== 'flat') {
+      fhA = ra.floorH; fhB = rb.floorH;
+      const lo = Math.min(fhA, fhB), hi = Math.max(fhA, fhB);
+      const piece = (floorH, ceilH, extra) => allocSec({ floorH, ceilH, floorTex: 'FLOOR4_8', ceilTex: 'CEIL3_5',
+        light: corLight, special: faulty ? 1 : 0, ...extra });
+      const pieces = [];                       // from the LOW end
+      if (climb.mode === 'stairs') {
+        const n = climb.risers.length, spare = Lbody - (n - 1) * climb.tread;
+        const landLo = Math.max(climb.land, Math.floor(spare / 2 / 8) * 8);
+        // Landings keep the door's 72; treads get 88 so anything that fits
+        // the corridor fits the stairs (72 of opening between treads).
+        pieces.push({ len: landLo, sec: piece(lo, lo + 72), kind: 'landing' });
+        let h = lo;
+        for (let i = 0; i < n - 1; i++) {
+          h += climb.risers[i];
+          // (a failing light blinks on the bottom landing only: every
+          // tread on its own timer is a strobe, not a mood)
+          pieces.push({ len: climb.tread, sec: piece(h, Math.max(h + 72, Math.min(h + 88, hi + 72)), { floorTex: 'STEP2', special: 0 }), kind: 'tread' });
+        }
+        pieces.push({ len: spare - landLo, sec: piece(hi, hi + 72, { special: 0 }), kind: 'landing' });
+        heightStats.stairs++; if (climb.steep) heightStats.steepStairs++;
+      } else {
+        // A LIFT. It rests at the top. From below you press its face (SR 62)
+        // and it comes down for you; from above you walk onto it (WR 88) and
+        // it takes you down. It goes to the lowest floor beside it, which is
+        // the low landing, waits three seconds, and returns.
+        const tag = tagCounter++;
+        const spare = Lbody - LIFT_LEN;
+        const landLo = Math.max(climb.land, Math.floor(spare / 2 / 8) * 8);
+        pieces.push({ len: landLo, sec: piece(lo, lo + 72), kind: 'landing' });
+        pieces.push({ len: LIFT_LEN, sec: piece(hi, hi + 72, { floorTex: 'STEP1', special: 0, tag,
+          light: Math.min(255, corLight + 32) }), kind: 'lift', tag });
+        pieces.push({ len: spare - landLo, sec: piece(hi, hi + 72, { special: 0 }), kind: 'landing' });
+        heightStats.lifts++;
+      }
+      if (fhA > fhB) pieces.reverse();         // stored from the A end to the B end
+      co.pieces = pieces;
+      co.bodySet = new Set(pieces.map(p => p.sec));
+      co.mainBodyId = pieces[0].sec;
+      co.climb = climb.mode;
+    } else {
     // Main corridor body — 72 tall so the DOOR1 panel image (64×72) fits
     // exactly with no vertical tiling and no UPPER_UNPEGGED slide.
     co.mainBodyId = allocSec({
@@ -3724,16 +4288,17 @@ function _generateDungeonOnce(opts) {
       floorTex: 'FLOOR4_8', ceilTex: 'CEIL3_5',
       light: corLight, special: faulty ? 1 : 0,
     });
+    }
     // Two door body sectors, one at each end, 16 units thick. Closed state:
     // ceil = floor. Player triggers DR-1 on the corridor-side face; door
     // body's ceiling rises and the player can pass through to the room.
     co.doorAId = allocSec({
-      floorH: fh, ceilH: fh,
+      floorH: fhA, ceilH: fhA,
       floorTex: ra.palette.floor, ceilTex: 'CEIL3_5',
       light: doorLight, special: 0,
     });
     co.doorBId = allocSec({
-      floorH: fh, ceilH: fh,
+      floorH: fhB, ceilH: fhB,
       floorTex: rb.palette.floor, ceilTex: 'CEIL3_5',
       light: doorLight, special: 0,
     });
@@ -3757,13 +4322,13 @@ function _generateDungeonOnce(opts) {
     // 8, glow): the thing you cannot open yet is the thing you notice.
     const lintelLight = (r) => co.key ? 255 : Math.min(255, r.light + 32);
     co.headerAId = allocSec({
-      floorH: ra.floorH, ceilH: fh + 72,
+      floorH: ra.floorH, ceilH: fhA + 72,
       floorTex: ra.palette.floor,
       ceilTex: lintelCeil(ra.palette),
       light: lintelLight(ra), special: co.key ? 8 : 0,
     });
     co.headerBId = allocSec({
-      floorH: rb.floorH, ceilH: fh + 72,
+      floorH: rb.floorH, ceilH: fhB + 72,
       floorTex: rb.palette.floor,
       ceilTex: lintelCeil(rb.palette),
       light: lintelLight(rb), special: co.key ? 8 : 0,
@@ -3847,7 +4412,7 @@ function _generateDungeonOnce(opts) {
     // axis matches the edge's orientation, and whose attached cardinal side
     // matches the edge's position.
     const atts = [];
-    for (const co of corridors) {
+    for (const co of wallOpeners) {
       let side = null, range = null, perp = null;
       if (co.orient === 'H' && co.wIdx === rooms.indexOf(room)) {
         side = 'E'; range = [co.minY, co.maxY]; perp = co.minX;
@@ -3876,6 +4441,14 @@ function _generateDungeonOnce(opts) {
       // sector (not the corridor main body) so the door geometry frames the
       // opening cleanly. headerId is the lintel strip allocated inside the
       // room for this doorway.
+      if (co.isWindow) {
+        // no door, no lintel strip: the wall is simply open onto the
+        // gallery (this room is the one looking) or the slot (looked into)
+        const looking = rooms.indexOf(room) === co.U;
+        atts.push({ a: range[0], b: range[1], window: co,
+          secId: looking ? co.baySec : co.slotSec, props: looking ? co.propsU : co.propsV });
+        continue;
+      }
       const isFirstRoom = (co.orient === 'H' ? co.wIdx : co.sIdx) === rooms.indexOf(room);
       const doorBodyId = isFirstRoom ? co.doorAId : co.doorBId;
       const headerId = isFirstRoom ? co.headerAId : co.headerBId;
@@ -3943,6 +4516,12 @@ function _generateDungeonOnce(opts) {
       if (Math.abs(cur - near) > 0.5) {
         if (isHoriz) emitWall(cur, ortho, near, ortho, room.outerId, null, { middle: room.palette.wall });
         else emitWall(ortho, cur, ortho, near, room.outerId, null, { middle: room.palette.wall });
+      }
+      if (att.window) {
+        if (isHoriz) emitWall(near, ortho, far, ortho, room.outerId, att.secId, att.props);
+        else emitWall(ortho, near, ortho, far, room.outerId, att.secId, att.props);
+        cur = far;
+        continue;
       }
       // Header strip — a 16-deep lintel sub-sector inside the room at the
       // doorway position. Its 3 inner walls form a U from outerId into
@@ -4500,6 +5079,14 @@ function _generateDungeonOnce(opts) {
   // a building silhouette gets its facade texture instead of a generic step.
   // Consumed by the resolve pass (8b).
   const gridRiserTex = new Map();
+  // ...and the same for a wall you look at from BELOW its rim: keyed by the
+  // low sector (a sunken court's retaining wall).
+  const lowRiserTex = new Map();
+  for (const r of rooms) for (const t of r.terrains || []) {
+    if (!t.riserTex) continue;
+    const ts = sectors[+t.secId.slice(1)];
+    if (ts && ts.floorH < r.floorH) lowRiserTex.set(t.secId, t.riserTex); else gridRiserTex.set(t.secId, t.riserTex);
+  }
 
   // Corridor door attachments on FUSED rooms. The non-fused emitOuterEdge
   // path cuts the room wall and inserts a header→doorBody chain at every
@@ -4537,6 +5124,17 @@ function _generateDungeonOnce(opts) {
       headerSide.set(header, side);
     }
   }
+  for (const w of windowLinks) {
+    const isH = w.orient === 'H';
+    const ends = isH ? [[w.wIdx, 'E', w.minX], [w.eIdx, 'W', w.maxX]] : [[w.sIdx, 'N', w.minY], [w.nIdx, 'S', w.maxY]];
+    for (const [ri, side, coord] of ends) {
+      if (!rooms[ri] || !rooms[ri]._fused) continue;
+      if (!fusedDoorAtts.has(ri)) fusedDoorAtts.set(ri, []);
+      const looking = ri === w.U;
+      fusedDoorAtts.get(ri).push({ side, coord, rMin: isH ? w.minY : w.minX, rMax: isH ? w.maxY : w.maxX,
+        body: looking ? w.baySec : w.slotSec, header: null, props: looking ? w.propsU : w.propsV });
+    }
+  }
   // Given a cell at (gx,gy) in a grid with origin (minX,minY) and 32-unit
   // cells, sector `here`, and an edge direction, return the doorBodyId if
   // the cell's edge sits exactly on a fused-room corridor attachment range.
@@ -4556,7 +5154,7 @@ function _generateDungeonOnce(opts) {
       // The cell wall is 32 wide; require it to lie entirely inside the
       // attachment range (corridor doorways are 32-aligned).
       if (eMin < a.rMin - 0.5 || eMax > a.rMax + 0.5) continue;
-      return a.body;
+      return a;
     }
     return null;
   };
@@ -4746,6 +5344,7 @@ function _generateDungeonOnce(opts) {
       if (!atts) continue;
       const outerId = rooms[idx].outerId;
       for (const a of atts) {
+        if (a.header == null) continue;          // a window: nothing to cap
         const isH = a.side === 'E' || a.side === 'W';
         for (let gy = 0; gy < H; gy++) {
           for (let gx = 0; gx < W; gx++) {
@@ -4795,12 +5394,16 @@ function _generateDungeonOnce(opts) {
             // Only the edge the door is ON. A doorway hard against the
             // room's corner has a second void-facing edge, and that one is
             // plain wall — it used to be opened onto the door as well.
-            const body = (headerToDoorBody.has(here)
+            let body = headerToDoorBody.has(here)
               ? (headerSide.get(here) === e.dir ? headerToDoorBody.get(here) : null)
-              : null) ||
-              fusedDoorAt(here, e.dir, xMin, yMin, xMax, yMax, minX, minY);
+              : null;
+            let bodyProps = {};
+            if (!body) {
+              const att = fusedDoorAt(here, e.dir, xMin, yMin, xMax, yMax, minX, minY);
+              if (att) { body = att.body; bodyProps = att.props || {}; }
+            }
             if (body) {
-              emitWall(e.x1, e.y1, e.x2, e.y2, here, body, {});
+              emitWall(e.x1, e.y1, e.x2, e.y2, here, body, bodyProps);
               continue;
             }
           }
@@ -4823,6 +5426,55 @@ function _generateDungeonOnce(opts) {
   // instead of DOORTRAK — the id convention for marking a locked door.
   const trackTex = (co) => (co.key ? KEY_DOORS[co.key].tex : 'DOORTRAK');
   corridors.forEach((co) => {
+    if (co.pieces) {
+      // A corridor that climbs: door, then its pieces end to end, then door.
+      const H = co.orient === 'H';
+      const A = H ? co.minX : co.minY, B = H ? co.maxX : co.maxY;
+      const C = H ? co.minY : co.minX, D = H ? co.maxY : co.maxX;
+      // both long walls of the stretch t0..t1 (sector on the inside)
+      const sides = (t0, t1, sec, props) => {
+        if (H) { emitWall(t0, D, t1, D, sec, null, props); emitWall(t1, C, t0, C, sec, null, props); }
+        else { emitWall(C, t0, C, t1, sec, null, props); emitWall(D, t1, D, t0, sec, null, props); }
+      };
+      // the line across the corridor at t; `plus` is the sector on the far
+      // (B) side. frontPlus picks which of the two is the line's front.
+      const across = (t, plus, minus, frontPlus, props) => {
+        if (frontPlus) { if (H) emitWall(t, C, t, D, plus, minus, props); else emitWall(D, t, C, t, plus, minus, props); }
+        else if (H) emitWall(t, D, t, C, minus, plus, props); else emitWall(C, t, D, t, minus, plus, props);
+      };
+      const aIn = A + DOOR_THICK, bIn = B - DOOR_THICK;
+      const track = { middle: trackTex(co), flags: 16 };
+      sides(A, aIn, co.doorAId, track);
+      sides(bIn, B, co.doorBId, track);
+      let t = aIn;
+      const P = co.pieces;
+      const secH = (id) => secOf(id).floorH;
+      // door A face: front = the first piece
+      across(aIn, P[0].sec, co.doorAId, true, {});
+      for (let i = 0; i < P.length; i++) {
+        const t1 = i === P.length - 1 ? bIn : t + P[i].len;
+        sides(t, t1, P[i].sec, { middle: 'STARTAN2' });
+        if (i < P.length - 1) {
+          const here = P[i], next = P[i + 1];
+          const lift = here.kind === 'lift' ? here : next.kind === 'lift' ? next : null;
+          if (!lift) across(t1, next.sec, here.sec, true, {});
+          else {
+            const other = lift === here ? next : here;
+            const low = secH(other.sec) < secH(lift.sec);
+            // Bottom: the lift's face is the switch, and its FRONT is the
+            // side you press it from. Top: the line you cross to board.
+            const props = low ? { special: 62, tag: lift.tag, frontSide: { lower: 'SUPPORT2' } }
+                              : { special: 88, tag: lift.tag };
+            // front = the landing (the side that is not the lift)
+            across(t1, next.sec, here.sec, other === next, props);
+          }
+        }
+        t = t1;
+      }
+      // door B face: front = the last piece
+      across(bIn, co.doorBId, P[P.length - 1].sec, false, {});
+      return;
+    }
     if (co.orient === 'H') {
       const A = co.minX, B = co.maxX, C = co.minY, D = co.maxY;
       const aIn = A + DOOR_THICK, bIn = B - DOOR_THICK;
@@ -4855,6 +5507,33 @@ function _generateDungeonOnce(opts) {
       emitWall(D, aIn, C, aIn, co.mainBodyId, co.doorAId);
       // door B face (north end). emit so mainBody is on front (south side).
       emitWall(C, bIn, D, bIn, co.mainBodyId, co.doorBId);
+    }
+  });
+
+  // WINDOWS: the gallery's two walls, the slot's two jambs, and the line
+  // between them. The openings in the rooms' own walls are cut by whoever
+  // walks those walls (emitOuterEdge, or the fusion grid).
+  windowLinks.forEach((w) => {
+    const H = w.orient === 'H';
+    const A = H ? w.minX : w.minY, B = H ? w.maxX : w.maxY;
+    const C = H ? w.minY : w.minX, D = H ? w.maxY : w.maxX;
+    const lookFromA = (H ? w.wIdx : w.sIdx) === w.U;         // the gallery is at the low-coordinate end
+    const S = lookFromA ? B - WIN_SLOT : A + WIN_SLOT;       // gallery | slot
+    const sides = (t0, t1, sec, props) => {
+      if (H) { emitWall(t0, D, t1, D, sec, null, props); emitWall(t1, C, t0, C, sec, null, props); }
+      else { emitWall(C, t0, C, t1, sec, null, props); emitWall(D, t1, D, t0, sec, null, props); }
+    };
+    const uWall = rooms[w.U].palette.wall;
+    const face = { flags: 2 | 8 | 16, frontSide: { lower: uWall, upper: uWall } };
+    if (lookFromA) {
+      sides(A, S, w.baySec, { middle: uWall });
+      sides(S, B, w.slotSec, { middle: 'SUPPORT2' });
+      // front = the gallery, which is on the low side of S
+      if (H) emitWall(S, D, S, C, w.baySec, w.slotSec, face); else emitWall(C, S, D, S, w.baySec, w.slotSec, face);
+    } else {
+      sides(A, S, w.slotSec, { middle: 'SUPPORT2' });
+      sides(S, B, w.baySec, { middle: uWall });
+      if (H) emitWall(S, C, S, D, w.baySec, w.slotSec, face); else emitWall(D, S, C, S, w.baySec, w.slotSec, face);
     }
   });
 
@@ -5244,7 +5923,8 @@ function _generateDungeonOnce(opts) {
       // is a 64×72 image — matches the panel's 72-tall opening exactly so
       // no UPPER_UNPEGGED is needed; the texture stays anchored at the
       // corridor ceiling and the door appears to lift cleanly into it.
-      if (fs.sector === co.mainBodyId && backIsBody) {
+      const isHall = (id) => (co.bodySet ? co.bodySet.has(id) : id === co.mainBodyId);
+      if (isHall(fs.sector) && backIsBody) {
         l.special = co.key ? KEY_DOORS[co.key].special : 1;
         fs.upper = 'DOOR1';
         bs.upper = 'DOOR1';
@@ -5252,13 +5932,13 @@ function _generateDungeonOnce(opts) {
       }
       // Room-side line: between a HEADER strip and a door body. Same
       // approach — the header is 72 tall so DOOR1 fits the panel exactly.
-      if (backIsBody && fs.sector !== co.mainBodyId && !doorBodyIds.has(fs.sector)) {
+      if (backIsBody && !isHall(fs.sector) && !doorBodyIds.has(fs.sector)) {
         l.special = co.key ? KEY_DOORS[co.key].special : 1;
         fs.upper = 'DOOR1';
         bs.upper = 'DOOR1';
         continue;
       }
-      if (frontIsBody && bs.sector !== co.mainBodyId && !doorBodyIds.has(bs.sector)) {
+      if (frontIsBody && !isHall(bs.sector) && !doorBodyIds.has(bs.sector)) {
         const tmp = l.front; l.front = l.back; l.back = tmp;
         const tmpV = l.v1; l.v1 = l.v2; l.v2 = tmpV;
         l.special = co.key ? KEY_DOORS[co.key].special : 1;
@@ -5283,6 +5963,7 @@ function _generateDungeonOnce(opts) {
     for (const id of r.pillarSecIds || []) wallTexBySector.set(id, r.palette.wall);
     for (const a of r.alcoves || []) wallTexBySector.set(a.sectorId, a.wallTex);
   });
+  for (const w of windowLinks) { wallTexBySector.set(w.baySec, rooms[w.U].palette.wall); wallTexBySector.set(w.slotSec, 'SUPPORT2'); }
   const secMap = new Map(sectors.map(s => [s.id, s]));
   // NOTE: sky sectors are deliberately kept HIGHER than their non-sky
   // neighbours (oculus shafts open UPWARD into the sky at +384 above a 256
@@ -5316,6 +5997,7 @@ function _generateDungeonOnce(opts) {
         const lowSec = fsec.floorH < bsec.floorH ? fsec : bsec;
         const roomWall = wallTexBySector.get(highSec.id) || wallTexBySector.get(lowSec.id);
         if (riser) lowSide.lower = riser;
+        else if (lowRiserTex.has(lowSec.id) && delta > 24) lowSide.lower = lowRiserTex.get(lowSec.id);
         else if (isPillar) lowSide.lower = 'SUPPORT2';
         else if (delta >= 72) lowSide.lower = 'STARTAN2';
         else if (delta <= texHeight('STEP1')) lowSide.lower = 'STEP1';
@@ -5810,7 +6492,19 @@ function _generateDungeonOnce(opts) {
       outdoor: roomIsOutdoor(r), pinned: !!r._lightPinned, feature: r.feature })),
   };
 
-  return { vertices: outVerts, linedefs: outLines, sidedefs: outSides, sectors: prunedSectors, things, lightPlan };
+  // ...and what the elevation plan did.
+  let hLo = Infinity, hHi = -Infinity;
+  for (const r of rooms) { if (r.floorH < hLo) hLo = r.floorH; if (r.floorH > hHi) hHi = r.floorH; }
+  const heightPlan = { ...heightStats, lowest: rooms.length ? hLo : 0, highest: rooms.length ? hHi : 0,
+    rooms: rooms.map(r => ({ outer: r.outerId, floor: r.floorH, ceil: r.ceilH, feature: r.feature })),
+    corridors: corridors.map(co => { const [a, b] = ends(co);
+      return { a, b, climb: co.climb || 'flat', rise: Math.abs(rooms[a].floorH - rooms[b].floorH),
+        pieces: co.pieces ? co.pieces.map(p => ({ kind: p.kind, sec: p.sec, len: p.len })) : null }; }),
+    // from = the room with the gallery, to = the room it looks into
+    windowLinks: windowLinks.map(w => ({ from: w.U, to: w.V, bay: w.baySec, slot: w.slotSec,
+      sill: w.sill, top: w.top, drop: rooms[w.U].floorH - rooms[w.V].floorH })) };
+
+  return { vertices: outVerts, linedefs: outLines, sidedefs: outSides, sectors: prunedSectors, things, lightPlan, heightPlan };
 }
 
 // ============================================================================
@@ -5873,7 +6567,8 @@ function pointInPolygon(px, py, pts) {
 //   lost    the seam reaches too far in; the room becomes plain floor
 //   plain   nothing to keep
 const FUSE_ISLAND = new Set(['canal', 'plaza', 'depot', 'bunker', 'courtyard', 'cityblock', 'custom',
-  'chasm', 'amphitheater', 'crossfire', 'keep', 'catacombs', 'library', 'colonnade', 'cathedral']);
+  'chasm', 'amphitheater', 'crossfire', 'keep', 'catacombs', 'library', 'colonnade', 'cathedral',
+  'terraces', 'sunkencourt']);
 const FUSE_RING = new Set(['platform', 'sky', 'pit', 'altar', 'pool', 'crypt', 'lake', 'reactor',
   'gallery', 'liminal', 'garden', 'throne', 'mausoleum', 'foundry', 'observatory', 'sewer']);
 const FUSE_RING_INSET = 96;     // the generator's INNER_INSET
@@ -7751,6 +8446,8 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
   // whole visit, so the level the BUILD preview shows is the level the arena
   // will build — and the one every joiner rebuilds.
   const arenaSeedRef = useRef(0);
+  // The seed a handed-off level was built with (EtherWad), or null.
+  const levelSeedRef = useRef(null);
   if (!arenaSeedRef.current) arenaSeedRef.current = (Math.floor(Math.random() * 0x7ffffffe) + 1) | 0;
   const [rooms, setRooms] = useState([]);
   const [connections, setConnections] = useState([]); // [{ id, fromId, toId, valid }]
@@ -7759,8 +8456,9 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
   const [selectedId, setSelectedId] = useState(null);          // selected ROOM
   const [selectedThingId, setSelectedThingId] = useState(null); // selected THING
   const [pendingConnect, setPendingConnect] = useState(null);
-  const [connKind, setConnKind] = useState('corridor'); // 'corridor' | 'teleporter'
+  const [connKind, setConnKind] = useState('corridor'); // 'corridor' | 'teleporter' | 'window'
   const [mood, setMood] = useState('classic');           // light plan: bright | classic | dark
+  const [relief, setRelief] = useState('flat');          // elevation plan: flat | rolling | steep
   const [thingCat, setThingCat] = useState('PLAYER');
   const [pickedThingType, setPickedThingType] = useState(1);
   const [view, setView] = useState({ x: 0, y: 0, zoom: 0.15 });
@@ -7801,7 +8499,9 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     // things need an id to be selected, rotated or deleted
     setThingsList((handoff.things || []).map(t => t.id ? t : { ...t, id: nextId('th') }));
     if (handoff.mood) setMood(handoff.mood);
+    setRelief(RELIEFS[handoff.relief] ? handoff.relief : 'flat');
     if (handoff.seed) arenaSeedRef.current = handoff.seed;
+    levelSeedRef.current = handoff.seed || null;
     setPreviewMap(null);
     setSelectedId(null);
     setSelectedThingId(null);
@@ -7876,17 +8576,31 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
 
   const tryConnectRooms = (fromId, toId) => {
     if (fromId === toId) return;
-    if (connections.some(c =>
-      (c.fromId === fromId && c.toId === toId) ||
-      (c.fromId === toId && c.toId === fromId))) {
-      setHint('These rooms are already connected.');
+    // (a window and a door between the same two rooms is the classic pairing)
+    if (connections.some(c => (c.kind === 'window') === (connKind === 'window') &&
+      ((c.fromId === fromId && c.toId === toId) ||
+       (c.fromId === toId && c.toId === fromId)))) {
+      setHint(connKind === 'window' ? 'These rooms already share a window.' : 'These rooms are already connected.');
       return;
     }
     // Validate against current placement by building a one-connection probe.
     const specs = rooms.map(r => ({
       type: r.type, cx: r.cx, cy: r.cy, w: r.w, h: r.h, r: r.r, feature: r.feature, id: r.id,
-      customSpec: r.customSpec || null,
+      customSpec: r.customSpec || null, elev: r.elev,
     }));
+    if (connKind === 'window') {
+      // A window is judged with everything else in place: it has to find a
+      // stretch of wall the doors are not using.
+      const probe = generateShapeShifterMap(specs, [...connections, { fromId, toId, kind: 'window' }], null,
+        { relief: relief === 'flat' ? undefined : relief });
+      const ia = rooms.findIndex(r => r.id === fromId), ib = rooms.findIndex(r => r.id === toId);
+      const ok = !!(probe.heightPlan && probe.heightPlan.windowLinks.some(w =>
+        (w.from === ia && w.to === ib) || (w.from === ib && w.to === ia)));
+      setConnections(cs => [...cs, { id: nextId('ssc'), fromId, toId, kind: 'window', valid: ok }]);
+      setHint(ok ? 'Window cut — the higher room gets a gallery that looks into the other. Keep linking or BUILD.'
+        : 'No wall for a window there — the rooms must face each other across a gap, with 128 of free wall.');
+      return;
+    }
     const test = generateShapeShifterMap(specs, [{ fromId, toId, kind: connKind }]);
     if (connKind === 'teleporter') {
       // Teleporter is valid when a pad was carved in BOTH rooms (8 WR-97
@@ -7920,7 +8634,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
   const sendToArena = () => {
     if (rooms.length < 1) { setHint('Place at least one room first.'); return; }
     try {
-      const spec = arenaSanitizeLevel({ rooms, connections, things: thingsList, mood, seed: arenaSeedRef.current });
+      const spec = arenaSanitizeLevel({ rooms, connections, things: thingsList, mood, relief, seed: arenaSeedRef.current });
       localStorage.setItem('jerkwadArenaLevel', JSON.stringify(spec));
     } catch (e) { setHint('Could not hand the level to the arena: ' + e.message); return; }
     window.location.href = 'arena/?custom=1';
@@ -7956,13 +8670,20 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     try {
       const specs = rooms.map(r => ({
         type: r.type, cx: r.cx, cy: r.cy, w: r.w, h: r.h, r: r.r, feature: r.feature, id: r.id,
-        customSpec: r.customSpec || null,
+        customSpec: r.customSpec || null, elev: r.elev,
       }));
       const thingSpecs = thingsList.map(t => ({
         type: t.type, x: t.x, y: t.y, angle: t.angle | 0, flags: t.flags == null ? 7 : t.flags,
       }));
+      const rl = relief === 'flat' ? undefined : relief;
+      // An EtherWad level arrives with the seed it was built and stocked
+      // with; keep building with it, so the floors its things stand on are
+      // the floors they were placed on.
+      const sd = arena ? arenaSeedRef.current : levelSeedRef.current;
       const map = generateShapeShifterMap(specs, connections, thingSpecs,
-        arena ? { mood, seed: arenaSeedRef.current } : { mood });
+        sd ? { mood, relief: rl, seed: sd } : { mood, relief: rl });
+      const ht = heightText(map.heightPlan);
+      const htNote = ht && ht !== 'flat' ? ' Heights: ' + ht + '.' : '';
       // Doom-character walk check: sample several points across each room,
       // ray-cast in 8 directions, and count any line whose flag/sidedef
       // combination would render as a "see-through but impassable" wall.
@@ -7978,7 +8699,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
       } else if (issues.brokenLines > 0) {
         setHint('Built. ' + issues.brokenLines + ' suspect line(s) flagged (impassable but two-sided / mismatched facing). PLAY / SAVE to export anyway.');
       } else {
-        setHint('Built — walk check clean. ' + budgetText(b) + ' PLAY / SAVE to export, BACK to keep editing.');
+        setHint('Built — walk check clean.' + htNote + ' ' + budgetText(b) + ' PLAY / SAVE to export, BACK to keep editing.');
       }
     } catch (e) {
       setHint('Build failed: ' + e.message);
@@ -8384,12 +9105,18 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     for (const c of connections) {
       const a = roomById(c.fromId), b = roomById(c.toId); if (!a || !b) continue;
       const pa = worldToScreen(a.cx, a.cy), pb = worldToScreen(b.cx, b.cy);
-      const isTele = c.kind === 'teleporter';
-      ctx.lineWidth = 4;
-      ctx.strokeStyle = c.valid === false ? COLORS.danger : (isTele ? '#9966ff' : COLORS.amber);
-      ctx.setLineDash(c.valid === false ? [6, 6] : (isTele ? [3, 9] : []));
+      const isTele = c.kind === 'teleporter', isWin = c.kind === 'window';
+      ctx.lineWidth = isWin ? 2 : 4;
+      ctx.strokeStyle = c.valid === false ? COLORS.danger : (isTele ? '#9966ff' : isWin ? '#7fd6ff' : COLORS.amber);
+      ctx.setLineDash(c.valid === false ? [6, 6] : (isTele ? [3, 9] : isWin ? [10, 5] : []));
       ctx.beginPath(); ctx.moveTo(pa.x, pa.y); ctx.lineTo(pb.x, pb.y); ctx.stroke();
       ctx.setLineDash([]);
+      if (isWin && c.valid !== false) {
+        // a pane, halfway: you can see across, you cannot go
+        const mx = (pa.x + pb.x) / 2, my = (pa.y + pb.y) / 2;
+        ctx.fillStyle = COLORS.bg; ctx.fillRect(mx - 7, my - 5, 14, 10);
+        ctx.strokeStyle = '#7fd6ff'; ctx.lineWidth = 1.5; ctx.strokeRect(mx - 7, my - 5, 14, 10);
+      }
       if (isTele && c.valid !== false) {
         ctx.fillStyle = '#9966ff';
         ctx.font = '16px ui-monospace, monospace';
@@ -8438,7 +9165,13 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
       ctx.fillStyle = COLORS.text;
       ctx.font = '12px ui-monospace, monospace';
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(r.label, c2.x, c2.y);
+      ctx.fillText(r.label || '', c2.x, c2.y);
+      if (typeof r.elev === 'number') {
+        ctx.fillStyle = '#7fd6ff';
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText('floor ' + (r.elev > 0 ? '+' : '') + r.elev, c2.x, c2.y - 14);
+        ctx.fillStyle = COLORS.text;
+      }
       if (fate && fate.keep === 'lost') {
         ctx.fillStyle = COLORS.danger;
         ctx.font = '10px ui-monospace, monospace';
@@ -8503,14 +9236,19 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
           onDelete={(id) => { deleteCustomPreset(id); setDesignerPreset(null);
             setHint('Custom preset deleted.'); }} />
       ) : null}
+      {/* The header has to fit a 360-wide phone with five controls in it:
+          the title stacks over its version, the two dials are icon-over-
+          label, and if it still does not fit the buttons WRAP to a second
+          row. Before V0.61 they ran off the right edge and took BUILD
+          with them. */}
       <div className="flex items-center justify-between px-2 py-1.5 border-b"
-        style={{ borderColor: COLORS.border, background: COLORS.bgPanel,
+        style={{ borderColor: COLORS.border, background: COLORS.bgPanel, flexWrap: 'wrap', rowGap: 4,
           paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
-        <div className="text-xs font-bold tracking-widest flex items-center gap-1.5"
-          style={{ color: COLORS.amber, letterSpacing: '0.18em' }}>
-          SHAPESHIFTER <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.60</span>
+        <div className="text-xs font-bold tracking-widest"
+          style={{ color: COLORS.amber, letterSpacing: '0.06em', lineHeight: 1.15 }}>
+          SHAPESHIFTER <span style={{ display: 'block', fontSize: 9, color: COLORS.textDim }}>V0.61</span>
         </div>
-        <div className="flex gap-1.5">
+        <div className="flex gap-1.5" style={{ flexWrap: 'wrap', justifyContent: 'flex-end', marginLeft: 'auto', alignItems: 'stretch' }}>
           {arena && !previewMap && (
             <button onClick={sendToArena} disabled={rooms.length < 1}
               title="Take this level to the arena page to host it"
@@ -8523,7 +9261,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
           )}
           {onOpenEther && !arena && !previewMap && (
             <button onClick={onOpenEther}
-              style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
+              style={{ padding: '6px 9px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
                        background: COLORS.bgPanel, color: '#9966ff',
                        border: '1px solid #9966ff', borderRadius: 4 }}>
               ETHER
@@ -8532,15 +9270,26 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
           {!previewMap && (
             <button onClick={() => setMood(m => m === 'bright' ? 'classic' : m === 'classic' ? 'dark' : 'bright')}
               title="Light plan: how bright the level is lit when you BUILD"
-              style={{ padding: '6px 8px', fontSize: 10, fontWeight: 700, letterSpacing: '0.08em',
+              style={{ padding: '2px 6px', fontSize: 8, fontWeight: 700, letterSpacing: '0.06em', lineHeight: 1.2, minWidth: 44,
                        background: COLORS.bgPanel, color: mood === 'dark' ? COLORS.textDim : mood === 'bright' ? '#ffe680' : COLORS.cyan,
                        border: '1px solid ' + COLORS.border, borderRadius: 4 }}>
-              {mood === 'bright' ? '☀ BRIGHT' : mood === 'dark' ? '☾ DARK' : '◐ CLASSIC'}
+              <span style={{ display: 'block', fontSize: 12 }}>{mood === 'bright' ? '☀' : mood === 'dark' ? '☾' : '◐'}</span>
+              {mood === 'bright' ? 'BRIGHT' : mood === 'dark' ? 'DARK' : 'CLASSIC'}
+            </button>
+          )}
+          {!previewMap && (
+            <button onClick={() => setRelief(v => v === 'flat' ? 'rolling' : v === 'rolling' ? 'steep' : 'flat')}
+              title="Elevation plan: how much the floors rise and fall between rooms when you BUILD"
+              style={{ padding: '2px 6px', fontSize: 8, fontWeight: 700, letterSpacing: '0.06em', lineHeight: 1.2, minWidth: 44,
+                       background: COLORS.bgPanel, color: relief === 'flat' ? COLORS.textDim : relief === 'steep' ? '#ff9d3d' : '#7fd6ff',
+                       border: '1px solid ' + COLORS.border, borderRadius: 4 }}>
+              <span style={{ display: 'block', fontSize: 12 }}>{relief === 'steep' ? '▲' : relief === 'rolling' ? '◢' : '▬'}</span>
+              {relief === 'steep' ? 'STEEP' : relief === 'rolling' ? 'ROLLING' : 'FLAT'}
             </button>
           )}
           {!previewMap && (
             <button onClick={build} disabled={rooms.length < 1}
-              style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
+              style={{ padding: '6px 9px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
                        background: rooms.length >= 1 ? COLORS.amber : COLORS.bgPanel,
                        color: rooms.length >= 1 ? COLORS.bg : COLORS.textDim,
                        border: '1px solid ' + COLORS.amber, borderRadius: 4 }}>
@@ -8625,11 +9374,13 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
         <div style={{ background: COLORS.bgPanel, borderBottom: '1px solid ' + COLORS.border,
                       display: 'flex', gap: 6, alignItems: 'center', padding: '6px 8px' }}>
           <span style={{ fontFamily: monoStack, fontSize: 10, color: COLORS.textDim }}>LINK:</span>
-          {[['corridor', 'CORRIDOR', COLORS.amber], ['teleporter', 'TELEPORTER', '#9966ff']].map(([k, lbl, col]) => (
+          {[['corridor', 'CORRIDOR', COLORS.amber], ['teleporter', 'TELEPORTER', '#9966ff'], ['window', 'WINDOW', '#7fd6ff']].map(([k, lbl, col]) => (
             <button key={k} onClick={() => {
                 setConnKind(k); setPendingConnect(null);
                 setHint(k === 'teleporter'
                   ? 'TELEPORTER: tap two flat rooms (Plaza/Courtyard/Lift) for instant travel.'
+                  : k === 'window'
+                  ? 'WINDOW: tap two rooms that face each other. The higher one gets a gallery looking into the other.'
                   : 'CORRIDOR: tap two rooms whose walls overlap to draw a door.');
               }}
               style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, fontFamily: monoStack,
@@ -8639,7 +9390,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
           ))}
           <span style={{ flex: 1 }}/>
           <span style={{ fontFamily: monoStack, fontSize: 10, color: COLORS.textDim }}>
-            {connKind === 'teleporter' ? '◉ violet = warp' : '— amber = walk'}
+            {connKind === 'teleporter' ? '◉ violet = warp' : connKind === 'window' ? '▭ blue = look' : '— amber = walk'}
           </span>
         </div>
       )}
@@ -8736,6 +9487,29 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
             DELETE
           </button>
         )}
+        {!previewMap && selectedId && mode === 'place' && (() => {
+          // FLOOR: pin this room's floor height. Stairs and lifts are built
+          // to whatever the difference to its neighbours turns out to be.
+          const sel = rooms.find(r => r.id === selectedId);
+          if (!sel) return null;
+          const pinned = typeof sel.elev === 'number';
+          const bump = (d) => setRooms(rs => rs.map(r => r.id !== selectedId ? r
+            : { ...r, elev: clampElev((typeof r.elev === 'number' ? r.elev : 0) + d) }));
+          const clear = () => setRooms(rs => rs.map(r => { if (r.id !== selectedId) return r; const o = { ...r }; delete o.elev; return o; }));
+          const btn = { padding: '6px 9px', background: COLORS.bgPanel, color: '#7fd6ff',
+            border: '1px solid #7fd6ff', borderRadius: 4, fontFamily: monoStack, fontSize: 11, fontWeight: 700 };
+          return (
+            <div style={{ position: 'absolute', top: 44, right: 8, display: 'flex', gap: 4, alignItems: 'center' }}>
+              <button onClick={() => bump(-16)} style={btn} title="Lower this room's floor by 16">▼</button>
+              <button onClick={clear} style={{ ...btn, minWidth: 86, color: pinned ? '#7fd6ff' : COLORS.textDim,
+                  borderColor: pinned ? '#7fd6ff' : COLORS.border }}
+                title="Tap to let the elevation plan choose">
+                {pinned ? 'FLOOR ' + (sel.elev > 0 ? '+' : '') + sel.elev : 'FLOOR AUTO'}
+              </button>
+              <button onClick={() => bump(16)} style={btn} title="Raise this room's floor by 16">▲</button>
+            </div>
+          );
+        })()}
         {!previewMap && selectedThingId && mode === 'things' && (
           <div style={{ position: 'absolute', top: 8, right: 8, display: 'flex', gap: 6 }}>
             <button onClick={rotateSelectedThing}
@@ -9196,7 +9970,7 @@ const DIR_KEY_THINGS = { 5: 'blue', 40: 'blue', 6: 'yellow', 39: 'yellow', 13: '
 // Room themes that read as a defensible "fort" (where a power weapon
 // belongs in deathmatch) and as "nooks and crannies" (the chainsaw room).
 const DIR_FORTS = new Set(['keep', 'crossfire', 'amphitheater', 'ziggurat', 'platform', 'altar',
-  'throne', 'bunker', 'courtyard', 'observatory', 'reactor']);
+  'throne', 'bunker', 'courtyard', 'observatory', 'reactor', 'terraces', 'sunkencourt']);
 const DIR_NOOKS = new Set(['catacombs', 'crypt', 'colonnade', 'library', 'mausoleum', 'gallery']);
 
 // ---- geometry probe: "what is at this point?" on a built map --------------
@@ -9404,6 +10178,7 @@ function dirGraph(rooms, connections, startIdx) {
   for (const c of connections) {
     const a = idx.get(c.fromId), b = idx.get(c.toId);
     if (a == null || b == null || a === b) continue;
+    if (c.kind === 'window') continue;          // you can see through it; you cannot go
     adj[a].push({ to: b, conn: c }); adj[b].push({ to: a, conn: c });
   }
   const depth = rooms.map(() => -1), parent = rooms.map(() => -1), via = rooms.map(() => null);
@@ -10169,15 +10944,72 @@ function dirApplyThings(map, things) {
 // finished. opts = { rng, presets, roomCount, enemyCount, difficulty,
 // fuseChance, seed, mode: 'sp' | 'arena', existing, locks }.
 // Returns { rooms, connections, things, map, report }.
+// WINDOWS (V0.61). Ask for a window wherever two rooms face each other
+// across a gap — beside the door if they share one, on its own if they do
+// not ("if a player can see a place, they should be able to get there": the
+// level is connected, so they can). The generator builds the ones that fit
+// (pass 5a) and says which; etherBuildLevel forgets the rest. No dice here:
+// the same layout always asks for the same windows.
+function etherProposeWindows(rooms, connections) {
+  const box = (r) => r.type === 'square'
+    ? { x0: r.cx - r.w / 2, x1: r.cx + r.w / 2, y0: r.cy - r.h / 2, y1: r.cy + r.h / 2 }
+    : { x0: r.cx - r.r, x1: r.cx + r.r, y0: r.cy - r.r, y1: r.cy + r.r };
+  const B = rooms.map(box);
+  const has = new Set();
+  for (const c of connections) if (c.kind === 'window') { has.add(c.fromId + '|' + c.toId); has.add(c.toId + '|' + c.fromId); }
+  const cand = [];
+  for (let i = 0; i < rooms.length; i++) for (let j = i + 1; j < rooms.length; j++) {
+    const a = B[i], b = B[j];
+    const gx = Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1);     // the gap; negative = they overlap on this axis
+    const gy = Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1);
+    let gap, span;
+    if (gx >= 128 && gy < 0) { gap = gx; span = -gy; }
+    else if (gy >= 128 && gx < 0) { gap = gy; span = -gx; }
+    else continue;
+    if (gap > 512 || span < 256) continue;
+    if (has.has(rooms[i].id + '|' + rooms[j].id)) continue;
+    cand.push({ i, j, score: span * 2 - gap });
+  }
+  cand.sort((p, q) => q.score - p.score || p.i - q.i || p.j - q.j);
+  const per = rooms.map(() => 0);
+  let left = Math.max(1, Math.round(rooms.length * 0.4));
+  for (const c of cand) {
+    if (left <= 0) break;
+    if (per[c.i] >= 2 || per[c.j] >= 2) continue;
+    per[c.i]++; per[c.j]++; left--;
+    connections.push({ id: 'eww' + c.i + '_' + c.j, fromId: rooms[c.i].id, toId: rooms[c.j].id, kind: 'window' });
+  }
+}
+
+// What the elevation plan did, in a line (EtherWad stats, ShapeShifter BUILD).
+function heightText(hp) {
+  if (!hp) return '';
+  const range = (hp.highest || 0) - (hp.lowest || 0);
+  const parts = [];
+  if (hp.stairs) parts.push(hp.stairs + ' stair' + (hp.stairs > 1 ? 's' : ''));
+  if (hp.lifts) parts.push(hp.lifts + ' lift' + (hp.lifts > 1 ? 's' : ''));
+  if (hp.windows) parts.push(hp.windows + ' window' + (hp.windows > 1 ? 's' : ''));
+  if (hp.terraced) parts.push(hp.terraced + ' terraced room' + (hp.terraced > 1 ? 's' : ''));
+  if (range <= 24 && !parts.length) return 'flat';
+  return 'floors span ' + range + (parts.length ? ' (' + parts.join(', ') + ')' : '') +
+    (hp.cliffs ? ' — ' + hp.cliffs + ' climb(s) did not fit and were levelled' : '');
+}
+
 function etherBuildLevel(opts) {
   const mode = opts.mode === 'arena' ? 'arena' : 'sp';
   // mood: 'bright' | 'classic' | 'dark' — the light plan's one dial. The
   // arena never sets it (its level is a pure function of seed and sliders).
-  const genOpts = (opts.seed != null || opts.mood)
-    ? { seed: opts.seed != null ? opts.seed : undefined, mood: opts.mood } : undefined;
+  // relief: 'flat' | 'rolling' | 'steep' — how much the floors rise and fall
+  // between rooms (the elevation plan). Unset = flat, as every level was
+  // before V0.61.
+  const genOpts = (opts.seed != null || opts.mood || opts.relief)
+    ? { seed: opts.seed != null ? opts.seed : undefined, mood: opts.mood, relief: opts.relief } : undefined;
   const lvl = etherGenerateLevel(opts);
   const extending = !!(opts.existing && opts.existing.things);
   const rooms = lvl.rooms, connections = lvl.connections;
+  // Height brings windows with it: something to look at, and somewhere to
+  // look from. (opts.windows === false turns them off.)
+  if (!extending && RELIEFS[opts.relief] && opts.windows !== false) etherProposeWindows(rooms, connections);
   const build = () => generateShapeShifterMap(rooms, connections, lvl.things, genOpts);
   const startMark = lvl.things.find(t => t.type === 1);
   let startIdx = 0, sd = Infinity;
@@ -10312,6 +11144,22 @@ function etherBuildLevel(opts) {
   dirApplyThings(map, things);
   report.rooms = rooms.length;
   report.unreachableRooms = unreachable;
+  // What the elevation plan did. Windows that did not fit are forgotten, so
+  // the level handed to the editor only describes what was built.
+  if (map.heightPlan) {
+    const hp = map.heightPlan;
+    const built = new Set(hp.windowLinks.map(w => Math.min(w.from, w.to) + '|' + Math.max(w.from, w.to)));
+    const ix = new Map(rooms.map((r, i) => [r.id, i]));
+    for (let k = connections.length - 1; k >= 0; k--) {
+      const c = connections[k];
+      if (c.kind !== 'window') continue;
+      const a = ix.get(c.fromId), b = ix.get(c.toId);
+      if (!built.has(Math.min(a, b) + '|' + Math.max(a, b))) connections.splice(k, 1);
+    }
+    report.height = { relief: hp.relief, lowest: hp.lowest, highest: hp.highest, range: hp.highest - hp.lowest,
+      stairs: hp.stairs, lifts: hp.lifts, windows: hp.windows, terraced: hp.terraced,
+      steepStairs: hp.steepStairs, cliffs: hp.cliffs };
+  }
   // What the light plan did, read back off the built sectors.
   if (map.lightPlan) {
     const open = map.sectors.filter(sc => sc.ceilH > sc.floorH);
@@ -10346,9 +11194,16 @@ function etherBuildLevel(opts) {
 // ============================================================================
 const ARENA_STYLES = ['corridor', 'mixed', 'overlap'];
 function arenaStyleOfSeed(seed) { return ARENA_STYLES[seed & 3] || 'corridor'; }
-function arenaSeedWithStyle(seed, style) {
+// V0.61: the RELIEF rides in the next two bits, the same way and for the
+// same reason. A caller that names no relief gets a flat level.
+//   0 flat   1 rolling (stairs, terraces, windows)   2 steep (and lifts)
+const ARENA_RELIEFS = ['flat', 'rolling', 'steep'];
+function arenaReliefOfSeed(seed) { return ARENA_RELIEFS[(seed >>> 2) & 3] || 'flat'; }
+function arenaSeedWithStyle(seed, style, relief) {
   const c = Math.max(0, ARENA_STYLES.indexOf(style));
-  return (((seed & 0x7ffffffc) | c) >>> 0) || (4 | c);
+  const h = Math.max(0, ARENA_RELIEFS.indexOf(relief));
+  const low = (h << 2) | c;
+  return (((seed & 0x7ffffff0) | low) >>> 0) || (16 | low);
 }
 function arenaRng(a) {
   return () => {
@@ -10364,11 +11219,12 @@ function arenaRng(a) {
 const arenaPresets = () => SHAPESHIFTER_PRESETS.filter(p => p.feature !== 'terrain' && p.type !== 'hexagon');
 const arenaDifficulty = (enemyCount) => enemyCount > 60 ? 'hard' : enemyCount > 25 ? 'medium' : 'easy';
 function arenaBuildLevel(seed, roomCount, enemyCount) {
-  const style = arenaStyleOfSeed(seed);
+  const style = arenaStyleOfSeed(seed), relief = arenaReliefOfSeed(seed);
   return etherBuildLevel({
     rng: arenaRng(seed), presets: arenaPresets(), roomCount, enemyCount,
     difficulty: arenaDifficulty(enemyCount), seed, mode: 'arena',
     fuseChance: style === 'overlap' ? 1 : 0, complexes: style === 'mixed',
+    relief: relief === 'flat' ? undefined : relief,
   });
 }
 
@@ -10393,6 +11249,8 @@ function arenaSanitizeLevel(raw) {
     if (type === 'square') { o.w = g32(r.w, 128, 2048, 512); o.h = g32(r.h, 128, 2048, 512); }
     else o.r = g32(r.r, 128, 1024, 384);
     if (typeof r.label === 'string') o.label = r.label.replace(/[^A-Za-z0-9 _.\-']/g, '').slice(0, 24);
+    // a floor height the author pinned (V0.61): a number, snapped and clamped
+    if (typeof r.elev === 'number' && Number.isFinite(r.elev)) o.elev = clampElev(r.elev);
     const cs = r.customSpec;
     if (o.feature === 'custom' && cs && typeof cs === 'object') {
       const pal = cs.palette && typeof cs.palette === 'object' ? cs.palette : {};
@@ -10424,8 +11282,8 @@ function arenaSanitizeLevel(raw) {
   arr(raw.connections, 400).forEach((c, i) => {
     if (!c || typeof c !== 'object' || !ids.has(c.fromId) || !ids.has(c.toId) || c.fromId === c.toId) return;
     const o = { id: ident(c.id) || ('c' + i), fromId: c.fromId, toId: c.toId,
-      kind: c.kind === 'teleporter' ? 'teleporter' : 'corridor' };
-    if (c.key === 'blue' || c.key === 'yellow' || c.key === 'red') o.key = c.key;
+      kind: c.kind === 'teleporter' ? 'teleporter' : c.kind === 'window' ? 'window' : 'corridor' };
+    if (o.kind === 'corridor' && (c.key === 'blue' || c.key === 'yellow' || c.key === 'red')) o.key = c.key;
     connections.push(o);
   });
   const things = [];
@@ -10439,7 +11297,8 @@ function arenaSanitizeLevel(raw) {
   return { v: 1, rooms, connections, things,
     seed: int(raw.seed, 1, 0x7fffffff, 1),
     enemies: int(raw.enemies, 0, 100, 0),
-    mood: (raw.mood === 'bright' || raw.mood === 'dark') ? raw.mood : 'classic' };
+    mood: (raw.mood === 'bright' || raw.mood === 'dark') ? raw.mood : 'classic',
+    relief: (raw.relief === 'rolling' || raw.relief === 'steep') ? raw.relief : 'flat' };
 }
 // Build a hand-made level for the arena. Deterministic in the sanitized
 // spec: host and joiner both come through here and get the same bytes.
@@ -10454,7 +11313,7 @@ function arenaBuildCustom(raw) {
   const spec = arenaSanitizeLevel(raw);
   const rooms = spec.rooms, connections = spec.connections;
   if (!rooms.length) throw new Error('the level has no rooms');
-  const genOpts = { seed: spec.seed, mood: spec.mood };
+  const genOpts = { seed: spec.seed, mood: spec.mood, relief: spec.relief === 'flat' ? undefined : spec.relief };
   const isStart = (t) => (t.type >= 1 && t.type <= 4) || t.type === 11;
   const isMarker = (t) => isStart(t) || t.type === EXIT_PILLAR_TYPE;
   const stocked = spec.things.some(t => !isMarker(t) && t.type !== 14);
@@ -10546,6 +11405,7 @@ function directorText(rep) {
       (rep.light.outdoor ? ', ' + rep.light.outdoor + ' under sky' : '') +
       (rep.light.flicker ? ', ' + rep.light.flicker + ' flickering' : ''));
   }
+  if (rep.height) { const ht = heightText(rep.height); if (ht) parts.push(ht); }
   return parts.join(' · ');
 }
 
@@ -10559,6 +11419,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
   // engine's limits than a corridor-linked sprawl does.
   const [overlap, setOverlap] = useState(45);
   const [structure, setStructure] = useState('scattered');   // scattered | complexes
+  const [relief, setRelief] = useState('rolling');           // the elevation plan's dial
   const [addConfirm, setAddConfirm] = useState(false);
   const [busy, setBusy] = useState(null);
   const [generated, setGenerated] = useState(null);
@@ -10592,12 +11453,17 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
       // measured against the engine limits. An estimate tells you roughly
       // where you are; this tells you whether the level will load.
       const t0 = performance.now();
+      // One seed for the whole level (V0.61): the same walls and the same
+      // floors every time it is built — here, by the director's rebuilds,
+      // and again when ShapeShifter BUILDs it. ADD AREAS keeps the seed.
+      const seed = (mode === 'add' && generated && generated.seed) || (1 + Math.floor(rng() * 0x7ffffffe));
       const built = etherBuildLevel({
-        rng, presets, roomCount, enemyCount, difficulty, mode: 'sp', mood,
+        rng, presets, roomCount, enemyCount, difficulty, mode: 'sp', mood, seed,
+        relief: relief === 'flat' ? undefined : relief,
         existing: mode === 'add' ? generated : null,
         fuseChance: structure === 'complexes' ? 0 : overlap / 100, complexes: structure === 'complexes',
       });
-      const out = { rooms: built.rooms, connections: built.connections, things: built.things, mood,
+      const out = { rooms: built.rooms, connections: built.connections, things: built.things, mood, seed, relief,
         report: mode === 'add' && generated ? (generated.report || null) : built.report,
         notes: built.report.notes || [] };
       try { out.budget = measureMapBudget(built.map); } catch (e) { out.budget = null; }
@@ -10648,7 +11514,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         padding: '6px 8px', borderBottom: '1px solid ' + COLORS.border, background: COLORS.bgPanel,
         paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div style={{ color: '#9966ff', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>
-          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.60</span>
+          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.61</span>
         </div>
         <button onClick={onBack}
           style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -10684,6 +11550,12 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
               <option value="bright">Bright (easy to read)</option>
               <option value="classic">Classic (darker as you go deeper)</option>
               <option value="dark">Dark (tense; flicker and gloom)</option>
+            </select></div>
+          <div><label style={labelStyle}>Relief</label>
+            <select value={relief} onChange={e => setRelief(e.target.value)} style={inputStyle}>
+              <option value="flat">Flat (one level, as before)</option>
+              <option value="rolling">Rolling (stairs, terraces, windows)</option>
+              <option value="steep">Steep (long flights, lifts, big drops)</option>
             </select></div>
           <div><label style={labelStyle}>Quantum entropy</label>
             <div style={{ ...inputStyle, color: info.status === 'ok' ? COLORS.cyan : info.status === 'error' ? COLORS.danger : COLORS.amber }}>
@@ -10788,8 +11660,10 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
                 const a = generated.rooms.find(r => r.id === c.fromId);
                 const b = generated.rooms.find(r => r.id === c.toId);
                 if (!a || !b) return null;
+                // a window is a line of sight, not a way through: blue, as in the editor
                 return <line key={'c' + i} x1={a.cx} y1={-a.cy} x2={b.cx} y2={-b.cy}
-                  stroke={COLORS.amber} strokeWidth={preview.px(1)} strokeDasharray={`${preview.px(4)} ${preview.px(3)}`} opacity="0.55" />;
+                  stroke={c.kind === 'window' ? '#7fd6ff' : COLORS.amber} strokeWidth={preview.px(1)}
+                  strokeDasharray={c.kind === 'window' ? `${preview.px(1.5)} ${preview.px(3)}` : `${preview.px(4)} ${preview.px(3)}`} opacity="0.55" />;
               })}
               {generated.things.map((t, i) => {
                 const isP1 = t.type === 1, isExit = t.type === 32000;
@@ -10807,7 +11681,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
             </svg>
             <div style={{ fontFamily: monoStack, fontSize: 12, lineHeight: 1.7, minWidth: 200 }}>
               <div><span style={{ color: COLORS.textDim }}>rooms:</span> {generated.rooms.length}</div>
-              <div><span style={{ color: COLORS.textDim }}>corridors:</span> {generated.connections.length}</div>
+              <div><span style={{ color: COLORS.textDim }}>corridors:</span> {generated.connections.filter(c => c.kind !== 'window').length}</div>
               {(() => {
                 const rep = generated.report;
                 const catOf = (t) => (SHAPESHIFTER_THING_LOOKUP.get(t.type) || {}).cat;
@@ -10822,6 +11696,8 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
                   <div><span style={dim}>ammo:</span> {rep.hp ? (rep.ammoDamage / rep.hp).toFixed(1) + '× monster health' : '—'}</div>
                   <div><span style={dim}>weapons:</span> {rep.weapons.length ? rep.weapons.join(', ') : '—'}</div>
                   <div><span style={dim}>key doors:</span> {rep.locks.length ? rep.locks.join(', ') : 'none'}</div>
+                  {rep.height && heightText(rep.height) !== 'flat'
+                    ? <div><span style={dim}>heights:</span> {heightText(rep.height)}</div> : null}
                 </>);
               })()}
               <div><span style={{ color: COLORS.cyan }}>● P1</span> <span style={{ color: COLORS.textDim }}>start</span></div>

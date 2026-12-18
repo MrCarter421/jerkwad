@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.60** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.61** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -21,6 +21,9 @@ CLAUDE.md        — this file.
 .claude/skills/doom-level-design/SKILL.md
                  — the level-design rules the director follows, with sources.
                    Read it before touching thing placement, key doors or a structure.
+.claude/skills/doom-verticality/SKILL.md
+                 — height: the elevation plan, stairs, lifts, windows, terraces.
+                   Read it before touching anything that changes a floor.
 ```
 
 ### Branches
@@ -248,6 +251,43 @@ Rules and numbers are in SKILL.md §7b. In the generator:
   summarises it in `report.light`.
 - Pitfall met twice here: `rooms.map(roomBBox)` passes the INDEX as `shrink`.
 
+## Height: the elevation plan (V0.61)
+
+Rules, numbers and sources are in `.claude/skills/doom-verticality/SKILL.md`. In short:
+
+- **`opts.relief`**: `flat` | `rolling` | `steep` -> `RELIEFS`. Flat skips the whole pass
+  and is byte-identical to V0.60 (checked with the two new presets held out of the
+  pool). A room may carry a pinned floor (`elev`, via `clampElev`); pins on a flat level
+  run the pass as `manual`, where only pinned rooms move.
+- **Pass 5** — plateaus (rooms that overlap or touch) walked from the start room, a step
+  per corridor clipped to what the corridor's length can carry, loops relaxed, then
+  terraces inside each plateau (one <= 24 step per ring of rooms, so 5b no longer
+  equalises a fused group's floors when there is relief or a pin).
+- **Corridors carry the difference**: door (own room's floor) · landing · treads ·
+  landing · door, risers `[8, 16…]`, or landing · lift · landing (SR 62 on the low face
+  with FRONT = the landing, WR 88 at the top, the lift rests high). `co.pieces` /
+  `co.bodySet` replace the single body sector on a climbing corridor.
+- **`MAX_LIFTS = 20`** corridor lifts a level: vanilla moves 30 platforms at once, and a
+  monster can trigger 88.
+- **Windows** are connections with `kind: 'window'`: the higher room gets a 128-wide
+  gallery across the gap ending in a slot with a 32 sill. Block-monsters, never
+  impassable, no middle texture. Placed AFTER the connectivity guarantee.
+  `etherProposeWindows` (no RNG) proposes them whenever the director has relief;
+  unbuilt ones are pruned from `connections`; `dirGraph` ignores them.
+- **Own RNG** (`erand`). Never call `rand()` from height code: the plan view must not
+  depend on the relief.
+- **`map.heightPlan`** / `heightText()` -> `report.height`, the EtherWad panel, the
+  ShapeShifter BUILD hint, the arena stats line.
+- **Dials**: EtherWad Relief select (default rolling), ShapeShifter cycling button
+  (default flat; a hand-off sets it), arena Terrain select (default rolling).
+  ShapeShifter also has FLOOR ▼ / ▲ on a selected room and a WINDOW link kind.
+- **EtherWad draws one `seed` per level** and hands it over with the relief;
+  ShapeShifter keeps building with it (`levelSeedRef`), so the floors things were placed
+  on are the floors they stand on after BUILD.
+- New presets: **Terraced Heights** (`terraces`) and **Sunken Court** (`sunkencourt`).
+  Adding them changed which rooms every seed picks — levels are not comparable with
+  V0.60 seed for seed, only engine for engine (`OLDPOOL=1` in the signature script).
+
 ## The arena: styles and hand-made levels (V0.60)
 
 All in the engine (`arena*` functions, exported by `build_engine.js`); `arena/index.html`
@@ -257,12 +297,16 @@ only calls them.
   (`ARENA_STYLES`: corridor / mixed / overlap) is the seed's two low bits
   (`arenaSeedWithStyle`, `arenaStyleOfSeed`) — no fourth number, no relay change.
   `arenaBuildLevel(seed, rooms, enemies)` is the one call host and joiner make.
+  **V0.61: the relief is the next two bits** (`ARENA_RELIEFS`, `arenaReliefOfSeed`;
+  `arenaSeedWithStyle(seed, style, relief)` clears four low bits, and no relief named
+  means flat). Host and joiner must run the same engine: a V0.60 joiner would build a
+  flat level from a steep seed, and nothing checks for that yet.
 - **A hand-made level travels as a description**, not a WAD: `arenaPackLevel` (JSON ->
   deflate -> base64url, <= 60000 chars) on the host, `arenaUnpackLevel` (inflate with a
   2 MB ceiling) on the joiner, and both then call `arenaBuildCustom`.
 - **`arenaSanitizeLevel` is the trust boundary.** It rebuilds the spec field by field
   from a whitelist (ids, three room types, known features, clamped sizes, texture-name
-  pattern, capped lists). Nothing from the relay — or from localStorage — reaches the
+  pattern, capped lists; V0.61: room `elev`, link kind `window`, level `relief`). Nothing from the relay — or from localStorage — reaches the
   generator without going through it. Add a room field? Add it there or it is dropped.
 - **`arenaBuildCustom`** keeps what the author placed; stocks a level that has only
   markers; otherwise adds just P2–P4, deathmatch starts (if < 4) and an exit (if none).
@@ -347,6 +391,8 @@ MODE=sp node scripts/check-engine-boot.js 24   # ...and a single-player level wi
 node scripts/check-spawns.js            # no player start inside solid geometry / without headroom
 node scripts/check-reachability.js      # every room reachable from P1 through doors/teleporters
 node scripts/check-fusion.js            # EVERY preset fused with a plain room, from every side
+node scripts/check-heights.js           # stairs climb, lifts can be called, windows are for looking, every room both ways
+STYLE=mixed node scripts/check-heights.js 10 16     # ...terraces in overlapped rooms (and STYLE=overlap)
 node scripts/check-light.js 30 14       # the light plan: doorways, depth, seams, hazards, effects
 MOOD=dark node scripts/check-light.js 30 14      # ...and the other two moods (bright | dark)
 # the editor's overlapped path — every check takes FUSE=<0..1>, and all are hard failures now
@@ -358,9 +404,16 @@ FUSE=0.25 node scripts/check-skybleed.js 12 14
 # the arena's other two styles — STYLE=mixed|overlap works on every validator
 STYLE=mixed node scripts/check-void.js 20 24
 STYLE=overlap node scripts/check-reachability.js
-node scripts/check-arena.js             # styles in the seed, hand-made levels rebuild byte for byte, hostile input
+# height — RELIEF=rolling|steep works on every validator, alone or with STYLE= / FUSE=
+RELIEF=steep node scripts/check-void.js 20 24
+RELIEF=steep node scripts/check-tutti.js 12 24
+RELIEF=steep STYLE=mixed node scripts/check-reachability.js
+RELIEF=rolling node scripts/check-fusion.js
+RELIEF=steep node scripts/check-engine-boot.js 60
+node scripts/check-arena.js             # styles + relief in the seed, hand-made levels rebuild byte for byte, hostile input
 node scripts/check-relay-lobby.mjs      # the relay's lobby code on in-memory storage
 node scripts/check-arena-flow.mjs       # arena page + editor + that lobby, in a browser: host WAD == joiner WAD
+node scripts/check-editor-heights.mjs   # FLOOR pin, WINDOW link, relief button, EtherWad Relief -> editor, in a browser
 node scripts/check-player-input.js      # the wheel and STRAFE | RUN bar, real multi-touch
 ```
 
@@ -380,6 +433,16 @@ because it was inspecting field names the map never had (`frontSidedef` instead 
 `front`) or forgiving the exact case it was written to catch. Always run a *negative
 control*: rebuild the engine with the fix reverted and confirm the number moves.
 `check-skybleed.js` honours `JERKWAD_ENGINE=<path>` for precisely this.
+`ENGINE_SRC=<patched copy of wad_editor.jsx> ENGINE_OUT=<file> node scripts/build_engine.js`
+builds the broken engine without touching `arena/engine.js` (V0.61; the ten controls
+run for `check-heights.js` are listed in the verticality skill).
+
+**And a statistic needs its noise measured.** `check-light.js` compared the average
+light of rooms near the start with rooms far from it, bar 8, measured 8 — it had been
+passing on the edge. Adding one dim preset to the pool moved the average three points
+and failed it with the falloff intact. It now compares each room with the average for
+its own theme, prints the standard error, and its bar sits between the engine (+5 to
++13) and the same engine with the depth slope removed (-5 to +1).
 
 **Headless generator harness** (no browser): esbuild-transform `wad_editor.jsx` to CJS,
 stub React, append `module.exports = { generateShapeShifterMap, buildSectorLoops, ... }`,
@@ -419,6 +482,27 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.61: **height — an elevation plan, stairs, lifts, windows, terraces and towers.**
+  - *The plan*: a relief dial (flat / rolling / steep) in all three apps; rooms at
+    different floors, the start at zero, steps clipped to what each corridor can carry.
+    16 rooms span ~150 (rolling) / ~380 (steep) in the corridor style.
+  - *Climbs*: stair corridors (8 then 16 risers, 32–64 treads) and lift corridors
+    (62 / 88), at most 20 lifts a level. Ridden and climbed in the real engine.
+  - *Windows*: a gallery in the higher room looking down into the next; EtherWad and
+    the arena propose them, ShapeShifter has a WINDOW link.
+  - *Terraces*: overlapped rooms keep their own floors, one step apart.
+  - *Structures*: Terraced Heights (three terraces, zig-zag stairs, two towers) and
+    Sunken Court (gallery round a sunken floor).
+  - *Editor*: FLOOR ▼ / ▲ pins a room; the header now fits a 360-wide phone (the fifth
+    button had pushed BUILD off the edge).
+  - *Arena*: Terrain select, relief in seed bits 2–3, auto re-roll when a 100-room
+    level lands a few percent over the blockmap limit.
+  - *Validators*: `check-heights.js`, `check-editor-heights.mjs`; `RELIEF=` on all the
+    others; `check-reachability.js` models lifts; `check-light.js` recognises stair
+    landings at doors and judges depth within a theme; `check-arena.js` section F.
+  - *Found on the way*: a pin on the start room raised the whole level (AUTO rooms
+    inherited it); EtherWad's panel never showed heights; label-less rooms drew
+    "undefined" on the canvas.
 - V0.60: **arena level styles, hand-made arena levels, and a motion wheel.**
   - *Styles*: corridors / mixed (complexes joined by corridors) / overlapped, carried in
     the seed's low bits. `placeOverlap` replaces the old "78–92% of a span at a random
@@ -512,7 +596,8 @@ rooms didn't work". What we do about it:
 
 Measured capacity (blockmap %): corridor-only ~290 words/room -> ~105 rooms; 45% overlap
 ~180/room -> ~180 rooms; 70% overlap ~130/room -> ~250 rooms. The arena (corridor-only)
-is 86% at 100 rooms, worst seed 93%.
+measured 91% at 100 rooms in V0.61 (worst of 6 seeds 98%); relief adds lines — rolling
+93% (100), steep 96% (104) — which is why the arena page re-rolls an over-limit seed.
 
 **To go past this the ENGINE has to change, not the generator**: read blockmap offsets
 unsigned (doubles it) or build the blockmap in-engine as Boom does (removes it), then
@@ -546,6 +631,16 @@ Classic Doom combat-space ideas, applied when adding a structure:
   and `check-traps.js` enforce this.
 
 ## Known issues / next ideas
+
+- **Overlapped rooms only terrace.** Rooms that are fused differ by one <= 24 step; a
+  real flight between two fused rooms needs a band of treads cut into one of them on the
+  grid. Not built — so the overlapped style is the gentlest of the three.
+
+- **No engine handshake in the arena.** Relief is in the seed; a joiner on an older
+  build would rebuild a different level. Deploy the page and engine together.
+
+- **The director does not use height yet.** Nothing is placed BECAUSE a spot overlooks
+  another (no snipers in galleries, no prize on a tower).
 
 - **Fusion still drops some things.** ziggurat, lift, terrain and crusher features are
   stripped when fused; an amphitheater loses its bowl (deep terrain is all-or-nothing);

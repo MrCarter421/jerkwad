@@ -74,6 +74,14 @@
         </select>
       </div>
       <div>
+        <label class="lbl">Terrain</label>
+        <select id="relief" style="width:100%">
+          <option value="flat">Flat — every room on one level</option>
+          <option value="rolling" selected>Rolling — stairs, terraces, windows</option>
+          <option value="steep">Steep — long flights, lifts, big drops</option>
+        </select>
+      </div>
+      <div>
         <label class="lbl">Level name</label>
         <input type="text" id="lvlname" maxlength="24" placeholder="MY ARENA" value="">
       </div>
@@ -166,6 +174,10 @@ const quantumSeed = () => {
 // mixed / overlap) is not a fourth number: it rides in the seed's low bits.
 const buildArena = (seed, roomCount, enemyCount) => E.arenaBuildLevel(seed, roomCount, enemyCount);
 const STYLE_LABEL = { corridor: 'corridors', mixed: 'mixed', overlap: 'overlapped' };
+// The TERRAIN (flat / rolling / steep) rides in the next two bits of the seed,
+// the same way. An engine from before V0.61 has no such thing: hide the dial.
+const reliefOf = (seed) => (E.arenaReliefOfSeed ? E.arenaReliefOfSeed(seed) : 'flat');
+if (!E.arenaReliefOfSeed) $('relief').parentNode.style.display = 'none';
 
 let current = null;   // { seed, roomCount, enemyCount, built, map, wadBuf, budget, custom }
 
@@ -179,13 +191,17 @@ function show(built, info, ms) {
   // perfectly and then Doom's collision reads garbage in the far end of it.
   const budget = E.measureBudget ? E.measureBudget(E.buildWad.lastStats.MAP01) : null;
   current = { ...info, built, map, wadBuf, budget };
-  $('genstat').textContent = (info.custom ? 'hand-made' : 'seed ' + info.seed + ' · ' + STYLE_LABEL[E.arenaStyleOfSeed(info.seed)])
+  const hp = map.heightPlan, ht = (hp && E.heightText) ? E.heightText(hp) : '';
+  $('genstat').textContent = (info.custom ? 'hand-made' : 'seed ' + info.seed + ' · ' + STYLE_LABEL[E.arenaStyleOfSeed(info.seed)]
+      + (reliefOf(info.seed) !== 'flat' ? ' · ' + reliefOf(info.seed) : ''))
+    + (ht && ht !== 'flat' ? ' · ' + ht : '')
     + ' · ' + built.rooms.length + ' rooms · ' + map.sectors.length + ' sectors · '
     + map.linedefs.length + ' lines · ' + (wadBuf.byteLength >> 10) + ' KB · ' + ms + ' ms'
     + (budget ? ' · engine budget ' + budget.pct + '% (' + budget.worst.label + ')' : '');
   const over = !!(budget && budget.level === 'over');
   $('genstat').style.color = over ? '#ff5c5c' : (budget && budget.level === 'warn') ? '#ff9d3d' : '';
-  if (over) $('hint').textContent = E.budgetText(budget) + (info.custom ? ' Remove some rooms in the editor.' : ' Lower ROOMS and generate again.');
+  if (over) $('hint').textContent = E.budgetText(budget) + (info.custom ? ' Remove some rooms in the editor.'
+    : ' Lower ROOMS' + (reliefOf(info.seed) !== 'flat' ? ', pick a flatter TERRAIN' : '') + (E.arenaStyleOfSeed(info.seed) !== 'overlap' ? ' or a more overlapped STYLE' : '') + ', and generate again.');
   else if (info.custom && built.report && built.report.notes.length) $('hint').textContent = 'Custom level: ' + built.report.notes.join('; ') + '.';
   $('play').disabled = over;
   $('edit').disabled = false;
@@ -197,10 +213,21 @@ function show(built, info, ms) {
 function generate(seed) {
   const roomCount = +$('rooms').value;
   const enemyCount = +$('enemies').value;
-  // a fresh seed carries the chosen style; a given one keeps its own
-  seed = seed || E.arenaSeedWithStyle(quantumSeed(), $('style').value);
-  const t0 = performance.now();
-  const built = buildArena(seed, roomCount, enemyCount);
+  // a fresh seed carries the chosen style and terrain; a given one keeps its own
+  const fresh = !seed;
+  const overLimit = (b) => { if (!E.measureBudget) return false;
+    E.buildWad({ MAP01: b.map }); const m = E.measureBudget(E.buildWad.lastStats.MAP01); return !!(m && m.level === 'over'); };
+  let built, t0, tries = 0;
+  for (;;) {
+    if (fresh) seed = E.arenaSeedWithStyle(quantumSeed(), $('style').value, $('relief').value);
+    t0 = performance.now();
+    built = buildArena(seed, roomCount, enemyCount);
+    // At the top of the slider a corridor level with stairs in it is within a
+    // few percent of the blockmap limit: about one seed in six lands over
+    // it. That is the seed's luck, not the settings', so roll again (three
+    // times) before telling anyone to change something.
+    if (!fresh || roomCount < 80 || ++tries > 3 || !overLimit(built)) break;
+  }
   try { localStorage.removeItem('jerkwadArenaLevel'); } catch (e) {}
   return show(built, { seed, roomCount, enemyCount, custom: null }, Math.round(performance.now() - t0));
 }
@@ -229,7 +256,8 @@ function openEditor(withLevel) {
       const b = current.built;
       localStorage.setItem('jerkwadArenaEdit', JSON.stringify({
         rooms: b.rooms, connections: b.connections, things: b.things,
-        seed: current.seed, mood: current.custom ? current.custom.mood : 'classic' }));
+        seed: current.seed, mood: current.custom ? current.custom.mood : 'classic',
+        relief: current.custom ? current.custom.relief : reliefOf(current.seed) }));
     } else localStorage.removeItem('jerkwadArenaEdit');
   } catch (e) { $('hint').textContent = 'could not hand the level to the editor: ' + e.message; return; }
   location.href = '../?arena=1';

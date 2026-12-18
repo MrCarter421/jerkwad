@@ -97,6 +97,10 @@ so skills 1–2 see 60 % and 4–5 see 140 % — exactly, level-wide. Pickups ar
 
 ## 7. Geometry habits the references insist on
 
+(Floor heights, stairs, lifts, windows and terraces have their own skill since V0.61:
+`.claude/skills/doom-verticality/SKILL.md`. Read it before touching anything that
+changes a floor.)
+
 - Height is advantage; make reaching it a choice. Low cover (≈ 40) stops shots without
   hiding a standing player. Never cover dead centre — that is where a start lands.
 - Risk and reward: the good ground sits behind a hazard.
@@ -143,6 +147,7 @@ the plan draws from its own RNG, so a seed builds the same walls at every mood.
 | Wall labelling | pillar / pad / exit-post host lookup | `check-void.js`, `check-structures.js` |
 | Light plan | pass 5d (`MOODS`, `lightDepth`, `seamPairs`), final pass, `map.lightPlan` | `check-light.js` (and `MOOD=dark`, `FUSE=0.45`) |
 | What survives fusion | `fusedFeatureFate`, `FUSE_ISLAND`, `FUSE_RING` | `check-fusion.js` |
+| Height: relief, stairs, lifts, windows, terraces | pass 5 / 5a — see the `doom-verticality` skill | `check-heights.js`, and `RELIEF=rolling|steep` on every validator |
 | Real engine | — | `MODE=sp node scripts/check-engine-boot.js 24` |
 
 Negative control for any of them: `JERKWAD_ENGINE=<old bundle> node scripts/check-….js`.

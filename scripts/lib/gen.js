@@ -41,7 +41,9 @@ function arenaBuild(E, opts = {}) {
   if (style === 'mixed') { base.complexes = true; base.fuseChance = 0; }
   else if (style === 'overlap') base.fuseChance = 1;
   if (E.etherBuildLevel) {
-    const b = E.etherBuildLevel({ ...base, seed, mode: opts.mode || 'arena', mood: opts.mood });
+    // RELIEF=rolling|steep puts ANY validator on levels with real height.
+    const relief = opts.relief || process.env.RELIEF || undefined;
+    const b = E.etherBuildLevel({ ...base, seed, mode: opts.mode || 'arena', mood: opts.mood, relief });
     return { lvl: { rooms: b.rooms, connections: b.connections, things: b.things },
       map: b.map, things: b.things, report: b.report, seed };
   }

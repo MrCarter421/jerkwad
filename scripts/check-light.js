@@ -32,10 +32,17 @@ const SEEDS = parseInt(process.argv[2] || '12', 10);
 const ROOMS = parseInt(process.argv[3] || '14', 10);
 const FUSE = parseFloat(process.env.FUSE || '0');
 const MOOD = process.env.MOOD || undefined;   // bright | classic | dark
-// How much darker the far third must be than the near third, on average.
-// Bright is flat on purpose. So are heavily overlapped levels: CONTINUITY
-// (one floor, no hard line) outranks DEPTH, and a complex is one floor.
-const DEPTH_GAP = (MOOD === 'bright' || process.env.STYLE || FUSE >= 0.6) ? 4 : 8;
+// DEPTH: how much brighter "near the start" has to read than "far from it",
+// each room measured against the average for its own theme. The plan's
+// slope is small on purpose (classic: 32 across the whole level, before the
+// door-contrast and seam passes pull neighbours back together) and bright
+// is flatter still. Measured over 30 levels, standard error 2-3:
+//                      corridor   mixed   overlap   FUSE .45/.7   bright
+//     with the slope      +7       +11      +10      +12 / +13    +5..+9
+//     slope removed       -4        -1       -1       +0 /  0     -3..+1
+// (with no slope the far rooms come out BRIGHTER: the exit's light pulls
+// the rooms round it up.) The bar sits between the two rows.
+const DEPTH_GAP = MOOD === 'bright' ? 2 : 3;
 const DR = new Set([1, 26, 27, 28, 31, 32, 33, 34]), KEYED = new Set([26, 27, 28, 32, 33, 34]);
 const STROBES = new Set([2, 3, 4, 12, 13]), LIGHTFX = new Set([1, 2, 3, 8, 12, 13, 17]);
 
@@ -43,6 +50,14 @@ const fails = new Map();
 const fail = (kind, where) => { const f = fails.get(kind) || { n: 0, first: where }; f.n++; fails.set(kind, f); };
 let levels = 0, keyDoors = 0, pads = 0, doors = 0, seams = 0, fx = 0, roomsSeen = 0;
 const nearL = [], farL = [];
+// DEPTH is judged within a theme. Rooms have their own base light (a
+// catacomb sits near 120, a reactor near 190), so the plain average of
+// "rooms near the start" against "rooms far from it" moves with whichever
+// themes the seeds happened to put at each end: adding one dim preset to the
+// pool moved it three points and failed this check with the falloff intact.
+// byTheme holds every counted room as { feature, band, light }; the verdict
+// compares each room with the average for its own theme.
+const byTheme = [];
 
 for (let i = 1; i <= SEEDS; i++) {
   const mode = i % 2 ? 'sp' : 'arena';
@@ -80,12 +95,17 @@ for (let i = 1; i <= SEEDS; i++) {
   if (bands.size < 5 || hi - lo < 80) fail('a flat-lit level', `${tag} ${bands.size} bands, ${lo}..${hi}`);
 
   // DOORS, KEY DOORS, CORRIDORS
+  const climbPieces = new Set();
+  for (const c of (map.heightPlan && map.heightPlan.corridors) || []) for (const p of c.pieces || []) climbPieces.add(p.sec);
   for (const id of body) {
     const around = [...(nb.get(id) || [])].map(x => sec.get(x)).filter(s => s && open(s));
     if (around.length < 2) continue;
     doors++;
     // the corridor is the neighbour that touches another door body as well
-    const cor = around.find(s => [...(nb.get(s.id) || [])].some(x => x !== id && body.has(x)));
+    // — or, in a corridor that climbs (V0.61), the landing: a flight of
+    // stairs has a door at each END, not two doors on one sector
+    const cor = around.find(s => climbPieces.has(s.id)) ||
+      around.find(s => [...(nb.get(s.id) || [])].some(x => x !== id && body.has(x)));
     const lintel = around.find(s => s !== cor);
     if (!cor || !lintel) continue;
     if (lintel.light - cor.light < 16) fail('a doorway no brighter than its corridor', `${tag} door ${id}: lintel ${lintel.light}, corridor ${cor.light}`);
@@ -111,7 +131,11 @@ for (let i = 1; i <= SEEDS; i++) {
     if (!s) return;                                   // wholly covered by later rooms
     roomOf.set(r.outer, k); roomsSeen++;
     if (!r.pinned && s.light !== Math.max(96, r.light)) fail('the plan and the map disagree', `${tag} room ${k}: plan ${r.light}, sector ${s.light}`);
-    if (!r.outdoor && !r.pinned && r.feature !== 'liminal') (r.depth <= 0.34 ? nearL : r.depth >= 0.66 ? farL : []).push(s.light);
+    if (!r.outdoor && !r.pinned && r.feature !== 'liminal') {
+      const band = r.depth <= 0.34 ? 'near' : r.depth >= 0.66 ? 'far' : 'mid';
+      (band === 'near' ? nearL : band === 'far' ? farL : []).push(s.light);
+      byTheme.push({ feature: r.feature, band, light: s.light });
+    }
     if (k === plan.start) {
       if (s.light < 160 && !r.pinned) fail('a start room darker than 160', `${tag} ${s.light}`);
       if (LIGHTFX.has(s.special)) fail('a start room that flickers', `${tag} special ${s.special}`);
@@ -138,7 +162,17 @@ const mean = a => a.length ? a.reduce((t, v) => t + v, 0) / a.length : 0;
 console.log(`  ${levels} levels x ${ROOMS} rooms${FUSE ? ', ' + Math.round(FUSE * 100) + '% overlap' : ''}${MOOD ? ', mood ' + MOOD : ''}`);
 console.log(`  doors ${doors}  key doors ${keyDoors}  teleporter pads ${pads}  open seams ${seams}  sectors with a light effect ${fx}`);
 console.log(`  indoor rooms near the start: ${mean(nearL).toFixed(0)} (${nearL.length})   far from it: ${mean(farL).toFixed(0)} (${farL.length})`);
-if (nearL.length >= 10 && farL.length >= 10 && mean(farL) > mean(nearL) - DEPTH_GAP) fail('far rooms are not darker than near ones', `near ${mean(nearL).toFixed(0)}, far ${mean(farL).toFixed(0)}`);
+{
+  // each room against its own theme's average, then near against far
+  const sum = new Map();
+  for (const r of byTheme) { const t = sum.get(r.feature) || { n: 0, t: 0 }; t.n++; t.t += r.light; sum.set(r.feature, t); }
+  const off = (band) => byTheme.filter(r => r.band === band && sum.get(r.feature).n >= 4).map(r => r.light - sum.get(r.feature).t / sum.get(r.feature).n);
+  const near = off('near'), far = off('far'), gap = mean(near) - mean(far);
+  const vr = (a) => { const m = mean(a); return a.length > 1 ? a.reduce((t, v) => t + (v - m) * (v - m), 0) / (a.length - 1) : 0; };
+  const se = Math.sqrt(vr(near) / Math.max(1, near.length) + vr(far) / Math.max(1, far.length));
+  console.log(`  the same theme, near against far: ${gap >= 0 ? '+' : ''}${gap.toFixed(1)} brighter near the start, ± ${se.toFixed(1)} (${near.length} / ${far.length} rooms)`);
+  if (near.length >= 10 && far.length >= 10 && gap < DEPTH_GAP) fail('far rooms are not darker than near ones of the same theme', `near ${mean(near).toFixed(1)}, far ${mean(far).toFixed(1)} against the theme's average: gap ${gap.toFixed(1)} ± ${se.toFixed(1)}, want ${DEPTH_GAP}`);
+}
 if (roomsSeen && fx > roomsSeen * 0.6) fail('light effects everywhere', `${fx} effects for ${roomsSeen} rooms`);
 if (!fails.size) { console.log('\nOK — lit doorways, dim corridors, pulsing locks and pads, darker with depth, nothing black'); process.exit(0); }
 console.log('');

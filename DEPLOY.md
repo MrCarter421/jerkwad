@@ -14,7 +14,7 @@ machine** (not the cPanel terminal — see below).
 |---|---|---|
 | 1 Preflight | Node ≥ 16, esbuild (offers to install), branch, uncommitted changes | missing toolchain |
 | 2 Build | `build_app` → `build_html` → `build_engine` | build error, or version not embedded |
-| 3 Validate | the five generator validators | failures (asks first) |
+| 3 Validate | the whole battery — 41 checks since V0.61 (geometry, design, light, fusion, height, the arena, the browser flows, the real engine); roughly ten minutes | failures (asks first) |
 | 4 Stage | copies the publish manifest into `dist/` | anything not in the manifest |
 | 5 Package | `dist-jerkwad.zip` | — |
 | 6 Upload | rsync / sftp / ftp, or hands you the zip | — |

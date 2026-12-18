@@ -6,6 +6,7 @@
 // requests to it are intercepted and answered from there.
 //
 //   1. each level style generates, and says which style it is
+//  1b. each terrain generates, rides in the seed, and survives the editor
 //   2. EDIT IN SHAPESHIFTER opens the editor with the level; ARENA brings it
 //      back as a hand-made level with nothing lost
 //   3. BUILD MY OWN -> place a room -> ARENA -> the arena stocks it
@@ -94,6 +95,8 @@ const click = (page, re) => page.evaluate((src) => {
 }, re.source);
 const state = (page) => page.evaluate(() => typeof current !== 'undefined' && current && ({
   seed: current.seed, rooms: current.built.rooms.length, things: current.map.things.length, sectors: current.map.sectors.length,
+  relief: current.map.heightPlan ? current.map.heightPlan.relief : null,
+  climbs: current.map.heightPlan ? current.map.heightPlan.stairs + current.map.heightPlan.lifts : 0,
   custom: !!current.custom, stat: document.getElementById('genstat').textContent, hint: document.getElementById('hint').textContent,
   tag: getComputedStyle(document.getElementById('customtag')).display !== 'none',
   types: [1, 2, 3, 4].map(n => current.map.things.filter(t => t.type === n).length).join(''),
@@ -127,7 +130,20 @@ try {
     want(st && st.types === '1111' && st.dm >= 4, style + ': four player starts and deathmatch starts');
     if (process.env.SHOTS) await (await host.$('#mapview')).screenshot({ path: path.join(process.env.SHOTS, 'arena-' + style + '.png') });
   }
-  // 2 ---- EDIT round trip (the overlap level from step 1)
+  // 1b ---- terrain (V0.61): the dial, the seed's next two bits, the level
+  for (const relief of ['flat', 'steep', 'rolling']) {
+    await setSel(host, 'style', 'corridor'); await setSel(host, 'relief', relief);
+    await click(host, /GENERATE/); await sleep(300);
+    const st = await state(host);
+    want(st && ((st.seed >>> 2) & 3) === ['flat', 'rolling', 'steep'].indexOf(relief), relief + ': the seed carries the terrain');
+    want(st && st.relief === relief, relief + ': the level was built with it (' + (st && st.relief) + ')');
+    want(st && (relief === 'flat' ? (st.climbs === 0 && !/floors span/.test(st.stat)) : (st.climbs > 0 && st.stat.includes(relief) && /floors span/.test(st.stat))),
+      relief + ': the stats line says what was built (' + (st && st.stat.slice(0, 90)) + ')');
+    if (process.env.SHOTS) await (await host.$('#mapview')).screenshot({ path: path.join(process.env.SHOTS, 'arena-terrain-' + relief + '.png') });
+  }
+  // back to an overlapped level, on rolling ground, for the round trip
+  await setSel(host, 'style', 'overlap'); await click(host, /GENERATE/); await sleep(300);
+  // 2 ---- EDIT round trip (that overlap level)
   const before = await state(host);
   await Promise.all([host.waitForNavigation({ waitUntil: 'load' }), click(host, /EDIT IN SHAPESHIFTER/)]);
   await host.waitForFunction(() => /Arena level loaded/.test(document.body.innerText), { timeout: 15000 }).catch(() => {});
@@ -146,6 +162,7 @@ try {
   await toArena(host);
   const after = await state(host);
   want(after && after.custom && after.tag && after.stat.startsWith('hand-made'), 'back in the arena it is shown as a CUSTOM LEVEL');
+  want(after && after.relief === before.relief && before.relief === 'rolling', 'the terrain comes back with it (' + before.relief + ' -> ' + (after && after.relief) + ')');
   want(after && after.rooms === before.rooms && after.things === before.things && after.sectors === before.sectors,
     'an unedited round trip loses nothing (rooms ' + before.rooms + '->' + (after && after.rooms) + ', things ' + before.things + '->' + (after && after.things) + ', sectors ' + before.sectors + '->' + (after && after.sectors) + ')');
   // 4 ---- publish the hand-made level, join from a second browser
@@ -166,9 +183,11 @@ try {
   const joinSha = await wadSha(joiner);
   want(hostSha && hostSha === joinSha, 'HAND-MADE: host and joiner hold the same WAD (' + hostSha + ' vs ' + joinSha + ')');
   // 5 ---- a generated mixed level, same proof
-  await setSel(host, 'style', 'mixed'); await click(host, /GENERATE/); await sleep(300);
+  // (steep: the joiner has to find the lifts in the seed, nowhere else)
+  await setSel(host, 'style', 'mixed'); await setSel(host, 'relief', 'steep'); await click(host, /GENERATE/); await sleep(300);
   const g = await state(host);
   want(g && !g.custom && !g.tag, 'GENERATE drops the hand-made level');
+  want(g && g.relief === 'steep' && g.climbs > 0, 'the generated level is a steep one (' + (g && g.relief) + ', ' + (g && g.climbs) + ' climbs)');
   await click(host, /^PLAY$/); await sleep(1500);
   const hostSha2 = await wadSha(host);
   await joiner.reload({ waitUntil: 'load' });

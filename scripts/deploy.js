@@ -198,11 +198,28 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
         ['mixed style: walls + sectors', ['scripts/check-void.js', '10', '20'], { STYLE: 'mixed' }],
         ['mixed style: reachability', ['scripts/check-reachability.js'], { STYLE: 'mixed' }],
         ['overlap style: reachability', ['scripts/check-reachability.js'], { STYLE: 'overlap' }],
+        // height (V0.61): the elevation plan itself, then the checks that
+        // matter most on ground that is not flat
+        ['height: stairs, lifts, windows', ['scripts/check-heights.js', '8', '14']],
+        ['height: mixed style',  ['scripts/check-heights.js', '6', '16'], { STYLE: 'mixed' }],
+        ['height: overlap style', ['scripts/check-heights.js', '6', '16'], { STYLE: 'overlap' }],
+        ['steep: walls + sectors', ['scripts/check-void.js', '10', '20'], { RELIEF: 'steep' }],
+        ['steep: cracks',        ['scripts/check-tjunctions.js', '6', '20'], { RELIEF: 'steep' }],
+        ['steep: riser textures', ['scripts/check-tutti.js', '8', '14'], { RELIEF: 'steep' }],
+        ['steep: no inescapable pits', ['scripts/check-traps.js', '8', '14'], { RELIEF: 'steep' }],
+        ['steep: sky bleed',     ['scripts/check-skybleed.js', '10', '14'], { RELIEF: 'steep' }],
+        ['steep: reachability',  ['scripts/check-reachability.js'], { RELIEF: 'steep' }],
+        ['steep: light plan',    ['scripts/check-light.js', '10', '20'], { RELIEF: 'steep' }],
+        ['steep: thing placement', ['scripts/check-design.js', '4'], { RELIEF: 'steep' }],
+        ['rolling, mixed style: walls + sectors', ['scripts/check-void.js', '10', '20'], { RELIEF: 'rolling', STYLE: 'mixed' }],
+        ['rolling: fused pairs', ['scripts/check-fusion.js'], { RELIEF: 'rolling' }],
         ['relay lobby (hand-made levels)', ['scripts/check-relay-lobby.mjs']],
         ['arena + editor + relay, in a browser', ['scripts/check-arena-flow.mjs']],
         ['player layout + audio', ['scripts/check-player-layout.js']],
         ['touch controls (wheel, strafe, run)', ['scripts/check-player-input.js']],
+        ['editor height controls, in a browser', ['scripts/check-editor-heights.mjs']],
         ['real engine loads a level', ['scripts/check-engine-boot.js', '30']],
+        ['real engine loads a steep level', ['scripts/check-engine-boot.js', '30'], { RELIEF: 'steep' }],
       ];
       let bad = 0;
       for (const [label, args, extraEnv] of CHECKS) {

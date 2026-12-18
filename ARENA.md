@@ -25,6 +25,19 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
   is buried, an older room keeps its centrepiece when it can, and nothing
   lands on a corridor's doorway. The style rides in the **two low bits of the
   seed**, so a joiner still needs only `{seed, rooms, enemies}`.
+- **Terrain** (V0.61) — how much the floors rise and fall:
+  - *Flat*: every room on one level, as before.
+  - *Rolling* (the default): rooms a few steps apart, short flights of stairs
+    in the corridors, overlapped rooms terraced one step at a time, and
+    **windows** — a gallery in the higher room that looks down into the next.
+  - *Steep*: long flights, **lifts** (press the face at the bottom; walk on at
+    the top), drops of a storey or more.
+  Every room stays reachable on foot, both ways. The terrain rides in the
+  seed's **next two bits** (bits 2–3), exactly as the style does, so the lobby
+  and the relay are unchanged and a joiner still needs only
+  `{seed, rooms, enemies}`. A hand-made level carries `relief` in its
+  description, with any floors you pinned in the editor and the windows you
+  drew. Rules and numbers: `.claude/skills/doom-verticality/SKILL.md`.
 - **EDIT IN SHAPESHIFTER / BUILD MY OWN** (V0.60) open the full editor
   (`../?arena=1`) with the level on screen, or empty. The editor's green
   **ARENA** button brings the level back here as a **CUSTOM LEVEL**. What you
@@ -40,11 +53,21 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
   relay rather than let joiners build the wrong map. What a joiner receives
   is treated as hostile: size-capped inflate, then rebuilt field by field
   from a whitelist (`arenaSanitizeLevel`) before the generator sees it.
-- **Size.** The rooms slider goes to 100. Measured at 100 rooms (blockmap, worst of 8
-  seeds): corridors 96%, mixed 71%, overlapped 43%. Corridor levels cost
-  about 290 blockmap words a room; 100 rooms measures 86% of the engine's hard limit
-  (worst seed 93%). GENERATE shows the measured budget and PLAY is disabled if a level
-  comes out over 100% — it would build and start, then lose collision at the far end.
+- **Size.** The rooms slider goes to 100. GENERATE shows the measured budget and PLAY
+  is disabled if a level comes out over 100% — it would build and start, then lose
+  collision at the far end. Measured at 100 rooms (blockmap, average and worst of 6
+  seeds, V0.61):
+
+  | | flat | rolling | steep |
+  |---|---|---|---|
+  | corridors | 91% (98) | 93% (100) | 96% (104) |
+  | mixed | 65% (72) | 65% (71) | 69% (73) |
+  | overlapped | 39% (44) | 40% (44) | 41% (51) |
+
+  Stairs and galleries are extra lines, so terrain costs a few percent; at the very top
+  of the slider about one steep corridor seed in six lands just over. GENERATE rolls
+  again (up to three times) when that happens, and only then asks for fewer rooms, a
+  flatter terrain or a more overlapped style.
 
 - **GENERATE** draws a 31-bit seed from `crypto.getRandomValues` and makes one
   call to the engine's `etherBuildLevel(..., mode: 'arena')` (rooms slider →

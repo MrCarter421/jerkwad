@@ -35,6 +35,29 @@ function analyze(map, opts) {
     adj.get(a).add(b);
   };
   let doorLines = 0, brokenDoors = 0, blockedByHeight = 0;
+  // LIFTS (V0.61). A tagged sector moved by a platform line rests at the
+  // TOP and travels down to the lowest floor beside it. You board it level
+  // from the top (that is the ordinary step rule), and from the bottom only
+  // if a 62 switch line faces the floor you are standing on — a use only
+  // works from a line's FRONT. Getting off works at any floor it passes.
+  const LIFT_LINES = new Set([10, 21, 62, 88, 120, 121, 122, 123]);
+  const liftTags = new Set();
+  for (const l of map.linedefs) if (LIFT_LINES.has(l.special) && l.tag) liftTags.add(l.tag);
+  const lifts = new Map();          // sector id -> { low, callers:Set<sector id> }
+  for (const s of map.sectors) if (s.tag && liftTags.has(s.tag) && s.ceilH > s.floorH) lifts.set(s.id, { low: s.floorH, callers: new Set() });
+  for (const l of map.linedefs) {
+    if (l.back === -1 || l.back == null) continue;
+    const f = sdById.get(l.front), k = sdById.get(l.back); if (!f || !k) continue;
+    for (const [me, other] of [[f.sector, k.sector], [k.sector, f.sector]]) {
+      const L = lifts.get(me); if (!L) continue;
+      const o = secById.get(other);
+      if (o && o.floorH < L.low) L.low = o.floorH;
+    }
+    if (l.special === 62 && l.tag) {
+      for (const [sid, L] of lifts) if (secById.get(sid).tag === l.tag) L.callers.add(f.sector);
+    }
+  }
+  let liftCount = lifts.size, liftsNoCall = 0;
   for (const l of map.linedefs) {
     if (l.back === -1 || l.back == null) continue;
     const fs_ = sdById.get(l.front), bs_ = sdById.get(l.back);
@@ -63,6 +86,19 @@ function analyze(map, opts) {
       continue;
     }
     if (l.flags & 1) continue;                  // impassable
+    if (lifts.has(A.id) !== lifts.has(B.id)) {
+      const Ls = lifts.has(A.id) ? A : B, N = Ls === A ? B : A, L = lifts.get(Ls.id);
+      if (N.ceilH <= N.floorH) continue;
+      // the lift level with N's floor (or as near as its travel allows)
+      const h = Math.max(L.low, Math.min(Ls.floorH, N.floorH));
+      const room = Math.min(N.ceilH, Ls.ceilH) - Math.max(N.floorH, h);
+      if (room < 56) { blockedByHeight++; continue; }
+      if (N.floorH - h <= 24) addEdge(Ls.id, N.id);               // off the lift
+      if (N.floorH + 24 >= Ls.floorH) addEdge(N.id, Ls.id);       // level with its rest: walk on
+      else if (h - N.floorH <= 24 && L.callers.has(N.id)) addEdge(N.id, Ls.id);   // call it down
+      else if (h - N.floorH <= 24) liftsNoCall++;
+      continue;
+    }
     // A closed sector reached via a DOOR line is a door body (it opens); a
     // closed sector with no door special is a solid pillar/slab. Door bodies
     // are handled above, so anything closed here really is solid.
@@ -198,6 +234,7 @@ function analyze(map, opts) {
     roomsTotal, roomsReached, unreachedRooms,
     roomPct: roomsTotal ? Math.round(100 * roomsReached / roomsTotal) : null,
     doorLines, brokenDoors, blockedByHeight, thingReach, exitReachable,
+    lifts: liftCount, liftsNoCall,
   };
 }
 module.exports = { loadEngine, mulberry32, analyze };

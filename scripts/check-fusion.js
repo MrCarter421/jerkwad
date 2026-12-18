@@ -68,7 +68,7 @@ function inspect(preset, arr, seed) {
   const oh = (other.type === 'square' ? Math.min(other.w, other.h) : other.r * 1.4) / 2;
   const px = sn(ox + (ox / d) * oh * 0.5), py = sn(oy + (oy / d) * oh * 0.5);
   let things = [{ type: 1, x: px, y: py, angle: 0, flags: 7 }];
-  let map = E.generateShapeShifterMap([main, other], [], things, { seed });
+  let map = E.generateShapeShifterMap([main, other], [], things, { seed, relief: process.env.RELIEF || undefined });
   const problems = [];
   if (arr.apart) {
     // Not fused: same sectors as the two rooms built on their own.
@@ -107,7 +107,7 @@ function inspect(preset, arr, seed) {
     }
     if (spot && (spot[0] !== px || spot[1] !== py)) {
       things = [{ type: 1, x: spot[0], y: spot[1], angle: 0, flags: 7 }];
-      map = E.generateShapeShifterMap([main, other], [], things, { seed });
+      map = E.generateShapeShifterMap([main, other], [], things, { seed, relief: process.env.RELIEF || undefined });
     }
   }
   const sec = new Map(map.sectors.map(s => [s.id, s])), sd = new Map(map.sidedefs.map(s => [s.id, s]));

@@ -1196,6 +1196,8 @@ function _generateDungeonOnce(opts) {
   const MAX_STEP = 24;     // Doom player can step up ≤24 without lift
   const CW = 64;           // canonical corridor width
   const TRIM_W = 16;       // perimeter trim ring width
+  const RIM_W = 32;        // sky rim width (see rimWidth)
+  const RIM_MAX = 416;     // ...and the tallest a rim's wall may be made to hold a neighbour's roof or a window
   const DOOR_THICK = 16;   // depth of the door body sector at each corridor end
   const INNER_INSET = 96;  // inner-feature inset from trim's inner edge
   // A fused room that keeps its centre feature may have had to pull it in
@@ -1882,6 +1884,9 @@ function _generateDungeonOnce(opts) {
     if (r.feature === 'terraces') {
       r.hasSky = true;
       r.ceilH = r.floorH + 704;
+      // ...but the WALL must not go up there with it (see "sky rim" below):
+      // 96 over the top terrace, and the towers stand clear of it.
+      r._skyRim = 3 * 48 + 96;
       r.light = pick([192, 208]);
       r.palette = { ...r.palette, ceil: 'F_SKY1',
         floor: pick(['GRASS1', 'RROCK19', 'FLAT5_4', 'RROCK16']),
@@ -1916,6 +1921,9 @@ function _generateDungeonOnce(opts) {
       // roof sectors were floor-above-ceiling (invalid data that only
       // looked right because sky-clipping hid it).
       r.ceilH = r.floorH + 512;
+      // The block's own wall is as tall as a house (sky rim, V0.62): the
+      // towers and skyscrapers stand over it, against the sky.
+      r._skyRim = 160;
       r.light = 208;
       r.palette = { ...r.palette, ceil: 'F_SKY1', floor: pick(['FLAT5_4', 'FLOOR0_1', 'FLAT1']) };
     }
@@ -2345,6 +2353,7 @@ function _generateDungeonOnce(opts) {
   const roomIsOutdoor = (r) => !!(r.palette && r.palette.ceil === 'F_SKY1');
   const snap8 = (v) => Math.max(0, Math.min(255, Math.round(v / 8) * 8));
   const lightDepth = rooms.map(() => null);   // 0 at the start .. 1 at the far end
+  const seamNb = rooms.map(() => []);         // rooms whose outline meets this one's (see seamPairs)
   let lightStart = -1, lightExit = -1;
   {
     // Which room holds a point (the later room where two overlap, as the grid has it).
@@ -2387,7 +2396,7 @@ function _generateDungeonOnce(opts) {
       const gp = (i) => grown[i] || (grown[i] = roomPoly(rooms[i], -16));
       for (let A = 0; A < rooms.length; A++) for (let B = A + 1; B < rooms.length; B++) {
         if (!bboxOverlap(boxes[A], boxes[B], 34)) continue;
-        if (convexOverlapDepth(gp(A), gp(B)) > 0) seamPairs.push([A, B]);
+        if (convexOverlapDepth(gp(A), gp(B)) > 0) { seamPairs.push([A, B]); seamNb[A].push(B); seamNb[B].push(A); }
       }
     }
     const steps = rooms.map(() => -1);
@@ -2467,7 +2476,7 @@ function _generateDungeonOnce(opts) {
     return id;
   };
 
-  rooms.forEach((r) => {
+  rooms.forEach((r, roomIdx) => {
     // Concentric trim layers stepping up toward the centre. Cap by room size
     // so the deepest inset polygon stays positive — small rooms get fewer
     // layers (or none) to avoid degenerate inverted-winding geometry.
@@ -2490,6 +2499,42 @@ function _generateDungeonOnce(opts) {
       floorTex: r.palette.floor, ceilTex: r.palette.ceil,
       light: r.light, special: r.special,
     });
+    // SKY RIM (V0.62). A yard with towers in it needs its sky plane far
+    // above them, and a one-sided wall is drawn from the floor to the
+    // ceiling of the sector in front of it — so the room's wall went all the
+    // way up too, 704 of it, the sky was never on screen and the towers
+    // stood against brown wall. The classic answer: a thin sector along the
+    // wall with its own LOW sky ceiling. The wall is as tall as that; the
+    // line between the two skies draws no upper (the renderer's sky rule,
+    // and ours in the resolve pass), so above the wall there is only sky,
+    // and whatever in the yard is taller than the wall stands against it.
+    // The rim is the same floor as the yard: nothing to step over. Doors
+    // and windows open out of the rim; everything in the yard still names
+    // outerId. RIM_W wide on a room drawn from its outline; on a fused room
+    // it is the grid cells at the wall, and behind each door (7a).
+    // One thing a low sky must never do is stand in front of a HIGHER roof:
+    // the renderer fills everything above a sky sector's ceiling with sky, so
+    // a roofed room beyond the rim would lose the top of its opening to it.
+    // The rim therefore comes up to the ceiling of any roofed room it shares
+    // a seam with (and, in the window pass, to the top of any window).
+    r.rimId = null;
+    if (r._skyRim && flatYard && r.palette.ceil === 'F_SKY1' && minDim >= 256) {
+      let rimCeil = r.floorH + r._skyRim;
+      for (const j of seamNb[roomIdx]) {
+        const o = rooms[j];
+        if (o && o.palette.ceil !== 'F_SKY1' && o.ceilH > rimCeil) rimCeil = o.ceilH;
+      }
+      // (a roof higher than RIM_MAX is left alone: on the grid the cells
+      // beside it stay yard, with the tall face over that one opening)
+      rimCeil = Math.min(rimCeil, r.floorH + RIM_MAX);
+      if (rimCeil < r.ceilH) {
+        r.rimId = allocSec({
+          floorH: r.floorH, ceilH: rimCeil,
+          floorTex: r.palette.floor, ceilTex: 'F_SKY1',
+          light: r.light, special: r.special,
+        });
+      }
+    }
     // Concentric trim layers — each step IN drops the floor by 8 and RAISES
     // the ceiling by 8 (vaulted bowl). For sky rooms, the trim ceilings ALSO
     // step up but stay TEXTURED — only the centre 'sky' feature opens to
@@ -3819,14 +3864,22 @@ function _generateDungeonOnce(opts) {
   // feature if it is inside the feature ring, else whichever trim band it
   // falls in, else null (outside the room altogether). Pillars and teleporter
   // pads are carved out of exactly one of these, never across a ring.
+  // How far in from the wall a sky rim reaches. 32: a door's lintel strip is
+  // 16 deep (a whole grid cell on a fused room) and has to stand INSIDE the
+  // rim — its inner edge facing the yard would be a slab of wall from the
+  // lintel to the yard's sky, a chimney over every door.
+  const rimWidth = (r) => (r.rimId ? RIM_W : 0);
   const roomRegionOf = (room) => {
     const layerIds = [room.outerId, ...room.trimIds];
     const featRing = (room.feature !== 'none' && room.featureId)
       ? roomPoly(room, TRIM_W * room.trimLayers + featInset(room)) : null;
     const featPoly = featRing && featRing.length >= 3 ? featRing : null;
     const bandPolys = layerIds.map((id, i) => roomPoly(room, TRIM_W * i));
+    const inRim = room.rimId ? roomPoly(room, rimWidth(room)) : null;
     return (x, y) => {
       if (featPoly && pointInPolygon(x, y, featPoly)) return room.featureId;
+      // a sky rim is the band at the wall; the yard starts inside it
+      if (inRim && pointInPolygon(x, y, bandPolys[0]) && !pointInPolygon(x, y, inRim)) return room.rimId;
       for (let i = layerIds.length - 1; i >= 0; i--) {
         if (pointInPolygon(x, y, bandPolys[i])) return layerIds[i];
       }
@@ -3845,7 +3898,7 @@ function _generateDungeonOnce(opts) {
     // cell proud of its nominal size; its door headers are a full cell deep.
     const m = r._fused ? 24 : 8;
     // clear of the walls and of the door headers just inside them
-    const ip = roomPoly(r, (r._fused ? 40 : 24) + TRIM_W * (r.trimLayers || 0));
+    const ip = roomPoly(r, (r._fused ? 40 : 24) + TRIM_W * (r.trimLayers || 0) + rimWidth(r));
     if (ip.length < 3) return null;
     const reg = regionOf(px, py);
     if (!reg) return null;
@@ -3930,7 +3983,7 @@ function _generateDungeonOnce(opts) {
       const base = regionOf;
       regionOf = (x, y) => (pointInPolygon(x, y, mine) && !later.some(q => pointInPolygon(x, y, q))) ? base(x, y) : null;
     }
-    const bb = roomBBox(r, 24 + half + TRIM_W * (r.trimLayers || 0));
+    const bb = roomBBox(r, 24 + half + TRIM_W * (r.trimLayers || 0) + rimWidth(r));
     if (bb.maxX < bb.minX || bb.maxY < bb.minY) return null;
     for (const [step, off] of [[64, 32], [32, 0], [8, 0]]) {
       let best = null, bestD = Infinity;
@@ -4182,7 +4235,16 @@ function _generateDungeonOnce(opts) {
     const fU = ru.floorH;
     const bayCeil = Math.min(fU + 104, ru.ceilH);
     const sill = fU + WIN_SILL;
-    const top = Math.min(bayCeil - 8, rv.ceilH - 8, sill + 72);
+    // A window into a room with a sky rim is a hole in the RIM's wall: the
+    // rim comes up to hold it — as far as RIM_MAX. A window from higher than
+    // that would need the whole wall taken back up to the sky, for a view
+    // that is mostly sky anyway (nobody looks down in this engine): dropped.
+    if (rv.rimId) {
+      const rim = secOf(rv.rimId), need = sill + 72 + 8;
+      if (need > rv.floorH + RIM_MAX || need > rv.ceilH) { windowLinks.splice(k, 1); heightStats.windowsDropped++; continue; }
+      if (need > rim.ceilH) rim.ceilH = need;
+    }
+    const top = Math.min(bayCeil - 8, (rv.rimId ? secOf(rv.rimId).ceilH : rv.ceilH) - 8, sill + 72);
     if (top - sill < 48 || rv.floorH > fU || corLen(w) < 96) { windowLinks.splice(k, 1); heightStats.windowsDropped++; continue; }
     const roof = (p) => (p.ceil === 'F_SKY1' ? 'CEIL3_5' : p.ceil);
     w.baySec = allocSec({ floorH: fU, ceilH: bayCeil, floorTex: ru.palette.floor, ceilTex: roof(ru.palette),
@@ -4405,6 +4467,8 @@ function _generateDungeonOnce(opts) {
   // Walk one outer edge, splitting at any corridor attachment that lies on
   // axis-aligned segments matching the corridor's direction.
   function emitOuterEdge(room, p1, p2) {
+    // the sector that stands at the wall: the sky rim where a room has one
+    const wallSec = room.rimId || room.outerId;
     const dx = p2.x - p1.x, dy = p2.y - p1.y;
     const isHoriz = Math.abs(dy) < 0.5;
     const isVert = Math.abs(dx) < 0.5;
@@ -4485,7 +4549,7 @@ function _generateDungeonOnce(opts) {
         const B2 = isHoriz ? { x: far, y: outOrtho } : { x: outOrtho, y: far };
         // 1. p1 → A1: straight wall (room outer, void).
         if (Math.abs((isHoriz ? p1.x : p1.y) - near) > 0.5) {
-          emitWall(p1.x, p1.y, A1.x, A1.y, room.outerId, null, { middle: room.palette.wall });
+          emitWall(p1.x, p1.y, A1.x, A1.y, wallSec, null, { middle: room.palette.wall });
         }
         // 2. A1 → B1: outward side wall (alcove, void). Front = alcove.
         emitWall(A1.x, A1.y, B1.x, B1.y, alcove.sectorId, null, { middle: alcove.wallTex });
@@ -4495,14 +4559,14 @@ function _generateDungeonOnce(opts) {
         emitWall(B2.x, B2.y, A2.x, A2.y, alcove.sectorId, null, { middle: alcove.wallTex });
         // 5. A1 → A2: 2-sided opening, front = room outer (interior), back = alcove.
         //    LOWER_UNPEGGED so step textures don't slide.
-        emitWall(A1.x, A1.y, A2.x, A2.y, room.outerId, alcove.sectorId, { flags: 16 });
+        emitWall(A1.x, A1.y, A2.x, A2.y, wallSec, alcove.sectorId, { flags: 16 });
         // 6. A2 → p2: straight wall continuation.
         if (Math.abs((isHoriz ? p2.x : p2.y) - far) > 0.5) {
-          emitWall(A2.x, A2.y, p2.x, p2.y, room.outerId, null, { middle: room.palette.wall });
+          emitWall(A2.x, A2.y, p2.x, p2.y, wallSec, null, { middle: room.palette.wall });
         }
         return;
       }
-      emitWall(p1.x, p1.y, p2.x, p2.y, room.outerId, null, { middle: room.palette.wall });
+      emitWall(p1.x, p1.y, p2.x, p2.y, wallSec, null, { middle: room.palette.wall });
       return;
     }
     const walkDir = isHoriz ? Math.sign(dx) : Math.sign(dy);
@@ -4514,12 +4578,12 @@ function _generateDungeonOnce(opts) {
       const near = walkDir > 0 ? att.a : att.b;
       const far = walkDir > 0 ? att.b : att.a;
       if (Math.abs(cur - near) > 0.5) {
-        if (isHoriz) emitWall(cur, ortho, near, ortho, room.outerId, null, { middle: room.palette.wall });
-        else emitWall(ortho, cur, ortho, near, room.outerId, null, { middle: room.palette.wall });
+        if (isHoriz) emitWall(cur, ortho, near, ortho, wallSec, null, { middle: room.palette.wall });
+        else emitWall(ortho, cur, ortho, near, wallSec, null, { middle: room.palette.wall });
       }
       if (att.window) {
-        if (isHoriz) emitWall(near, ortho, far, ortho, room.outerId, att.secId, att.props);
-        else emitWall(ortho, near, ortho, far, room.outerId, att.secId, att.props);
+        if (isHoriz) emitWall(near, ortho, far, ortho, wallSec, att.secId, att.props);
+        else emitWall(ortho, near, ortho, far, wallSec, att.secId, att.props);
         cur = far;
         continue;
       }
@@ -4550,11 +4614,12 @@ function _generateDungeonOnce(opts) {
       // loop then emitted its own full-width line straight across the
       // doorway, overlapping this one. Two lines claiming the same space is
       // what tore holes in the trim.
-      const insideId = (room.trimLayers > 0 && room.trimIds && room.trimIds.length)
+      // (A sky rim is 32 deep: the whole lintel strip stands inside it.)
+      const insideId = room.rimId ? room.rimId : (room.trimLayers > 0 && room.trimIds && room.trimIds.length)
         ? room.trimIds[0] : room.outerId;
-      emitWall(A1x, A1y, B1x, B1y, room.outerId, att.headerId);
+      emitWall(A1x, A1y, B1x, B1y, wallSec, att.headerId);
       emitWall(B1x, B1y, B2x, B2y, insideId, att.headerId);
-      emitWall(B2x, B2y, A2x, A2y, room.outerId, att.headerId);
+      emitWall(B2x, B2y, A2x, A2y, wallSec, att.headerId);
       // Record the span so the trim-ring walk can leave a gap for it.
       (room._doorInner || (room._doorInner = [])).push({ x1: B1x, y1: B1y, x2: B2x, y2: B2y });
       // Doorway segment: header ↔ doorBody. The DOOR3 panel spans the
@@ -4563,8 +4628,8 @@ function _generateDungeonOnce(opts) {
       cur = far;
     }
     if (Math.abs(cur - end) > 0.5) {
-      if (isHoriz) emitWall(cur, ortho, end, ortho, room.outerId, null, { middle: room.palette.wall });
-      else emitWall(ortho, cur, ortho, end, room.outerId, null, { middle: room.palette.wall });
+      if (isHoriz) emitWall(cur, ortho, end, ortho, wallSec, null, { middle: room.palette.wall });
+      else emitWall(ortho, cur, ortho, end, wallSec, null, { middle: room.palette.wall });
     }
   }
 
@@ -4647,6 +4712,17 @@ function _generateDungeonOnce(opts) {
       const outerCW = outerCCW.slice().reverse();
       for (let i = 0; i < outerCW.length; i++) {
         emitOuterEdge(room, outerCW[i], outerCW[(i + 1) % outerCW.length]);
+      }
+      // A sky rim: one plain ring RIM_W in from the wall, clear of the door
+      // lintels. Drawn yard in FRONT: every other line in a yard names
+      // outerId as its front, and the facing pass (7d) tests a line's sides
+      // against the room's outline, which rim and yard both lie inside.
+      if (room.rimId) {
+        const ringPoly = roomPoly(room, rimWidth(room));
+        for (let j = 0; ringPoly.length >= 3 && j < ringPoly.length; j++) {
+          const p1 = ringPoly[j], p2 = ringPoly[(j + 1) % ringPoly.length];
+          emitWall(p2.x, p2.y, p1.x, p1.y, room.outerId, room.rimId);
+        }
       }
       for (let layer = 1; layer <= room.trimLayers; layer++) {
         const ringPoly = roomPoly(room, TRIM_W * layer);
@@ -4841,6 +4917,14 @@ function _generateDungeonOnce(opts) {
         seg(cur, end);
       }
     }
+    // A building's lines that face the yard, remembered with where they run:
+    // on a fused room with a sky rim the grid may turn the cells along one
+    // into rim, and the line must then name the rim (7a). Court in FRONT.
+    const courtWall = (b, x1, y1, x2, y2, court, back, props) => {
+      const ld = emitWall(x1, y1, x2, y2, court, back, props);
+      if (ld && room._fused) (b._courtLines || (b._courtLines = [])).push({ ld, x1, y1, x2, y2 });
+      return ld;
+    };
     // Courtyard compound — each building is a SOLID skyline structure built
     // from three concentric height bands, all open to sky above:
     //   • a raised PLINTH base ring the building stands on (also the floor of
@@ -4868,16 +4952,16 @@ function _generateDungeonOnce(opts) {
         const loF = { frontSide: { lower: fac } };   // facade (court sees slab rise)
         const loI = { frontSide: { lower: iw } };    // interior wall
         // OUTER facade ring (court → slab), door gap on south.
-        emitWall(oW, oS, dL, oS, court, slab, loF);
-        emitWall(dR, oS, oE, oS, court, slab, loF);
-        emitWall(oE, oS, oE, oN, court, slab, loF);
-        emitWall(oE, oN, oW, oN, court, slab, loF);
-        emitWall(oW, oN, oW, oS, court, slab, loF);
+        courtWall(b, oW, oS, dL, oS, court, slab, loF);
+        courtWall(b, dR, oS, oE, oS, court, slab, loF);
+        courtWall(b, oE, oS, oE, oN, court, slab, loF);
+        courtWall(b, oE, oN, oW, oN, court, slab, loF);
+        courtWall(b, oW, oN, oW, oS, court, slab, loF);
         // DOOR OPENING — court → throat (passable). The throat's low ceiling
         // (door-height) makes the upper above the entry read as the LINTEL,
         // which carries the building's own facade texture so the door reads
         // as a recessed cut in the wall rather than a tall portal.
-        emitWall(dL, oS, dR, oS, court, throat, { frontSide: { upper: fac } });
+        courtWall(b, dL, oS, dR, oS, court, throat, { frontSide: { upper: fac } });
         // THROAT side jambs (throat ↔ slab on E/W of the door). DOORTRAK
         // gives the cross-hatched frame, LOWER_UNPEGGED (flag 16) anchors
         // the track at the floor so it doesn't slide.
@@ -4977,10 +5061,10 @@ function _generateDungeonOnce(opts) {
       const wallTex = b.wall;
       const lo = tex => ({ frontSide: { lower: tex } });
       // PLINTH base ring (court → plinth), a 12-unit step up onto the podium.
-      emitWall(pW, pS, pE, pS, court, plinth, lo(wallTex)); // S
-      emitWall(pE, pS, pE, pN, court, plinth, lo(wallTex)); // E
-      emitWall(pE, pN, pW, pN, court, plinth, lo(wallTex)); // N
-      emitWall(pW, pN, pW, pS, court, plinth, lo(wallTex)); // W
+      courtWall(b, pW, pS, pE, pS, court, plinth, lo(wallTex)); // S
+      courtWall(b, pE, pS, pE, pN, court, plinth, lo(wallTex)); // E
+      courtWall(b, pE, pN, pW, pN, court, plinth, lo(wallTex)); // N
+      courtWall(b, pW, pN, pW, pS, court, plinth, lo(wallTex)); // W
       // WALL ring (plinth → cap). South face is continuous now — the bay
       // is its OWN low-ceilinged sub-sector carved out of the building's
       // wall ring (not a gap in plinth as before), bordered by plinth on
@@ -5100,7 +5184,7 @@ function _generateDungeonOnce(opts) {
   // wall straight to the corridor's doorBody. The DR-1 resolve pass then
   // upgrades that wall to a real door.
   const outerIdToRoomIdx = new Map();
-  rooms.forEach((r, i) => { outerIdToRoomIdx.set(r.outerId, i); });
+  rooms.forEach((r, i) => { outerIdToRoomIdx.set(r.outerId, i); if (r.rimId) outerIdToRoomIdx.set(r.rimId, i); });
   const fusedDoorAtts = new Map();  // roomIdx -> [{ side, coord, rMin, rMax, body, header }]
   const headerToDoorBody = new Map(); // headerSecId -> doorBodyId
   const headerSide = new Map();       // headerSecId -> the side its door is on
@@ -5187,6 +5271,7 @@ function _generateDungeonOnce(opts) {
     // wall texture for one-sided emit.
     const cellSec = new Array(W * H).fill(null);
     const cellTex = new Array(W * H).fill('STARTAN2');
+    const cellOwner = new Int32Array(W * H).fill(-1);   // which room's floor (islands included)
     const polysByIdx = new Map();
     for (const idx of groupArr) polysByIdx.set(idx, roomPoly(rooms[idx]));
     for (let gy = 0; gy < H; gy++) {
@@ -5198,6 +5283,7 @@ function _generateDungeonOnce(opts) {
           if (pointInPolygon(cx, cy, polysByIdx.get(idx))) {
             cellSec[gy * W + gx] = rooms[idx].outerId;
             cellTex[gy * W + gx] = rooms[idx].palette.wall;
+            cellOwner[gy * W + gx] = idx;
             break;
           }
         }
@@ -5342,13 +5428,14 @@ function _generateDungeonOnce(opts) {
     for (const idx of groupArr) {
       const atts = fusedDoorAtts.get(idx);
       if (!atts) continue;
-      const outerId = rooms[idx].outerId;
+      const outerId = rooms[idx].outerId, rimId = rooms[idx].rimId;
       for (const a of atts) {
         if (a.header == null) continue;          // a window: nothing to cap
         const isH = a.side === 'E' || a.side === 'W';
         for (let gy = 0; gy < H; gy++) {
           for (let gx = 0; gx < W; gx++) {
-            if (cellSec[gy * W + gx] !== outerId) continue;
+            const cs = cellSec[gy * W + gx];
+            if (cs !== outerId && (rimId == null || cs !== rimId)) continue;
             const xMin = minX + gx * CELL, xMax = xMin + CELL;
             const yMin = minY + gy * CELL, yMax = yMin + CELL;
             const edge = a.side === 'E' ? xMax : a.side === 'W' ? xMin :
@@ -5361,6 +5448,116 @@ function _generateDungeonOnce(opts) {
           }
         }
       }
+    }
+    // SKY RIM on the grid. The cells of a rim room that stand at a wall —
+    // or beside a roofed neighbour, which is a wall with a hole in it —
+    // or round a door's lintel cell, which must not face the yard (see
+    // rimWidth) — become the rim: same floor, low sky. After every island is
+    // stamped and every lintel cell set: both test for the yard's own sector.
+    //   * a neighbour with a roof HIGHER than the rim: the cell stays yard,
+    //     and the wall over that opening goes all the way up as it always did
+    //   * what STANDS in the yard under the same sky (a terrace, a step) gets
+    //     the same treatment where a later, roofed room has cut into it: a
+    //     twin of its sector with the low sky, so the face over that room's
+    //     opening is as tall as the rim, not as tall as the sky
+    //   * a PRECISE building is drawn from its own outline and its facade
+    //     lines name the yard. The run of cells along one such line goes
+    //     over to the rim all together or not at all, and the line is then
+    //     told so. (Lines that share a cell — a building's door and the wall
+    //     either side of it, two buildings across a one-cell street — decide
+    //     together.)
+    for (const idx of groupArr) {
+      const room = rooms[idx];
+      if (!room.rimId) continue;
+      const out = room.outerId, rimCeil = secOf(room.rimId).ceilH;
+      const twin = new Map();
+      const canTwin = (cs) => {
+        const o = secOf(cs);
+        return !!(o && o.ceilTex === 'F_SKY1' && o.ceilH > rimCeil && rimCeil - o.floorH >= 64 && !o.tag && !o.special);
+      };
+      const lowSky = (cs) => {
+        if (cs === out) return room.rimId;
+        if (twin.has(cs)) return twin.get(cs);
+        const o = secOf(cs);
+        const id = allocSec({ floorH: o.floorH, ceilH: rimCeil, floorTex: o.floorTex, ceilTex: 'F_SKY1', light: o.light, special: 0 });
+        if (gridRiserTex.has(cs)) gridRiserTex.set(id, gridRiserTex.get(cs));
+        if (lowRiserTex.has(cs)) lowRiserTex.set(id, lowRiserTex.get(cs));
+        twin.set(cs, id);
+        return id;
+      };
+      const at = (gx, gy) => (gx >= 0 && gx < W && gy >= 0 && gy < H) ? cellSec[gy * W + gx] : null;
+      // every cell of this room's floor: does it WANT the low sky, CAN it have it
+      const want = new Set(), can = new Set(), byFacade = new Set();
+      for (let gy = 0; gy < H; gy++) {
+        for (let gx = 0; gx < W; gx++) {
+          const k = gy * W + gx, cs = cellSec[k];
+          if (cs === null || cs === 'PRECISE' || cs === room.rimId || cellOwner[k] !== idx) continue;
+          if (headerToDoorBody.has(cs)) continue;
+          let w = false, tall = false;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            const ns = at(gx + dx, gy + dy);
+            if (ns === null) { w = true; continue; }
+            if (ns === 'PRECISE') { if (!dx || !dy) byFacade.add(k); continue; }
+            if (headerToDoorBody.has(ns)) { w = true; continue; }   // a door's lintel
+            if (cellOwner[(gy + dy) * W + gx + dx] === idx) continue;  // the yard, or something standing in it
+            const o = secOf(ns);
+            if (!o || o.ceilTex === 'F_SKY1') continue;            // open sky next door: nothing to hold up
+            if (o.ceilH > rimCeil) tall = true; else w = true;
+          }
+          if (w) want.add(k);
+          if (!tall && (cs === out || canTwin(cs))) can.add(k);
+        }
+      }
+      // facade lines and the cells that run along each
+      const lines = [];
+      for (const b of room.buildings || []) {
+        if (!b._fusedPrecise) continue;
+        for (const rec of b._courtLines || []) {
+          const horiz = Math.abs(rec.y1 - rec.y2) < 0.5, cells = [];
+          let ok = true;
+          if (horiz) {
+            const gy = Math.round((rec.y1 - minY) / CELL) - (rec.x2 > rec.x1 ? 1 : 0);   // court on the right
+            const lo = Math.min(rec.x1, rec.x2), hi = Math.max(rec.x1, rec.x2);
+            if (Math.abs((rec.y1 - minY) / CELL - Math.round((rec.y1 - minY) / CELL)) > 0.01) ok = false;
+            for (let gx = Math.floor((lo - minX) / CELL); gx * CELL + minX < hi - 0.5; gx++) cells.push(gy * W + gx);
+          } else {
+            const gx = Math.round((rec.x1 - minX) / CELL) - (rec.y2 > rec.y1 ? 0 : 1);
+            const lo = Math.min(rec.y1, rec.y2), hi = Math.max(rec.y1, rec.y2);
+            if (Math.abs((rec.x1 - minX) / CELL - Math.round((rec.x1 - minX) / CELL)) > 0.01) ok = false;
+            for (let gy = Math.floor((lo - minY) / CELL); gy * CELL + minY < hi - 0.5; gy++) cells.push(gy * W + gx);
+          }
+          lines.push({ rec, cells, ok });
+        }
+      }
+      // lines that share a cell decide together
+      const lead = lines.map((_, i) => i);
+      const find = (i) => { while (lead[i] !== i) i = lead[i] = lead[lead[i]]; return i; };
+      const firstAt = new Map();
+      lines.forEach((ln, i) => { for (const k of ln.cells) { if (firstAt.has(k)) lead[find(i)] = find(firstAt.get(k)); else firstAt.set(k, i); } });
+      const packs = new Map();
+      lines.forEach((ln, i) => { const f = find(i); (packs.get(f) || packs.set(f, []).get(f)).push(ln); });
+      const picks = [], onLine = new Set();
+      for (const pack of packs.values()) {
+        const cells = new Set();
+        for (const ln of pack) for (const k of ln.cells) { cells.add(k); onLine.add(k); }
+        // every cell along them must be plain yard that can change, and at least one must want to
+        const all = [...cells];
+        if (!pack.every(ln => ln.ok) || !all.every(k => cellSec[k] === out && can.has(k)) || !all.some(k => want.has(k))) continue;
+        for (const k of all) picks.push(k);
+        for (const ln of pack) {
+          const ld = ln.rec.ld, f = sdById(ld.front), bk = ld.back !== -1 && ld.back != null ? sdById(ld.back) : null;
+          if (f && f.sector === out) f.sector = room.rimId; else if (bk && bk.sector === out) bk.sector = room.rimId;
+        }
+      }
+      // everything else: a cell beside a facade that no remembered line
+      // accounts for is left alone
+      for (const k of want) {
+        if (onLine.has(k) || byFacade.has(k) || !can.has(k)) continue;
+        picks.push(k);
+      }
+      for (const k of picks) cellSec[k] = lowSky(cellSec[k]);
+      room._rimTwins = [...twin.values()];
     }
     // Emit walls along cell boundaries where the neighbour's sector differs.
     for (let gy = 0; gy < H; gy++) {
@@ -5686,13 +5883,13 @@ function _generateDungeonOnce(opts) {
       const poly = roomPoly(r);
       let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
       for (const q of poly) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
-      return { outerId: r.outerId, poly, x0, x1, y0, y1 };
+      return { outerId: r.outerId, wallId: r.rimId || r.outerId, poly, x0, x1, y0, y1 };
     });
     // sub-sector -> its room's outer sector, looked up once instead of a
     // rooms.find() inside the per-line, per-room loop (rooms^2 per wall).
     const ownOuter = new Map();
     for (const r of rooms) {
-      for (const id of [r.outerId, ...(r.trimIds || []), r.featureId, ...(r.pillarSecIds || [])]) {
+      for (const id of [r.outerId, r.rimId, ...(r.trimIds || []), r.featureId, ...(r.pillarSecIds || [])]) {
         if (id && !ownOuter.has(id)) ownOuter.set(id, r.outerId);
       }
     }
@@ -5701,6 +5898,7 @@ function _generateDungeonOnce(opts) {
     const roomSecs = new Set();
     for (const r of rooms) {
       roomSecs.add(r.outerId);
+      if (r.rimId) roomSecs.add(r.rimId);
       for (const id of r.trimIds || []) roomSecs.add(id);
       if (r.featureId) roomSecs.add(r.featureId);
       for (const id of r.pillarSecIds || []) roomSecs.add(id);
@@ -5719,7 +5917,7 @@ function _generateDungeonOnce(opts) {
     const fusedSecs = new Set();
     for (const r of rooms) {
       if (!r._fused) continue;
-      for (const id of [r.outerId, ...(r.trimIds || []), r.featureId, ...(r.pillarSecIds || [])]) if (id) fusedSecs.add(id);
+      for (const id of [r.outerId, r.rimId, ...(r.trimIds || []), r.featureId, ...(r.pillarSecIds || [])]) if (id) fusedSecs.add(id);
       for (const a of r.alcoves || []) fusedSecs.add(a.sectorId);
     }
     for (let i = 0; i < linedefs.length; i++) {
@@ -5749,7 +5947,7 @@ function _generateDungeonOnce(opts) {
       const backSdId = 'sd' + sidedefs.length;
       sidedefs.push({
         id: backSdId, xOff: 0, yOff: 0, upper: '-', lower: '-',
-        middle: '-', sector: enclosing.outerId,
+        middle: '-', sector: enclosing.wallId,   // what stands at THAT room's wall
       });
       l.back = backSdId;
       l.flags = (l.flags | 4) & ~1;
@@ -5775,8 +5973,10 @@ function _generateDungeonOnce(opts) {
       const poly = roomPoly(r);
       let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
       for (const q of poly) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
-      if (!polyBySec.has(r.outerId)) polyBySec.set(r.outerId, []);
-      polyBySec.get(r.outerId).push({ poly, x0, x1, y0, y1 });
+      for (const id of (r.rimId ? [r.outerId, r.rimId] : [r.outerId])) {
+        if (!polyBySec.has(id)) polyBySec.set(id, []);
+        polyBySec.get(id).push({ poly, x0, x1, y0, y1 });
+      }
     }
     function pointInSector(px, py, secId) {
       // Only a room whose OUTER sector is secId can ever answer true, so
@@ -5958,6 +6158,8 @@ function _generateDungeonOnce(opts) {
   const wallTexBySector = new Map();
   rooms.forEach((r) => {
     wallTexBySector.set(r.outerId, r.palette.wall);
+    if (r.rimId) wallTexBySector.set(r.rimId, r.palette.wall);
+    for (const id of r._rimTwins || []) wallTexBySector.set(id, r.palette.wall);
     for (const id of r.trimIds || []) wallTexBySector.set(id, r.palette.wall);
     if (r.featureId) wallTexBySector.set(r.featureId, r.palette.wall);
     for (const id of r.pillarSecIds || []) wallTexBySector.set(id, r.palette.wall);
@@ -6488,7 +6690,7 @@ function _generateDungeonOnce(opts) {
   // not read this.
   const lightPlan = {
     mood: moodName, start: lightStart, exit: lightExit,
-    rooms: rooms.map((r, i) => ({ outer: r.outerId, light: r.light, depth: lightDepth[i],
+    rooms: rooms.map((r, i) => ({ outer: r.outerId, rim: r.rimId || null, light: r.light, depth: lightDepth[i],
       outdoor: roomIsOutdoor(r), pinned: !!r._lightPinned, feature: r.feature })),
   };
 
@@ -6496,7 +6698,7 @@ function _generateDungeonOnce(opts) {
   let hLo = Infinity, hHi = -Infinity;
   for (const r of rooms) { if (r.floorH < hLo) hLo = r.floorH; if (r.floorH > hHi) hHi = r.floorH; }
   const heightPlan = { ...heightStats, lowest: rooms.length ? hLo : 0, highest: rooms.length ? hHi : 0,
-    rooms: rooms.map(r => ({ outer: r.outerId, floor: r.floorH, ceil: r.ceilH, feature: r.feature })),
+    rooms: rooms.map(r => ({ outer: r.outerId, rim: r.rimId || null, floor: r.floorH, ceil: r.ceilH, feature: r.feature })),
     corridors: corridors.map(co => { const [a, b] = ends(co);
       return { a, b, climb: co.climb || 'flat', rise: Math.abs(rooms[a].floorH - rooms[b].floorH),
         pieces: co.pieces ? co.pieces.map(p => ({ kind: p.kind, sec: p.sec, len: p.len })) : null }; }),
@@ -9246,7 +9448,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
           paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div className="text-xs font-bold tracking-widest"
           style={{ color: COLORS.amber, letterSpacing: '0.06em', lineHeight: 1.15 }}>
-          SHAPESHIFTER <span style={{ display: 'block', fontSize: 9, color: COLORS.textDim }}>V0.61</span>
+          SHAPESHIFTER <span style={{ display: 'block', fontSize: 9, color: COLORS.textDim }}>V0.62</span>
         </div>
         <div className="flex gap-1.5" style={{ flexWrap: 'wrap', justifyContent: 'flex-end', marginLeft: 'auto', alignItems: 'stretch' }}>
           {arena && !previewMap && (
@@ -11514,7 +11716,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         padding: '6px 8px', borderBottom: '1px solid ' + COLORS.border, background: COLORS.bgPanel,
         paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div style={{ color: '#9966ff', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>
-          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.61</span>
+          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.62</span>
         </div>
         <button onClick={onBack}
           style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',

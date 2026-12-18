@@ -21,6 +21,9 @@
 //              reached from every room, on foot, with height in the way.
 //              Never fewer rooms than the same level built flat.
 //   FLAT       with no relief asked for, nothing here exists
+//   SKYLINE    a yard with a sky plane far above it (terraces, city block)
+//              has a low-sky rim along its walls: no wall, and no face over
+//              a door or a neighbour's opening, runs all the way up to it
 //
 // It reads the map, not the generator's own bookkeeping, wherever it can:
 // heightPlan only says WHICH sectors are a flight or a window; what those
@@ -136,10 +139,71 @@ function roomsBothWays(map, W) {
   return { start: startId, F, R, ok, lost, total: ok.length + lost.length };
 }
 
+// THE SKYLINE. A yard whose sky plane is far up (the terraces' towers and
+// the city block's skyscrapers need the room) must not have WALLS that go
+// up there with it: a one-sided wall is as tall as the sector in front of it,
+// and 500+ of wall on every side is a canyon with no sky in it. The engine
+// puts a low-sky rim along such a room's walls. Counted here, on the lines:
+//   toSky    length of one-sided wall standing in front of a sky sector more
+//            than TALL_SKY high (a rim is never that tall: the engine stops
+//            at 416)
+//   lintels  length of line where a door's lintel faces such a sector
+//            directly instead of the rim: a chimney of wall over the door
+//   faces    the same over a neighbouring room's opening. The one place the
+//            engine leaves this on purpose is beside a detailed building
+//            that stands right at a seam (its facade names the yard), so
+//            this one is judged over the whole run, against the rim's length
+const TALL_SKY = 448, RIM_MAX = 416;
+const DOOR_SPECIALS = new Set([1, 26, 27, 28, 31, 32, 33, 34, 117, 118]);
+function skyline(map) {
+  const sec = new Map(map.sectors.map(x => [x.id, x])), sd = new Map(map.sidedefs.map(x => [x.id, x])), V = new Map(map.vertices.map(x => [x.id, x]));
+  const out = { tallRooms: 0, rimRooms: 0, toSky: 0, lintels: 0, faces: 0, rimWall: 0, eg: '', egLintel: '', egFace: '' };
+  // (lintels and faces are asked of the tall yards' own floors only: a
+  // skylight shaft in the middle of some other room is not a yard)
+  const rims = new Set(), roomFloor = new Set(), yards = new Set();
+  for (const r of (map.heightPlan && map.heightPlan.rooms) || []) {
+    if (sec.has(r.outer)) roomFloor.add(r.outer);
+    if (r.ceil - r.floor <= TALL_SKY || !sec.has(r.outer)) continue;
+    out.tallRooms++; yards.add(r.outer);
+    const rim = r.rim != null && sec.get(r.rim);
+    if (rim && rim.ceilTex === 'F_SKY1' && rim.floorH === r.floor && rim.ceilH < r.ceil && rim.ceilH - rim.floorH <= RIM_MAX) { out.rimRooms++; rims.add(rim.id); }
+  }
+  const open = (x) => x.ceilH > x.floorH;
+  const tallSky = (x) => x.ceilTex === 'F_SKY1' && x.ceilH - x.floorH > TALL_SKY;
+  // door bodies (closed, on a door line) and what stands next to them
+  const two = [], body = new Set(), byDoor = new Set();
+  for (const l of map.linedefs) {
+    if (l.back === -1 || l.back == null) continue;
+    const F = sec.get(sd.get(l.front).sector), B = sec.get(sd.get(l.back).sector);
+    if (!F || !B) continue;
+    two.push([l, F, B]);
+    if (DOOR_SPECIALS.has(l.special)) for (const x of [F, B]) if (!open(x)) body.add(x.id);
+  }
+  for (const [, F, B] of two) { if (body.has(F.id) && open(B)) byDoor.add(B.id); if (body.has(B.id) && open(F)) byDoor.add(F.id); }
+  for (const l of map.linedefs) {
+    const a = V.get(l.v1), b = V.get(l.v2), F = sec.get(sd.get(l.front).sector);
+    if (!a || !b || !F) continue;
+    const len = Math.hypot(a.x - b.x, a.y - b.y);
+    if (l.back === -1 || l.back == null) {
+      if (rims.has(F.id)) out.rimWall += len;
+      if (tallSky(F)) { out.toSky += len; out.eg = out.eg || `${F.id} ${F.ceilH - F.floorH} tall at ${a.x},${a.y}`; }
+      continue;
+    }
+    const B = sec.get(sd.get(l.back).sector);
+    if (!B) continue;
+    for (const [hi, lo] of [[F, B], [B, F]]) {
+      if (!yards.has(hi.id) || !tallSky(hi) || lo.ceilTex === 'F_SKY1' || !open(lo) || hi.floorH >= lo.ceilH) continue;
+      if (byDoor.has(lo.id)) { out.lintels += len; out.egLintel = out.egLintel || `${hi.id} over ${lo.id}: ${hi.ceilH - lo.ceilH} of wall at ${a.x},${a.y}`; }
+      else if (roomFloor.has(lo.id) && lo.ceilH <= hi.floorH + RIM_MAX) { out.faces += len; out.egFace = out.egFace || `${hi.id} over ${lo.id}: ${hi.ceilH - lo.ceilH} of wall at ${a.x},${a.y}`; }
+    }
+  }
+  return out;
+}
+
 const stats = {};
 for (const relief of RELIEFS) {
   const st = stats[relief] = { levels: 0, range: 0, stairs: 0, lifts: 0, windows: 0, terraced: 0, risers: 0, tight: 0,
-    rooms: 0, roomsOk: 0, worse: 0, moved: 0, flatWindows: 0 };
+    rooms: 0, roomsOk: 0, worse: 0, moved: 0, flatWindows: 0, tallRooms: 0, rimRooms: 0, rimWall: 0, faces: 0, egFace: '' };
   for (let i = 0; i < SEEDS; i++) {
     const seed = 3000 + i * 7919;
     const tag = `seed ${seed} ${relief} ${STYLE}`;
@@ -244,6 +308,15 @@ for (const relief of RELIEFS) {
     }
     if (fb.lvl.connections.some(c => c.kind === 'window')) fail('a flat level that was asked for windows', tag);
 
+    // ---- THE SKYLINE (on the level with relief, and on the flat one) ----
+    for (const [m, which] of [[map, tag], [fb.map, tag + ' (built flat)']]) {
+      const sk = skyline(m);
+      if (m === map) { st.tallRooms += sk.tallRooms; st.rimRooms += sk.rimRooms; }
+      st.rimWall += sk.rimWall; st.faces += sk.faces; if (sk.egFace && !st.egFace) st.egFace = which + ': ' + sk.egFace;
+      if (sk.toSky > 0) fail('a wall that runs all the way up to a tall sky (no sky rim)', `${which}: ${Math.round(sk.toSky)} of wall, ${sk.eg}`);
+      if (sk.lintels > 0) fail('a door lintel that faces a tall sky: a chimney of wall over the door', `${which}: ${Math.round(sk.lintels)} of line, ${sk.egLintel}`);
+    }
+
     // ---- WINDOWS ----
     for (const w of hp.windowLinks) {
       const bay = sec.get(w.bay), slot = sec.get(w.slot);
@@ -285,7 +358,7 @@ for (const relief of RELIEFS) {
   const mean = st.range / st.levels;
   console.log(`  ${relief.padEnd(8)} ${STYLE}: ${st.levels} levels x ${ROOMS} rooms · floors span ${mean.toFixed(0)} on average · ` +
     `${st.stairs} stairs (${st.risers} risers, ${st.tight} tight treads) · ${st.lifts} lifts (most in a level ${st.mostLifts || 0}) · ${st.windows} windows · ` +
-    `${st.terraced} terraced rooms · rooms both ways ${st.roomsOk}/${st.rooms}` + (st.moved ? ` · ${st.moved} level(s) whose doors moved` : ''));
+    `${st.terraced} terraced rooms · sky rims ${st.rimRooms}/${st.tallRooms} tall yards (${Math.round(st.faces)} of tall face left) · rooms both ways ${st.roomsOk}/${st.rooms}` + (st.moved ? ` · ${st.moved} level(s) whose doors moved` : ''));
   // (an overlapped level has only its terraces: one step a room, by design)
   const want = STYLE === 'overlap' ? (relief === 'steep' ? 64 : 32) : (relief === 'steep' ? 96 : 40);
   if (ROOMS >= 8 && mean < want) fail('levels with no relief to speak of', `${relief}: mean span ${mean.toFixed(0)}, want ${want}`);
@@ -294,6 +367,9 @@ for (const relief of RELIEFS) {
   if (STYLE !== 'overlap' && SEEDS >= 8 && !st.windows) fail('no windows anywhere', relief);
   if (STYLE !== 'corridor' && !st.terraced) fail('overlapped rooms that never step', relief);
   if (st.moved > st.levels * 0.25) fail('relief keeps moving the doors (the plan view should not depend on it)', `${relief}: ${st.moved}/${st.levels}`);
+  if (st.tallRooms && st.rimRooms < st.tallRooms) fail('a tall yard without a sky rim', `${relief}: ${st.rimRooms} of ${st.tallRooms}`);
+  if (st.faces > st.rimWall * 0.02) fail('tall faces of wall over neighbouring rooms\' openings', `${relief}: ${Math.round(st.faces)} against ${Math.round(st.rimWall)} of rim wall, ${st.egFace}`);
+  if (SEEDS >= 8 && ROOMS >= 14 && !st.tallRooms) fail('no tall yard in the whole run (the skyline check saw nothing)', relief);
 }
 if (fails.size) {
   console.log('');
@@ -301,4 +377,4 @@ if (fails.size) {
   console.log('\nFAIL');
   process.exit(1);
 }
-console.log('\nOK — stairs climb, lifts can be called, windows are for looking, and every room is reachable both ways');
+console.log('\nOK — stairs climb, lifts can be called, windows are for looking, tall yards show their sky, and every room is reachable both ways');

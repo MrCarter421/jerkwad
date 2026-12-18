@@ -116,6 +116,22 @@ function inspect(preset, seed) {
     console.log('   unreachable', s.id, `f${s.floorH} c${s.ceilH} ${s.floorTex}`, 'neighbours:', [...new Set(nb)].join(' '));
   }
   if (unreachable.length) problems.push(`${unreachable.length} open sector(s) unreachable on foot (floors ${[...new Set(unreachable.map(s => s.floorH))].join(', ')})`);
+  // SKYLINE (V0.62). A sky plane far overhead must not take the walls up
+  // with it: the room has a low-sky rim along them (see check-heights.js),
+  // and on the terraces the towers stand well clear of it.
+  let toSky = 0;
+  for (const l of map.linedefs) {
+    if (l.back !== -1) continue;
+    const s = sec.get(sd.get(l.front).sector);
+    if (s && s.ceilTex === 'F_SKY1' && s.ceilH - s.floorH > 448) toSky++;
+  }
+  if (toSky) problems.push(`${toSky} wall(s) that run all the way up to the sky plane (no sky rim)`);
+  if (preset.feature === 'terraces') {
+    const rimId = map.heightPlan && map.heightPlan.rooms[0] && map.heightPlan.rooms[0].rim, rim = rimId && sec.get(rimId);
+    const top = Math.max(...map.sectors.filter(s => !closed(s) && s.ceilTex === 'F_SKY1').map(s => s.floorH));
+    if (!rim) problems.push('no sky rim');
+    else if (top < rim.ceilH + 128) problems.push(`towers that do not stand over the wall (tower ${top}, wall ${rim.ceilH})`);
+  }
   return { problems, sectors: map.sectors.length, lines: map.linedefs.length };
 }
 

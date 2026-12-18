@@ -38,6 +38,13 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
   `{seed, rooms, enemies}`. A hand-made level carries `relief` in its
   description, with any floors you pinned in the editor and the windows you
   drew. Rules and numbers: `.claude/skills/doom-verticality/SKILL.md`.
+- **Skylines** (V0.62) — the two yards with towers in them (Terraced Heights,
+  City Block) have walls the height of a house and open sky above, so the
+  towers stand against the sky instead of against 500–700 units of wall.
+  Nothing to choose: it is how those rooms are built now. A level with either
+  room in it is a different WAD from the one V0.61 built for the same seed, so
+  — as with terrain — **host and joiner must run the same engine**: deploy the
+  page and `engine.js` together.
 - **EDIT IN SHAPESHIFTER / BUILD MY OWN** (V0.60) open the full editor
   (`../?arena=1`) with the level on screen, or empty. The editor's green
   **ARENA** button brings the level back here as a **CUSTOM LEVEL**. What you
@@ -56,16 +63,16 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
 - **Size.** The rooms slider goes to 100. GENERATE shows the measured budget and PLAY
   is disabled if a level comes out over 100% — it would build and start, then lose
   collision at the far end. Measured at 100 rooms (blockmap, average and worst of 6
-  seeds, V0.61):
+  seeds, V0.62):
 
   | | flat | rolling | steep |
   |---|---|---|---|
-  | corridors | 91% (98) | 93% (100) | 96% (104) |
-  | mixed | 65% (72) | 65% (71) | 69% (73) |
-  | overlapped | 39% (44) | 40% (44) | 41% (51) |
+  | corridors | 91% (99) | 94% (101) | 97% (105) |
+  | mixed | 66% (73) | 66% (72) | 70% (74) |
+  | overlapped | 40% (44) | 41% (45) | 42% (52) |
 
   Stairs and galleries are extra lines, so terrain costs a few percent; at the very top
-  of the slider about one steep corridor seed in six lands just over. GENERATE rolls
+  of the slider about one corridor seed in six with terrain lands just over. GENERATE rolls
   again (up to three times) when that happens, and only then asks for fewer rooms, a
   flatter terrain or a more overlapped style.
 

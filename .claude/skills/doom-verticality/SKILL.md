@@ -163,11 +163,57 @@ A connection with `kind: 'window'`. Nothing walks through it.
 - Older ones that already had height: amphitheater, crossfire, keep, ziggurat, chasm,
   cityblock towers, building mezzanines.
 
+### 7b. The sky rim (V0.62) — a tall sky without tall walls
+
+A one-sided wall is drawn from the floor to the ceiling of the sector in front of it.
+Raise a yard's sky plane to clear a tower and every wall of the room goes up with it:
+Terraced Heights had 704 of wall on all four sides and the City Block 512, the sky was
+almost never on screen and the towers stood against wall. Seen in the real engine, not
+in any check — every sector closed and every line was labelled correctly.
+
+The classic answer (doomwiki "Sky hack": no upper texture is drawn between two sky
+ceilings) is a thin sector along the wall with its own LOW sky:
+
+- A room sets `r._skyRim` — the rim's height above its floor (`terraces` 240 = 96 over
+  the top terrace, `cityblock` 160 = a house). It gets `rimId`: same floor, `F_SKY1`,
+  `RIM_W` (32) wide. Everything in the yard still names `outerId`.
+- **Drawn from the outline** (not fused): one ring 32 in from the wall, yard in front.
+  Doors and windows open out of the rim; a door's lintel strip (16 deep) stands wholly
+  inside it. *A lintel that faces the yard is a slab of wall from the lintel to the
+  yard's sky — a chimney over every door.* That is why the rim is 32 and not 16.
+- **On the grid** (fused, 7a): the cells of the room that touch the void, a door's
+  lintel cell, or a neighbouring room with a roof no higher than the rim. Terraces and
+  steps a later roofed room has cut into get a low-sky **twin** of their own sector.
+  A detailed (PRECISE) building names the yard along its facade, so the run of cells
+  along each facade line changes all together and the line is retargeted
+  (`courtWall` / `_courtLines`); lines that share a cell decide together.
+- **The rim comes up to hold what opens out of it** — the ceiling of any roofed room
+  it shares a seam with, the top of any window — but never past `RIM_MAX` (416). A
+  window that would need more is dropped; a taller roof keeps the old tall face over
+  its own opening.
+
+Two renderer rules to keep in your head when touching this:
+1. Between two sky sectors nothing is drawn above the lower one — so anything taller
+   than the rim, standing behind it, shows against sky. That is the whole effect.
+2. That only works if the taller thing has a sky ceiling too. A low sky in front of a
+   higher ROOFED sector fills everything above itself with sky and cuts the top off
+   whatever is behind. Every sector that stands in a sky yard (building bands, slabs,
+   pillars, terraces, towers) already has an `F_SKY1` ceiling; keep it so, and never
+   put a rim beside a roof higher than the rim.
+
+Measured over 480 levels (all three styles, flat and steep, 24 and 70 rooms): wall
+running up to a sky more than 448 above its floor 0 — it was ~8400 units a level in
+the corridor style, ~4100 mixed, ~4900 overlapped — and all 782 tall yards have their
+rim. The 8 of 12 signature levels with no City Block in them are still byte-identical
+to V0.60.
+
 Adding one — the rules `check-structures.js` holds every preset to:
 1. Risers ≤ 24, treads ≥ 32, walkways ≥ 64 clear; any pit deeper than 24 gets stairs.
 2. Nested terrain rects may share edges with their parent (`edgeOutside`) but two rects
    of the same size on the same spot are an error.
-3. Open sectors need floor ≤ ceiling: a sky room's `ceilH` must clear its tallest tower.
+3. Open sectors need floor ≤ ceiling: a sky room's `ceilH` must clear its tallest tower
+   — and a room whose sky is more than ~450 up needs `_skyRim` (§7b), or its walls are
+   that tall too. Give everything that stands in it a sky ceiling.
 4. A sector nobody can reach is only allowed ≥ 128 above the highest walked floor (a
    tower top). Anything lower that cannot be reached is a bug.
 5. Put it in `FUSE_ISLAND` (deep terrain is kept whole or not at all when fused), the
@@ -214,6 +260,7 @@ From John Romero's documented rules for the original levels and the classic hand
 | Terraces in fused groups | pass 5 `terr[]`, 5b `ownFloors` | `check-heights.js STYLE=mixed/overlap`, `check-fusion.js RELIEF=…` |
 | Windows | pass 5a + stage B, `fusedDoorAtts`, `etherProposeWindows` | `check-heights.js` (WINDOWS), `check-void.js` |
 | Structures | `terraces`, `sunkencourt`, `stairSides` | `check-structures.js` (all three reliefs) |
+| Sky rim | `_skyRim`, `rimId`, `RIM_W`, `RIM_MAX`, `rimWidth`, 7a "SKY RIM on the grid", `courtWall` | `check-heights.js` (SKYLINE, all three styles), `check-structures.js`, `check-fusion.js`, `check-void.js` |
 | Relief in the arena seed | `ARENA_RELIEFS`, `arenaReliefOfSeed`, `arenaSeedWithStyle` | `check-arena.js` F, `check-arena-flow.mjs` 1b |
 | Pinned floors, hostile heights | `clampElev`, `arenaSanitizeLevel` | `check-arena.js` F |
 | Editor controls | FLOOR ▼/▲, WINDOW link, relief button, EtherWad Relief | `check-editor-heights.mjs` |
@@ -226,11 +273,19 @@ with `JERKWAD_ENGINE=…`; every one fails, by name): 32-unit risers; the 62 swi
 the lift; a 16 sill; no 88 line; no 62 line; impassable window lines; unpainted lift
 shaft; fused floors equalised again; no lift cap at 80 rooms; and the V0.60 engine.
 
+**Negative controls for the SKYLINE check** (same method; each fails by name): the
+V0.61 engine (no rim: walls to the sky, chimneys over doors); the City Block's
+`_skyRim` removed (a tall yard without a rim); the lintel rule removed from the grid
+(chimneys in the overlapped styles only); the roofed-neighbour rule removed (tall faces
+over neighbours' openings, judged over the run).
+
 **Proof in the real engine** (one-off, by keyboard, screenshots read by eye — not a
 committed check): a two-room level with a 160 lift — walked through the door, pressed
 the lift face, rode up, through the top door and across the far room; a 96 flight
 climbed the same way; and a player standing in a gallery sees the room below through
-the opening and is stopped at the sill.
+the opening and is stopped at the sill. For the sky rim: Terraced Heights and the
+City Block before and after, from the yard, a street and the top terrace — wall where
+there is now sky behind the towers.
 
 ## Sources
 

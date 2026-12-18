@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.61** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.62** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -120,6 +120,10 @@ The heart of everything. Single deterministic pass (own seeded `rand()`), roughl
 - **Open sectors need floor ≤ ceil**: sky rooms must set `ceilH` above the tallest
   structure (cityblock is `+512` for skyscraper tiers, V0.50). Solid (floor==ceil)
   pillars may exceed the sky plane; open ones may not.
+- **A tall sky needs a rim, and everything under it a sky ceiling** (V0.62): a
+  one-sided wall is as tall as the sector in front of it, so a yard whose sky clears a
+  tower had walls that tall on every side. Such rooms set `_skyRim`; see "The sky rim".
+  A low sky in front of a higher ROOFED sector cuts the top off whatever is behind it.
 - **Nested terrains**: a terrain rect strictly inside another emits against the smallest
   container, not the room floor (V0.50). Pillars inside terrains use `enclosingId`.
   Identical-size overlapping rects are user error and will break.
@@ -288,6 +292,36 @@ Rules, numbers and sources are in `.claude/skills/doom-verticality/SKILL.md`. In
   Adding them changed which rooms every seed picks — levels are not comparable with
   V0.60 seed for seed, only engine for engine (`OLDPOOL=1` in the signature script).
 
+## The sky rim (V0.62)
+
+Rules and the two renderer facts behind them are in the verticality skill, §7b.
+
+- **What**: Terraced Heights (sky + 704) and the City Block (+ 512) had walls as tall
+  as their sky plane — a canyon, the sky almost never on screen, the towers against
+  wall. Now a thin low-sky sector (`rimId`: same floor, `F_SKY1`, `_skyRim` above the
+  floor — 240 / 160) runs along the room's walls. The wall is that tall; between two
+  sky ceilings no upper is drawn, so everything taller stands against the sky.
+- **Not fused**: one ring `RIM_W` (32) in from the wall. Door lintels (16 deep) stand
+  inside it — a lintel facing the yard is a chimney of wall over the door, which is why
+  the rim is not 16. Windows open out of the rim.
+- **Fused** (7a, "SKY RIM on the grid"): the room's cells that touch the void, a
+  lintel cell, or a neighbour with a roof no higher than the rim. Terraces a later
+  roofed room has cut into get low-sky twins. Cells along a PRECISE building's facade
+  line change together and the line is retargeted (`courtWall`, `_courtLines`).
+- **It comes up, to a point**: to the ceiling of a roofed room it shares a seam with
+  (`seamNb`) and to the top of a window, never past `RIM_MAX` (416). A window that
+  needs more is dropped.
+- `outerId` is still the yard; `rimId` is in `outerIdToRoomIdx`, the 7c / 7d lists,
+  `wallTexBySector`, `roomRegionOf` and the pad clearances. `lightPlan.rooms[].rim` and
+  `heightPlan.rooms[].rim` report it.
+- **To give another room one**: set `r._skyRim` where its ceiling is set; it must be
+  in the flat-yard list and everything standing in it must have a sky ceiling.
+- Guard: `check-heights.js` SKYLINE (no wall and no door lintel in front of a sky
+  more than 448 up, every tall yard has its rim, tall faces over neighbours' openings
+  under 2% of rim wall over the run) and `check-structures.js`.
+- Levels with no City Block or Terraced Heights in them are byte-identical to V0.61
+  (and, with the two V0.61 presets held out, 8 of the 12 signature levels to V0.60).
+
 ## The arena: styles and hand-made levels (V0.60)
 
 All in the engine (`arena*` functions, exported by `build_engine.js`); `arena/index.html`
@@ -391,7 +425,7 @@ MODE=sp node scripts/check-engine-boot.js 24   # ...and a single-player level wi
 node scripts/check-spawns.js            # no player start inside solid geometry / without headroom
 node scripts/check-reachability.js      # every room reachable from P1 through doors/teleporters
 node scripts/check-fusion.js            # EVERY preset fused with a plain room, from every side
-node scripts/check-heights.js           # stairs climb, lifts can be called, windows are for looking, every room both ways
+node scripts/check-heights.js           # stairs climb, lifts can be called, windows are for looking, tall yards show their sky, every room both ways
 STYLE=mixed node scripts/check-heights.js 10 16     # ...terraces in overlapped rooms (and STYLE=overlap)
 node scripts/check-light.js 30 14       # the light plan: doorways, depth, seams, hazards, effects
 MOOD=dark node scripts/check-light.js 30 14      # ...and the other two moods (bright | dark)
@@ -482,6 +516,12 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.62: **the sky rim — tall yards show their sky.** Seen in the real engine, not by
+  any check: Terraced Heights' walls were 704 tall and the City Block's 512, so the
+  towers stood against wall. A low-sky rim along the walls (ring on a plain room, grid
+  cells on a fused one), lintels inside it, raised for roofed neighbours and windows up
+  to 416. Wall in front of a sky more than 448 up: ~8400 units a level -> 0.
+  `check-heights.js` gained SKYLINE; four negative controls.
 - V0.61: **height — an elevation plan, stairs, lifts, windows, terraces and towers.**
   - *The plan*: a relief dial (flat / rolling / steep) in all three apps; rooms at
     different floors, the start at zero, steps clipped to what each corridor can carry.
@@ -596,8 +636,9 @@ rooms didn't work". What we do about it:
 
 Measured capacity (blockmap %): corridor-only ~290 words/room -> ~105 rooms; 45% overlap
 ~180/room -> ~180 rooms; 70% overlap ~130/room -> ~250 rooms. The arena (corridor-only)
-measured 91% at 100 rooms in V0.61 (worst of 6 seeds 98%); relief adds lines — rolling
-93% (100), steep 96% (104) — which is why the arena page re-rolls an over-limit seed.
+measured 91% at 100 rooms in V0.62 (worst of 6 seeds 99%); relief adds lines — rolling
+94% (101), steep 97% (105) — which is why the arena page re-rolls an over-limit seed.
+(The sky rim is about one point of that: V0.61 read 91 / 93 / 96.)
 
 **To go past this the ENGINE has to change, not the generator**: read blockmap offsets
 unsigned (doubles it) or build the blockmap in-engine as Boom does (removes it), then
@@ -638,6 +679,10 @@ Classic Doom combat-space ideas, applied when adding a structure:
 
 - **No engine handshake in the arena.** Relief is in the seed; a joiner on an older
   build would rebuild a different level. Deploy the page and engine together.
+
+- **Only two rooms have a sky rim.** A custom room with a very high sky, or any future
+  tall yard, has walls as tall as its sky until it sets `_skyRim`. A roof more than 416
+  above a rim room's floor keeps the tall face over its own opening.
 
 - **The director does not use height yet.** Nothing is placed BECAUSE a spot overlooks
   another (no snipers in galleries, no prize on a tower).

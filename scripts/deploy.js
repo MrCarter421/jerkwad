@@ -218,6 +218,11 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
         ['player layout + audio', ['scripts/check-player-layout.js']],
         ['touch controls (wheel, strafe, run)', ['scripts/check-player-input.js']],
         ['editor height controls, in a browser', ['scripts/check-editor-heights.mjs']],
+        // V0.63: maps out of .wad files
+        ['WAD import: every IWAD map, hostile maps, fuzz, stitching', ['scripts/check-wad-import.js']],
+        ['editor: load a .wad, add rooms, teleport, export', ['scripts/check-editor-wad.mjs']],
+        ['real engine loads an imported map', ['scripts/check-engine-boot.js'], { MODE: 'wad', MAP: 'MAP12' }],
+        ['real engine loads a damaged map, imported', ['scripts/check-engine-boot.js'], { MODE: 'wad', HOSTILE: 'all' }],
         ['real engine loads a level', ['scripts/check-engine-boot.js', '30']],
         ['real engine loads a steep level', ['scripts/check-engine-boot.js', '30'], { RELIEF: 'steep' }],
       ];

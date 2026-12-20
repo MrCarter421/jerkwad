@@ -7,12 +7,14 @@
 const fs = require('fs'), vm = require('vm'), path = require('path');
 const ROOT = path.join(__dirname, '..', '..');
 
-function loadEngine(file) {
+// extra: globals to add or replace in the engine's context (a test's spy)
+function loadEngine(file, extra) {
   const ctx = { window: {}, localStorage: { getItem: () => null, setItem: () => {} },
     document: { createElement: () => ({ getContext: () => null }) }, console, Math, Date, JSON,
     TextDecoder, TextEncoder, navigator: {}, performance, Error,
     // arenaPackLevel / arenaUnpackLevel (V0.60)
     Blob, Response, CompressionStream, DecompressionStream, atob, btoa, Uint8Array, String, Promise };
+  Object.assign(ctx, extra || {});
   ctx.globalThis = ctx; vm.createContext(ctx);
   const f = file || process.env.JERKWAD_ENGINE || path.join(ROOT, 'arena/engine.js');
   vm.runInContext(fs.readFileSync(f, 'utf8'), ctx, { filename: f });

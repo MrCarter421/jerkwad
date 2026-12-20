@@ -1,7 +1,7 @@
 // Bump on every worker deploy. /api/health echoes it so the arena page — and
 // you — can confirm which build is actually live at doom.yuccabucca.com,
 // rather than guessing from the dashboard's version list.
-const BUILD = 'relay-4'
+const BUILD = 'relay-5'
 
 export default {
   async fetch(request, env) {
@@ -251,13 +251,47 @@ export class Router {
 // ---------------------------------------------------------------------------
 // A packed level is at most this many base64url characters (the arena page
 // uses the same number), and the lobby keeps at most this many of them.
-const LEVEL_MAX = 60000
+// relay-5: 60000 -> 400000, for maps loaded from .wad files (Freedoom's
+// biggest packs to about 150000). A Durable Object storage value holds at
+// most 128 KiB, so a level longer than LEVEL_PART is kept in parts.
+const LEVEL_MAX = 400000
 const LEVEL_SLOTS = 40
+const LEVEL_PART = 100000
 
 export class Lobby {
   constructor(controller, env) {
     this.storage = controller.storage
     this.env = env
+  }
+
+  // A level is one value under blob:<room>, or { parts: n } there and the
+  // text in part:<room>:0..n-1. Rooms whose level is in parts count once
+  // against LEVEL_SLOTS, like any other.
+  async putLevel(room, level) {
+    await this.dropLevel(room)
+    if (level.length <= LEVEL_PART) { await this.storage.put('blob:' + room, level); return }
+    const n = Math.ceil(level.length / LEVEL_PART)
+    for (let i = 0; i < n; i++) await this.storage.put('part:' + room + ':' + i, level.slice(i * LEVEL_PART, (i + 1) * LEVEL_PART))
+    await this.storage.put('blob:' + room, { parts: n })
+  }
+  async getLevel(room) {
+    const b = await this.storage.get('blob:' + room)
+    if (typeof b === 'string') return b
+    if (!b || !(b.parts > 0) || b.parts > Math.ceil(LEVEL_MAX / LEVEL_PART)) return null
+    let out = ''
+    for (let i = 0; i < b.parts; i++) {
+      const p = await this.storage.get('part:' + room + ':' + i)
+      if (typeof p !== 'string') return null
+      out += p
+    }
+    return out
+  }
+  async dropLevel(room) {
+    const b = await this.storage.get('blob:' + room)
+    if (b && typeof b === 'object' && b.parts > 0) {
+      for (let i = 0; i < Math.min(b.parts, Math.ceil(LEVEL_MAX / LEVEL_PART)); i++) await this.storage.delete('part:' + room + ':' + i)
+    }
+    await this.storage.delete('blob:' + room)
   }
 
   async fetch(request) {
@@ -316,17 +350,23 @@ export class Lobby {
         }
         level = body.level
         entry.custom = true
+        // relay-5: a map loaded from a .wad file rather than a description
+        // of rooms. Only the kind and the map's name are kept: [A-Z0-9_].
+        if (body.kind === 'wad') {
+          entry.kind = 'wad'
+          entry.label = String(body.label || '').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 8) || 'MAP'
+        }
       }
       await this.storage.put('lvl:' + entry.room, entry)
-      if (level) await this.storage.put('blob:' + entry.room, level)
-      else await this.storage.delete('blob:' + entry.room)
+      if (level) await this.putLevel(entry.room, level)
+      else await this.dropLevel(entry.room)
       return jsonReply({ ok: true }, 200)
     }
 
     if (action === 'level' && request.method === 'GET') {
       const room = String(parts[3] || '').slice(0, 80)
       const entry = room && await this.storage.get('lvl:' + room)
-      const level = entry && entry.custom && await this.storage.get('blob:' + room)
+      const level = entry && entry.custom && await this.getLevel(room)
       if (!level) return jsonReply({ reason: 'no such level' }, 404)
       return jsonReply({ level }, 200)
     }
@@ -338,7 +378,7 @@ export class Lobby {
       for (const [key, entry] of all) {
         if (now - entry.created > 4 * 3600 * 1000) {
           await this.storage.delete(key)
-          await this.storage.delete('blob:' + entry.room)
+          await this.dropLevel(entry.room)
           continue
         }
         // Live player count from the room's Router DO.
@@ -350,7 +390,7 @@ export class Lobby {
         } catch (e) { /* room gone */ }
         if (players === 0 && now - entry.created > 10 * 60 * 1000) {
           await this.storage.delete(key)
-          await this.storage.delete('blob:' + entry.room)
+          await this.dropLevel(entry.room)
           continue
         }
         levels.push({ ...entry, players })

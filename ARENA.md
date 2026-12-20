@@ -60,6 +60,23 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
   relay rather than let joiners build the wrong map. What a joiner receives
   is treated as hostile: size-capped inflate, then rebuilt field by field
   from a whitelist (`arenaSanitizeLevel`) before the generator sees it.
+- **LOAD .WAD** (V0.63) plays a map out of a .wad file — a classic Doom 2
+  map, a PWAD from the community, or a level you saved from the editor. A file
+  with several maps shows a picker (Hexen-format and UDMF maps are listed but
+  cannot be played). The map is drawn on the Level map with its things, the
+  stats line says "loaded MAP12 from x.wad", and the hint lists what had to
+  change for this engine: textures and flats the game does not have get stand-ins,
+  things of unknown types are left out, Boom sector types are converted, broken
+  lines are repaired or dropped. The nodes, blockmap and reject are always
+  rebuilt here. Starts the netgame needs (P1–P4, four or more deathmatch starts)
+  are added on open floor. PLAY works solo straight away; **hosting needs relay
+  build `relay-5`** for any map that packs to more than 60000 characters (11 of
+  the 32 Freedoom maps; the biggest packs to 158k) — on relay-4 the page says so
+  and still hosts the smaller ones. The joiner rebuilds the WAD from the packed
+  map and gets the host's WAD byte for byte. EDIT IN SHAPESHIFTER opens the map
+  in the editor as a base layer: edit its things, put rooms beside it, join them
+  with teleporters, drop an Exit Pillar on it, then ARENA brings it back.
+  A PWAD's own textures, sprites and music are not carried.
 - **Size.** The rooms slider goes to 100. GENERATE shows the measured budget and PLAY
   is disabled if a level comes out over 100% — it would build and start, then lose
   collision at the far end. Measured at 100 rooms (blockmap, average and worst of 6
@@ -146,10 +163,14 @@ GET  /api/newroom                 → { room }                  create signed ro
 GET  /api/room/<room>             → { room, gameStarted, players }
 WS   /api/ws/<room>               → per-room packet relay (Durable Object)
 POST /api/lobby/register          → { ok }    body: { room, name, seed, rooms,
-                                               enemies, maxPlayers, dm, level? }
+                                               enemies, maxPlayers, dm, level?,
+                                               kind?, label? }
                                     level (relay-4): packed hand-made level,
                                     base64url, <= 60000 chars, 40 kept at once
-GET  /api/lobby/list              → { levels: [ …entry, players ] }   custom: true, never the level itself
+                                    relay-5: <= 400000 chars (a loaded map),
+                                    stored in 100000-char parts; kind 'wad' +
+                                    label [A-Z0-9_]{1,8} mark a loaded map
+GET  /api/lobby/list              → { levels: [ …entry, players ] }   custom: true (relay-5: kind, label), never the level itself
 GET  /api/lobby/level/<room>      → { level }                 relay-4: the packed level for a custom entry
 ```
 
@@ -239,6 +260,13 @@ do not set it again. `node scripts/check-relay-lobby.mjs` runs the lobby code
 against in-memory storage, and `scripts/check-arena-flow.mjs` runs the arena
 page, the editor and that same lobby code together in a browser and compares
 the host's WAD with the joiner's.
+
+**Loaded maps (relay-5).** Same command: `cd workers/doom-relay && npx wrangler
+deploy`, then `/api/health` should report `"build":"relay-5"`. A Durable Object
+storage value is limited to about 128 KiB, so a big map is kept in parts
+(`blob:<room>` = `{parts:n}`, `part:<room>:<i>`); replacing, unregistering and
+expiry remove every part. `check-relay-lobby.mjs` covers it (run against the
+relay-4 code it fails seven named checks).
 
 The fix: the host's start control moved onto a WAITING FOR PLAYERS overlay that
 shows the live count from `/api/room/<room>`, and starting without everyone

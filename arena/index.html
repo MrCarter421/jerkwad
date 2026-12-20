@@ -108,8 +108,11 @@
     <div class="row" style="margin-top: 10px;">
       <button class="btn alt sm" id="edit" disabled>✎ EDIT IN SHAPESHIFTER</button>
       <button class="btn alt sm" id="own">＋ BUILD MY OWN</button>
-      <span class="stat" style="margin-top:0">open the full editor — change this level or draw one, then send it back here</span>
+      <button class="btn alt sm" id="loadwad" style="border-color:#c9a0ff;color:#c9a0ff">⇪ LOAD .WAD</button>
+      <input type="file" id="wadfile" accept=".wad,.WAD,application/octet-stream" style="display:none">
+      <span class="stat" style="margin-top:0">open the full editor — change this level or draw one — or play a map from a .wad file</span>
     </div>
+    <div class="row" id="mappick" style="margin-top: 10px; display: none;"></div>
     <div class="hintline" id="hint"></div>
   </div>
 
@@ -136,7 +139,9 @@
 // WebSocket relay (workers/doom-relay). JOIN never transfers the WAD — a
 // generated level is rebuilt locally, byte-identical, from {seed, rooms,
 // enemies}; a hand-made one from its packed description (see the engine's
-// ARENA section). Three level styles; EDIT / BUILD MY OWN open ShapeShifter.
+// ARENA section); a map loaded from a .wad file from its packed lumps (the
+// engine's WAD IMPORT section). Three level styles; EDIT / BUILD MY OWN open
+// ShapeShifter; LOAD .WAD reads a map out of a file, in the browser.
 // ---------------------------------------------------------------------------
 const E = window.JerkwadEngine;
 // Arena preset pool: everything except 'terrain', whose tightly-packed
@@ -179,7 +184,7 @@ const STYLE_LABEL = { corridor: 'corridors', mixed: 'mixed', overlap: 'overlappe
 const reliefOf = (seed) => (E.arenaReliefOfSeed ? E.arenaReliefOfSeed(seed) : 'flat');
 if (!E.arenaReliefOfSeed) $('relief').parentNode.style.display = 'none';
 
-let current = null;   // { seed, roomCount, enemyCount, built, map, wadBuf, budget, custom }
+let current = null;   // { seed, roomCount, enemyCount, built, map, wadBuf, budget, custom, imported }
 
 // Show a built level: stats line, budget, automap. `custom` is the sanitized
 // description of a hand-made level, or null for a generated one.
@@ -192,20 +197,25 @@ function show(built, info, ms) {
   const budget = E.measureBudget ? E.measureBudget(E.buildWad.lastStats.MAP01) : null;
   current = { ...info, built, map, wadBuf, budget };
   const hp = map.heightPlan, ht = (hp && E.heightText) ? E.heightText(hp) : '';
-  $('genstat').textContent = (info.custom ? 'hand-made' : 'seed ' + info.seed + ' · ' + STYLE_LABEL[E.arenaStyleOfSeed(info.seed)]
+  const im = info.imported;
+  $('genstat').textContent = (im ? 'loaded ' + im.label + (im.source ? ' from ' + im.source : '')
+      : info.custom ? 'hand-made' : 'seed ' + info.seed + ' · ' + STYLE_LABEL[E.arenaStyleOfSeed(info.seed)]
       + (reliefOf(info.seed) !== 'flat' ? ' · ' + reliefOf(info.seed) : ''))
     + (ht && ht !== 'flat' ? ' · ' + ht : '')
-    + ' · ' + built.rooms.length + ' rooms · ' + map.sectors.length + ' sectors · '
+    + (im ? ' · ' + map.things.length + ' things' : ' · ' + built.rooms.length + ' rooms')
+    + ' · ' + map.sectors.length + ' sectors · '
     + map.linedefs.length + ' lines · ' + (wadBuf.byteLength >> 10) + ' KB · ' + ms + ' ms'
     + (budget ? ' · engine budget ' + budget.pct + '% (' + budget.worst.label + ')' : '');
   const over = !!(budget && budget.level === 'over');
   $('genstat').style.color = over ? '#ff5c5c' : (budget && budget.level === 'warn') ? '#ff9d3d' : '';
-  if (over) $('hint').textContent = E.budgetText(budget) + (info.custom ? ' Remove some rooms in the editor.'
+  if (over) $('hint').textContent = E.budgetText(budget) + (im ? ' This map is too big for the engine.' : info.custom ? ' Remove some rooms in the editor.'
     : ' Lower ROOMS' + (reliefOf(info.seed) !== 'flat' ? ', pick a flatter TERRAIN' : '') + (E.arenaStyleOfSeed(info.seed) !== 'overlap' ? ' or a more overlapped STYLE' : '') + ', and generate again.');
+  else if (im) $('hint').textContent = im.notes.length ? 'Loaded map: ' + im.notes.join('; ') + '.' : '';
   else if (info.custom && built.report && built.report.notes.length) $('hint').textContent = 'Custom level: ' + built.report.notes.join('; ') + '.';
   $('play').disabled = over;
   $('edit').disabled = false;
-  $('customtag').style.display = info.custom ? 'inline-block' : 'none';
+  $('customtag').textContent = im ? 'LOADED MAP' : 'CUSTOM LEVEL';
+  $('customtag').style.display = info.custom || im ? 'inline-block' : 'none';
   drawMap(map);
   return current;
 }
@@ -238,6 +248,16 @@ function generate(seed) {
 function loadCustom() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem('jerkwadArenaLevel') || 'null'); } catch (e) {}
+  if (raw && typeof raw.wad === 'string') {
+    // a loaded map: unpacked with a ceiling and sanitized again, as if it
+    // had come from the relay
+    E.arenaOpenLevel(raw.wad).then((got) => {
+      if (got.kind !== 'wad') throw new Error('it is not a map');
+      return showImported(got.bytes, null, typeof raw.source === 'string' ? raw.source.replace(/[^\w .\-]/g, '').slice(0, 40) : '',
+        Array.isArray(raw.notes) ? raw.notes.filter(n => typeof n === 'string').slice(0, 12).map(n => n.slice(0, 200)) : []);
+    }).catch((e) => { $('hint').textContent = 'that map could not be built: ' + e.message; });
+    return true;
+  }
   if (!raw || !Array.isArray(raw.rooms) || !raw.rooms.length) return false;
   // ENEMIES only matters if the level arrives empty and the arena stocks it.
   if (!(raw.enemies > 0)) raw.enemies = +$('enemies').value;
@@ -252,7 +272,9 @@ function loadCustom() {
 // starts from nothing. Either way the editor's ARENA button comes back here.
 function openEditor(withLevel) {
   try {
-    if (withLevel && current) {
+    if (withLevel && current && current.imported) {
+      localStorage.setItem('jerkwadArenaEdit', JSON.stringify({ wad: current.imported.packed, label: current.imported.label }));
+    } else if (withLevel && current) {
       const b = current.built;
       localStorage.setItem('jerkwadArenaEdit', JSON.stringify({
         rooms: b.rooms, connections: b.connections, things: b.things,
@@ -262,6 +284,79 @@ function openEditor(withLevel) {
   } catch (e) { $('hint').textContent = 'could not hand the level to the editor: ' + e.message; return; }
   location.href = '../?arena=1';
 }
+
+// ---- maps loaded from .wad files (V0.63) ------------------------------------
+// The file never leaves this browser. One map is read out of it, sanitized
+// (E.wadImportMap: names the IWAD has, things and specials the engine knows)
+// and kept as its five source lumps. Host and joiners both build the level
+// from those bytes with E.arenaBuildImported, so they get the same WAD; the
+// relay only ever holds them packed.
+async function showImported(bytes, importReport, source, keepNotes) {
+  const t0 = performance.now();
+  const built = E.arenaBuildImported(bytes);
+  built.rooms = [];
+  const ms = Math.round(performance.now() - t0);
+  const packed = await E.arenaPackBytes(bytes);
+  const notes = (keepNotes || (importReport ? E.wadReportNotes(importReport) : [])).concat(built.report.notes);
+  show(built, { seed: 0, roomCount: 0, enemyCount: 0, custom: null,
+    imported: { label: built.label, packed, source: source || '', notes } }, ms);
+  try { localStorage.setItem('jerkwadArenaLevel', JSON.stringify({ v: 2, wad: packed, label: built.label, source: source || '',
+    notes: keepNotes || (importReport ? E.wadReportNotes(importReport) : []) })); } catch (e) {}
+  return current;
+}
+async function importFrom(buf, mapName, source) {
+  $('hint').textContent = '';
+  const imp = E.wadImportMap(buf, mapName);
+  return showImported(E.wadMapBytes(imp.map, imp.label), imp.report, source);
+}
+// A WAD with several maps: a button per map. Names come from the file, but
+// the importer has already reduced them to A-Z 0-9 _ (and they are text nodes).
+function showPicker(buf, dir, source) {
+  const box = $('mappick');
+  box.textContent = '';
+  const lab = document.createElement('span');
+  lab.className = 'stat'; lab.style.marginTop = '0';
+  lab.textContent = source + ': ' + dir.maps.length + ' maps — pick one';
+  box.appendChild(lab);
+  for (const m of dir.maps) {
+    const b = document.createElement('button');
+    b.className = 'btn alt sm'; b.textContent = m.name; b.disabled = !m.ok;
+    b.title = m.ok ? m.counts.linedefs + ' lines, ' + m.counts.things + ' things' : m.why;
+    b.onclick = async () => {
+      box.style.display = 'none';
+      try { await importFrom(buf, m.name, source); }
+      catch (e) { $('hint').textContent = 'could not load ' + m.name + ': ' + e.message; }
+    };
+    box.appendChild(b);
+  }
+  const bad = dir.maps.find(m => !m.ok);
+  if (bad) {
+    const s = document.createElement('span');
+    s.className = 'stat'; s.style.marginTop = '0';
+    s.textContent = '✖ ' + bad.name + ': ' + bad.why;
+    box.appendChild(s);
+  }
+  box.style.display = 'flex';
+}
+$('loadwad').onclick = () => $('wadfile').click();
+$('wadfile').onchange = async () => {
+  const f = $('wadfile').files[0];
+  $('wadfile').value = '';
+  if (!f) return;
+  $('mappick').style.display = 'none';
+  const source = String(f.name).replace(/[^\w .\-]/g, '').slice(0, 40);
+  if (f.size > 64 * 1024 * 1024) { $('hint').textContent = 'that file is too large to be a map (over 64 MB)'; return; }
+  $('hint').textContent = 'reading ' + source + '…';
+  try {
+    const buf = await f.arrayBuffer();
+    const dir = E.wadDirectory(buf);
+    if (!dir.maps.length) throw new Error('there is no map in this WAD');
+    if (dir.maps.length === 1) {
+      if (!dir.maps[0].ok) throw new Error(dir.maps[0].name + ': ' + dir.maps[0].why);
+      await importFrom(buf, dir.maps[0].name, source);
+    } else { $('hint').textContent = ''; showPicker(buf, dir, source); }
+  } catch (e) { $('hint').textContent = 'could not load ' + source + ': ' + e.message; }
+};
 
 // ---- automap render --------------------------------------------------------
 function drawMap(map) {
@@ -363,9 +458,17 @@ $('play').onclick = () => {
   const nodes = +$('players').value;
   const isPublic = $('pub').checked;
   const dm = $('dm').checked;
-  if (current.custom && isPublic && relayUp && nodes > 1 && relayBuild < 4) {
-    $('hint').textContent = 'Publishing a hand-made level needs the relay updated to relay-4 '
+  if ((current.custom || current.imported) && isPublic && relayUp && nodes > 1 && relayBuild < 4) {
+    $('hint').textContent = 'Publishing a ' + (current.imported ? 'loaded map' : 'hand-made level') + ' needs the relay updated to relay-5 '
       + '(cd workers/doom-relay && npx wrangler deploy). Solo play and generated levels work as they are.';
+    return;
+  }
+  // relay-4 holds a level of up to 60000 characters; relay-5 up to 400000
+  const relayMax = relayBuild >= 5 ? 400000 : 60000;
+  if (current.imported && isPublic && relayUp && nodes > 1 && current.imported.packed.length > relayMax) {
+    $('hint').textContent = 'This map packs to ' + Math.round(current.imported.packed.length / 1000) + 'k; the relay holds '
+      + relayMax / 1000 + 'k' + (relayBuild < 5 ? ' until it is updated to relay-5 (cd workers/doom-relay && npx wrangler deploy)' : '')
+      + '. Solo play works as it is.';
     return;
   }
   // Synchronous open inside the tap (popup rules), then stage everything.
@@ -375,7 +478,8 @@ $('play').onclick = () => {
       await saveWad(current.wadBuf);
       let playUrl = '../play/?wait=1';
       let packed = null;
-      if (current.custom && isPublic) {
+      if (current.imported && isPublic) packed = current.imported.packed;
+      else if (current.custom && isPublic) {
         packed = await E.arenaPackLevel(current.custom);
         if (!packed) throw new Error('this level is too big to share — remove some rooms or things');
       }
@@ -393,6 +497,7 @@ $('play').onclick = () => {
               seed: current.seed, rooms: Math.min(100, current.roomCount), enemies: current.enemyCount,
               maxPlayers: nodes, dm,
               ...(packed ? { level: packed } : {}),
+              ...(current.imported ? { kind: 'wad', label: current.imported.label } : {}),
             }),
           });
           if (!reg.ok) throw new Error('the relay refused the level (' + reg.status + ')');
@@ -445,7 +550,9 @@ async function refreshLobby() {
       const tdStat = document.createElement('td');
       tdStat.className = 'stat';
       // lv.custom / lv.seed come from the relay: read as a boolean and an int.
-      tdStat.textContent = (lv.rooms | 0) + ' rooms · ' + (lv.custom ? 'hand-made'
+      tdStat.textContent = lv.kind === 'wad'
+        ? 'loaded map · ' + (String(lv.label || '').replace(/[^A-Z0-9_]/g, '').slice(0, 8) || 'MAP')
+        : (lv.rooms | 0) + ' rooms · ' + (lv.custom ? 'hand-made'
         : (lv.enemies | 0) + ' mobs · ' + STYLE_LABEL[E.arenaStyleOfSeed(lv.seed | 0)]);
       const tdPlayers = document.createElement('td');
       tdPlayers.textContent = (lv.players | 0) + ' / ' + (lv.maxPlayers | 0);
@@ -478,13 +585,15 @@ function joinLevel(lv, btn) {
       // Rebuild the host's level locally. A generated one is deterministic
       // from the seed; a hand-made one is fetched as a packed description,
       // which is unpacked with a size ceiling and rebuilt field by field from
-      // a whitelist before the generator sees it.
+      // a whitelist before the generator sees it; a loaded map is fetched as
+      // packed map lumps and goes through the importer's sanitizer the same
+      // way (arenaOpenLevel tells the two apart by what they unpack to).
       let map;
       if (lv.custom) {
-        const r = await fetch(API + '/api/lobby/level/' + encodeURIComponent(String(lv.room)), { signal: AbortSignal.timeout(10000) });
+        const r = await fetch(API + '/api/lobby/level/' + encodeURIComponent(String(lv.room)), { signal: AbortSignal.timeout(15000) });
         if (!r.ok) throw new Error('the host\'s level is no longer on the relay');
-        const spec = await E.arenaUnpackLevel((await r.json()).level);
-        const built = E.arenaBuildCustom(spec);
+        const got = await E.arenaOpenLevel((await r.json()).level);
+        const built = got.kind === 'wad' ? E.arenaBuildImported(got.bytes) : E.arenaBuildCustom(got.spec);
         const b = E.measureBudget ? E.measureBudget((E.buildWad({ MAP01: built.map }), E.buildWad.lastStats.MAP01)) : null;
         if (b && b.level === 'over') throw new Error('that level is too big for the engine');
         map = built.map;

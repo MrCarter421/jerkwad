@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.62** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.63** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -322,6 +322,63 @@ Rules and the two renderer facts behind them are in the verticality skill, §7b.
 - Levels with no City Block or Terraced Heights in them are byte-identical to V0.61
   (and, with the two V0.61 presets held out, 8 of the 12 signature levels to V0.60).
 
+## Maps from .wad files (V0.63)
+
+Somebody else's map is untrusted input that ends in two places that do not forgive:
+Chocolate Doom (an I_Error on any texture, flat or thing type it lacks) and a joiner's
+browser (which must rebuild the host's WAD byte for byte). Everything is in the engine
+(`wad*` / `arenaBuildImported` / `arenaOpenLevel`, exported by `build_engine.js`).
+
+- **Three stages, none skipped.** `wadDirectory` / `wadReadMap` read the file with every
+  offset checked against its length (one map at a time; Hexen-format and UDMF maps are
+  listed but refused, by name). `wadSanitizeMap` is the **trust boundary**: idempotent,
+  returns id-form `{map, report}`. `buildWad` always builds OUR nodes, blockmap and
+  reject — the file's node lumps are never read.
+- **What the sanitizer does**: merges vertices that share a position; drops lines with a
+  missing vertex / side / sector or no length; turns a back-only line round; makes the
+  two-sided flag follow the back side; flags to `0x1ff`; a manual door (1, 26–28, 31–34,
+  117, 118) on a one-sided line does nothing; unknown wall textures -> an IWAD stand-in
+  (by name hint, else a hash of the name), **an unknown two-sided middle -> `-`** (a
+  stand-in in an opening is drawn through floor and ceiling); unknown flats -> stand-in;
+  sector types outside vanilla's set -> Boom damage bits 5–6 = 7 / 5 / 16, secret bit 7 =
+  9, else 0; unknown thing types dropped, flags to `0x1f`; caps (`WAD_LIMITS`, 4M blockmap
+  cells). Line actions over 141 are kept and reported (vanilla ignores them).
+- **The IWAD's names** (963 textures, 240 flats) are a generated block in wad_editor.jsx
+  (`IWAD-NAMES-BEGIN`). `node scripts/gen-iwad-names.js` rewrites it, `--check` guards it.
+- **`BSP_WORK_LIMIT`** (1e9 scorer steps, 400000 points): a hostile map whose lines all
+  cross each other is refused in ~3 s instead of building forever. Measured work: 100-room
+  steep corridor level 12M, 300 rooms 41M, the biggest Freedoom map 6.9M.
+- **Transfer form 'JWM1'** (`wadMapBytes` / `wadBytesRaw`): magic, 8-byte label, five u32
+  counts, then the five lumps as a WAD holds them; packed deflate-raw + base64url
+  (`arenaPackBytes`). `arenaOpenLevel` tells it from a hand-made level's JSON by the magic
+  after inflating (4 MB ceiling, counted as it inflates). Host and joiner both call
+  `arenaBuildImported(bytes)` = sanitize -> `wadAddStarts` -> map.
+- **`wadAddStarts`**: P1 nearest the middle if missing, P2–P4 nearest by walk depth,
+  deathmatch starts by farthest-point (up to 8), all on `canStand` floor, integer maths.
+- **Arena page**: LOAD .WAD -> a picker for multi-map files -> the map on the Level map
+  canvas, "loaded MAP12 from x.wad", the LOADED MAP tag, notes on what changed. PLAY solo,
+  host (relay-5 for anything over 60000 packed characters) or EDIT IN SHAPESHIFTER.
+- **ShapeShifter "base map"**: ⇪ LOAD WAD draws the map as a layer; its things join
+  `thingsList` (`fromBase`); rooms dropped on it move east of it; a TELEPORTER link joins
+  a room to a tapped spot (`BASE_LINK = '@map'`, `bx`/`by`, snapped to open floor at
+  the tap). BUILD = generator for the rooms + `wadStitchLevel`: overlap refused by name
+  (lines crossing or one inside the other), generator tags moved above the map's, both
+  maps concatenated, 64×64 GATE1 pads (WR 97 facing out, sector 8, a landing) carved at
+  both ends, an Exit Pillar on the map carved into a 64×32 SW1EXIT post, P1 added if
+  missing. ARENA sends the stitched map back as a loaded map.
+- **Export fix found on the way**: PLAY / SAVE / DOOM exported `thingsList` instead of
+  the built map's things — dropping BUILD's auto P1, the generator's stock for an empty
+  level and every teleporter landing (teleporters went nowhere). `exportMap(previewMap)`
+  now strips markers and unknown types from what was built.
+- **Relay `relay-5`**: levels up to 400000 characters, stored in 100000-character parts
+  (`part:<room>:<i>`, a Durable Object value is capped near 128 KiB); `register` keeps
+  `kind: 'wad'` and a `[A-Z0-9_]{1,8}` label; the lobby row says "loaded map · MAP12".
+  The page still publishes loaded maps of <= 60000 to relay-4 and says why it will not
+  publish a bigger one. **Needs `npx wrangler deploy` in `workers/doom-relay`.**
+- Measured: all 32 Freedoom maps import with nothing replaced, pack to 32k–158k
+  characters (11 over 60k), build in <= 0.4 s at 6–47% of the engine budget, and boot in
+  the real engine (MAP01, 07, 12, 20, 28, 30 tried).
+
 ## The arena: styles and hand-made levels (V0.60)
 
 All in the engine (`arena*` functions, exported by `build_engine.js`); `arena/index.html`
@@ -449,6 +506,11 @@ node scripts/check-relay-lobby.mjs      # the relay's lobby code on in-memory st
 node scripts/check-arena-flow.mjs       # arena page + editor + that lobby, in a browser: host WAD == joiner WAD
 node scripts/check-editor-heights.mjs   # FLOOR pin, WINDOW link, relief button, EtherWad Relief -> editor, in a browser
 node scripts/check-player-input.js      # the wheel and STRAFE | RUN bar, real multi-touch
+node scripts/check-wad-import.js        # every IWAD map (our nodes vs theirs), hostile maps, fuzz, packing, stitching
+node scripts/check-editor-wad.mjs       # ShapeShifter: LOAD WAD, edit things, a room + teleporter, export, to the arena and back
+MODE=wad MAP=MAP12 node scripts/check-engine-boot.js     # the real engine plays an imported map
+MODE=wad HOSTILE=all node scripts/check-engine-boot.js   # ...a damaged one, through the importer (RAW=1: without it, must FAIL)
+node scripts/gen-iwad-names.js --check  # the IWAD name tables in wad_editor.jsx match play/freedoom2.wad
 ```
 
 `check-tjunctions.js` counts every vertex in the map, so a vertex nothing uses is
@@ -516,6 +578,20 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.63: **maps from .wad files — played, hosted, and built onto.**
+  - *Import*: a reader that checks every offset, a sanitizer that turns anything vanilla
+    would stop on into something it plays (stand-in textures and flats, open openings,
+    dropped unknown things, mapped sector types, repaired lines), our own nodes always.
+  - *Arena*: LOAD .WAD, a map picker, the map drawn on the Level map, PLAY / host / join
+    (host and joiner build the same WAD), EDIT IN SHAPESHIFTER and back.
+  - *ShapeShifter*: a loaded map as a base layer — edit its things, add rooms beside it,
+    join them with teleporters, drop an Exit Pillar on it, BUILD, PLAY, SAVE, ARENA.
+  - *Relay-5*: 400000-character levels in parts; loaded maps labelled in the lobby.
+  - *Fixed*: PLAY/SAVE dropped the auto P1, the auto stock and every teleporter landing.
+  - *Validators*: `check-wad-import.js` (nine negative controls),
+    `check-editor-wad.mjs`, `MODE=wad` / `HOSTILE=` / `RAW=1` on `check-engine-boot.js`,
+    loaded maps in `check-arena-flow.mjs`, relay-5 in `check-relay-lobby.mjs`.
+    Generated levels are byte-identical to V0.62.
 - V0.62: **the sky rim — tall yards show their sky.** Seen in the real engine, not by
   any check: Terraced Heights' walls were 704 tall and the City Block's 512, so the
   towers stood against wall. A low-sky rim along the walls (ring on a plain room, grid
@@ -672,6 +748,14 @@ Classic Doom combat-space ideas, applied when adding a structure:
   and `check-traps.js` enforce this.
 
 ## Known issues / next ideas
+
+- **Imported maps play with the stock art.** A PWAD's own textures, flats, sprites and
+  music are not carried (stand-ins are named in the notes); only one map at a time, always
+  exported as MAP01; Boom / MBF line actions are inert; Hexen and UDMF maps are refused.
+  A limit-removing map that loads may still overflow vanilla's visplanes or drawsegs in
+  play — nothing measures that before PLAY.
+- **A loaded map in ShapeShifter is a layer, not geometry you can edit.** Its walls,
+  floors and doors stay as they are; rooms join it only by teleporter.
 
 - **Overlapped rooms only terrace.** Rooms that are fused differ by one <= 24 step; a
   real flight between two fused rooms needs a band of treads cut into one of them on the

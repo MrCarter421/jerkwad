@@ -27,6 +27,10 @@ window.JerkwadEngine = {
   // height (V0.61): the relief dial, in the seed for the arena
   RELIEFS, ARENA_RELIEFS, arenaReliefOfSeed, heightText, clampElev,
   arenaSanitizeLevel, arenaBuildCustom, arenaPackLevel, arenaUnpackLevel, ARENA_LEVEL_MAX_CHARS,
+  // WAD import (V0.63): somebody else's map, sanitized for this engine
+  wadDirectory, wadReadMap, wadSanitizeMap, wadImportMap, wadReportNotes, wadMapBytes, wadBytesRaw,
+  wadAddStarts, arenaBuildImported, arenaPackBytes, arenaOpenLevel, ARENA_WAD_MAX_CHARS, WAD_LIMITS,
+  WAD_THING_TYPES, iwadNames, wadStitchLevel, wadConcatMaps, wadOverlap, wadFindSpot,
   // optional surface — present from V0.57 on
   ENGINE_LIMITS: (typeof ENGINE_LIMITS !== 'undefined') ? ENGINE_LIMITS : null,
   measureBudget: (typeof measureBudget !== 'undefined') ? measureBudget : null,

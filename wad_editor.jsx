@@ -346,6 +346,7 @@ function parseMap(view, lumps, markerIdx) {
 //   NODES children[0] = front subtree; subsector refs have bit 0x8000.
 // Split vertices are appended to the vertex array (int-rounded, deduped).
 // ---------------------------------------------------------------------------
+const BSP_WORK_LIMIT = 1e9;
 function buildBsp(m, vIdx, sdIdx) {
   const pts = m.vertices.map(v => ({ x: v.x, y: v.y }));
   const vertKey = new Map(pts.map((p, i) => [p.x + ',' + p.y, i]));
@@ -360,6 +361,7 @@ function buildBsp(m, vIdx, sdIdx) {
     if (ld.front !== -1) initialSegs.push({ v1: ld.v1, v2: ld.v2, line: li, dir: 0, offset: 0 });
     if (ld.back !== -1) initialSegs.push({ v1: ld.v2, v2: ld.v1, line: li, dir: 1, offset: 0 });
   });
+  let work = 0;             // seg tests made choosing splitters (see recurse)
   const segsOut = [];       // final segs, grouped by subsector
   const ssectors = [];      // { count, first }
   const nodes = [];         // { x,y,dx,dy, bb0, bb1, c0, c1 }
@@ -426,6 +428,7 @@ function buildBsp(m, vIdx, sdIdx) {
     // set. Gives up as soon as the splits alone exceed `limit` — such a
     // candidate could never beat the best one found so far.
     const score = (ci, limit) => {
+      work += n;
       const px = X1[ci], py = Y1[ci];
       const dx = X2[ci] - px, dy = Y2[ci] - py;
       if (!dx && !dy) return -1;
@@ -483,6 +486,10 @@ function buildBsp(m, vIdx, sdIdx) {
     return 0x8000 | (ssectors.length - 1);
   }
   function recurse(segs, depth) {
+    // A map made to hurt (thousands of lines that all cross, or that can
+    // only be divided one at a time) would keep this busy for minutes. No
+    // level we generate, and no real map, comes within a factor of twenty.
+    if (work > BSP_WORK_LIMIT || pts.length > 400000) throw new Error('this map is too complex to build');
     if (segs.length === 0) return { ref: emitSubsector(segs), bbox: [0, 0, 0, 0] };
     const bbox = bboxOf(segs);
     if (depth > 200) return { ref: emitSubsector(segs), bbox };
@@ -655,7 +662,7 @@ function buildBsp(m, vIdx, sdIdx) {
     // What the hard engine limits are measured against (see ENGINE_LIMITS).
     stats: {
       vertices: pts.length, segs: segsOut.length, ssectors: ssectors.length,
-      nodes: nodes.length, blockmapWords: bmWords, blockmapMaxOffset: maxListOffset,
+      nodes: nodes.length, bspWork: work, blockmapWords: bmWords, blockmapMaxOffset: maxListOffset,
       blockmapCells: cols * rows, extentX: Math.ceil(maxX) - minX, extentY: Math.ceil(maxY) - minY,
     },
   };
@@ -8643,6 +8650,38 @@ function RoomDesignerModal({ preset, onCancel, onSave, onDelete }) {
   );
 }
 
+// A whole map as Path2D objects in WORLD units, grouped by floor colour:
+// drawn with one transform per frame instead of projecting every vertex on
+// every pointer move. A loaded map can have 7000 lines (Freedoom MAP12).
+function mapPaths(map) {
+  if (typeof Path2D === 'undefined' || !map) return null;
+  const v = new Map(map.vertices.map(x => [x.id, x]));
+  const sec = new Map(map.sectors.map(s => [s.id, s]));
+  const fills = new Map();
+  for (const [sId, ls] of buildSectorLoops(map)) {
+    const s = sec.get(sId); if (!s) continue;
+    const rgb = FLAT_COLORS[s.floorTex || 'FLOOR0_1'] || [60, 70, 90];
+    const key = 'rgb(' + rgb.join(',') + ')';
+    let p = fills.get(key);
+    if (!p) fills.set(key, p = new Path2D());
+    for (const loop of ls) {
+      loop.forEach((vid, i) => { const q = v.get(vid); if (!q) return; if (i === 0) p.moveTo(q.x, q.y); else p.lineTo(q.x, q.y); });
+      p.closePath();
+    }
+  }
+  const one = new Path2D(), two = new Path2D(), doors = new Path2D();
+  for (const l of map.linedefs) {
+    const a = v.get(l.v1), b = v.get(l.v2); if (!a || !b) continue;
+    const p = l.special === 1 ? doors : (l.back === -1 || l.back == null) ? one : two;
+    p.moveTo(a.x, a.y); p.lineTo(b.x, b.y);
+  }
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const q of map.vertices) { if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+  return { fills: [...fills], one, two, doors, box: { x0, y0, x1, y1 } };
+}
+// The end of a TELEPORTER link that is a spot on the loaded map, not a room.
+const BASE_LINK = '@map';
+
 function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
   // ARENA MODE (opened from the arena page with ?arena=1). One seed for the
   // whole visit, so the level the BUILD preview shows is the level the arena
@@ -8654,6 +8693,13 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
   const [rooms, setRooms] = useState([]);
   const [connections, setConnections] = useState([]); // [{ id, fromId, toId, valid }]
   const [thingsList, setThingsList] = useState([]);   // user-placed things (pre-build)
+  // A map loaded from a .wad file (V0.63): { map (its things moved to
+  // thingsList), label, report, exits }. Rooms are built around it.
+  const [baseMap, setBaseMap] = useState(null);
+  const [wadPick, setWadPick] = useState(null);       // { buf, dir, name } while choosing a map
+  const wadInputRef = useRef(null);
+  const baseProbe = useMemo(() => baseMap ? dirProbe(baseMap.map) : null, [baseMap]);
+  const basePaths = useMemo(() => baseMap ? mapPaths(baseMap.map) : null, [baseMap]);
   const [mode, setMode] = useState('place'); // 'place' | 'connect' | 'things'
   const [selectedId, setSelectedId] = useState(null);          // selected ROOM
   const [selectedThingId, setSelectedThingId] = useState(null); // selected THING
@@ -8696,6 +8742,23 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
   // a switch back to ShapeShifter doesn't re-stamp the stale set.
   useEffect(() => {
     if (!handoff) return;
+    if (handoff.importPacked) {
+      // a loaded map, packed by the arena page; unpacked and sanitized
+      // again here like anything else that arrives
+      const packed = handoff.importPacked;
+      if (onClearHandoff) onClearHandoff();
+      (async () => {
+        try {
+          const got = await arenaOpenLevel(packed);
+          if (got.kind !== 'wad') throw new Error('not a loaded map');
+          const { raw, label } = wadBytesRaw(got.bytes);
+          const imp = wadSanitizeMap(raw);
+          adoptBase({ ...imp, label }, 'Arena map loaded — ');
+        } catch (e) { setHint('Could not open the arena\'s map: ' + e.message); }
+      })();
+      return;
+    }
+    setBaseMap(null);
     setRooms(handoff.rooms || []);
     setConnections(handoff.connections || []);
     // things need an id to be selected, rotated or deleted
@@ -8713,6 +8776,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
   }, [handoff]);
   const [hint, setHint] = useState('PLACE rooms, then CONNECT them, then drop THINGS, then BUILD.');
   const [previewMap, setPreviewMap] = useState(null);
+  const previewPaths = useMemo(() => previewMap ? mapPaths(previewMap) : null, [previewMap]);
   const [budget, setBudget] = useState(null);   // measured engine budget of the built map
   const [needP1Confirm, setNeedP1Confirm] = useState(false);
   const [needExitConfirm, setNeedExitConfirm] = useState(false);
@@ -8761,11 +8825,108 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
       target.cx = Math.round((view.x + Math.cos(ang) * dist) / 32) * 32;
       target.cy = Math.round((view.y + Math.sin(ang) * dist) / 32) * 32;
     }
+    if (basePaths && onBaseMap(target)) {
+      // dropped on the loaded map: put it beside the map instead, in view
+      // (to the east, clear of anything already placed there), and show both
+      const b = basePaths.box, half = Math.max(target.w || 0, target.h || 0, (target.r || 0) * 2) / 2;
+      target.cx = Math.round((b.x1 + 384 + half) / 32) * 32;
+      target.cy = Math.round(Math.max(b.y0, Math.min(b.y1, view.y)) / 32) * 32;
+      for (let k = 0; k < 40 && rooms.some(o => bboxesOverlap(shapeShifterRoomBBox(target), shapeShifterRoomBBox(o))); k++) {
+        target.cy = Math.round((target.cy + (k % 2 ? 1 : -1) * (k + 1) * (half + 64)) / 32) * 32;
+      }
+      const c = canvasRef.current, rect = c ? c.getBoundingClientRect() : { width: 360, height: 480 };
+      const ux0 = Math.min(b.x0, target.cx - half), ux1 = Math.max(b.x1, target.cx + half);
+      const uy0 = Math.min(b.y0, target.cy - half), uy1 = Math.max(b.y1, target.cy + half);
+      setView({ x: Math.round((ux0 + ux1) / 2), y: Math.round((uy0 + uy1) / 2),
+        zoom: Math.max(0.01, Math.min(view.zoom, rect.width / (ux1 - ux0 + 256), rect.height / (uy1 - uy0 + 256))) });
+    }
     const r = { ...target, id: nextId('ssr'), label: preset.label, feature: preset.feature,
       customSpec: preset.customSpec || null };
     setRooms(rs => [...rs, r]);
     setSelectedId(r.id);
     setHint(preset.label + ' placed — drag rooms over each other to fuse them.');
+  };
+
+  // ---- LOAD WAD (V0.63) ------------------------------------------------
+  // The map's own things go into the THINGS list (marked, so unloading the
+  // map takes them with it); everything else stays as it was in the file.
+  const adoptBase = (imp, lead) => {
+    const map = imp.map;
+    const exits = map.linedefs.some(l => WAD_EXIT_SPECIALS.has(l.special));
+    setBaseMap({ map: { ...map, things: [] }, label: imp.label, report: imp.report, exits });
+    setThingsList(map.things.map(t => ({ ...t, id: nextId('th'), fromBase: true })));
+    setRooms([]); setConnections([]);
+    setPreviewMap(null); setBudget(null); setSelectedId(null); setSelectedThingId(null); setPendingConnect(null);
+    setNeedP1Confirm(false); setNeedExitConfirm(false);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const q of map.vertices) { x0 = Math.min(x0, q.x); x1 = Math.max(x1, q.x); y0 = Math.min(y0, q.y); y1 = Math.max(y1, q.y); }
+    const c = canvasRef.current, rect = c ? c.getBoundingClientRect() : { width: 360, height: 480 };
+    const zoom = Math.max(0.01, Math.min(1, Math.min(rect.width / (x1 - x0 + 256), rect.height / (y1 - y0 + 256))));
+    setView({ x: Math.round((x0 + x1) / 2), y: Math.round((y0 + y1) / 2), zoom });
+    const notes = wadReportNotes(imp.report).filter(n => n !== 'no exit' || !exits);
+    setHint((lead || 'Loaded ') + imp.label + ': ' + map.linedefs.length + ' lines, ' + map.things.length +
+      ' things. Edit its THINGS, place rooms beside it and join them with a TELEPORTER, then BUILD.' +
+      (notes.length ? ' Changed: ' + notes.join('; ') + '.' : ''));
+  };
+  const pickWadMap = (name) => {
+    const p = wadPick;
+    setWadPick(null);
+    if (!p) return;
+    try { adoptBase(wadImportMap(p.buf, name)); }
+    catch (e) { setHint('Could not load ' + name + ': ' + e.message); }
+  };
+  const onWadFile = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    if (f.size > 64 * 1024 * 1024) { setHint('That file is too large to be a map (over 64 MB).'); return; }
+    setBusy('Reading ' + f.name.slice(0, 40) + '…');
+    await new Promise(res => requestAnimationFrame(res));
+    await new Promise(res => requestAnimationFrame(res));
+    try {
+      const buf = await f.arrayBuffer();
+      const dir = wadDirectory(buf);
+      if (!dir.maps.length) throw new Error('there is no map in this WAD');
+      if (dir.maps.length === 1) {
+        if (!dir.maps[0].ok) throw new Error(dir.maps[0].name + ': ' + dir.maps[0].why);
+        adoptBase(wadImportMap(buf, dir.maps[0].name));
+      } else setWadPick({ buf, dir, name: f.name });
+    } catch (err) {
+      setHint('Could not load ' + f.name.slice(0, 40) + ': ' + err.message);
+    } finally { setBusy(null); }
+  };
+  const unloadBase = () => {
+    setBaseMap(null);
+    setThingsList(ts => ts.filter(t => !t.fromBase));
+    setConnections(cs => cs.filter(c => c.toId !== BASE_LINK));
+    setPendingConnect(null);
+    setHint('Loaded map removed (with its things).');
+  };
+  // Is this room standing on the loaded map? Checked at its corners, its
+  // edge midpoints and its centre: cheap, and BUILD checks every line.
+  const onBaseMap = (r) => {
+    if (!baseProbe) return false;
+    const pts = shapeShifterRoomPolygon(r);
+    const probe = [{ x: r.cx, y: r.cy }, ...pts, ...pts.map((p, i) => {
+      const q = pts[(i + 1) % pts.length]; return { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }; })];
+    return probe.some(p => baseProbe.sectorAt(p.x, p.y));
+  };
+  const NO_PAD_HINT = 'No clear floor for a pad near there — tap open floor on the map, away from walls and things.';
+  const linkToBase = (roomId, x, y) => {
+    if (connections.some(c => c.toId === BASE_LINK && c.fromId === roomId)) {
+      setHint('That room is already linked to the map.'); return;
+    }
+    const spot = basePadSpot(x, y);
+    if (!spot) { setHint(NO_PAD_HINT); return; }
+    const conn = { id: nextId('ssc'), fromId: roomId, toId: BASE_LINK, kind: 'teleporter',
+      bx: spot.x, by: spot.y, valid: true };
+    setConnections(cs => [...cs, conn]);
+    setHint('Teleporter linked to the map — a pad goes in the room and one on the map. Keep linking or BUILD.');
+  };
+  // Where a pad would go for a tap at (x, y): open floor near it, or null.
+  const basePadSpot = (x, y) => {
+    const s = baseProbe && wadFindSpot(baseProbe, x, y, 48, WAD_PAD_REACH, null, thingsList);
+    return s ? { x: Math.round(s.x), y: Math.round(s.y) } : null;
   };
 
   const deleteSelected = () => {
@@ -8793,7 +8954,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     if (connKind === 'window') {
       // A window is judged with everything else in place: it has to find a
       // stretch of wall the doors are not using.
-      const probe = generateShapeShifterMap(specs, [...connections, { fromId, toId, kind: 'window' }], null,
+      const probe = generateShapeShifterMap(specs, [...connections.filter(c => c.toId !== BASE_LINK), { fromId, toId, kind: 'window' }], null,
         { relief: relief === 'flat' ? undefined : relief });
       const ia = rooms.findIndex(r => r.id === fromId), ib = rooms.findIndex(r => r.id === toId);
       const ok = !!(probe.heightPlan && probe.heightPlan.windowLinks.some(w =>
@@ -8833,7 +8994,21 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
   // Hand the level to the arena page. It travels as a sanitized description
   // (rooms, connections, things, mood, seed) in localStorage — same origin,
   // nothing uploaded — and the arena builds it with the same seed.
-  const sendToArena = () => {
+  const sendToArena = async () => {
+    if (baseMap) {
+      // A loaded map goes as a map (the rooms built onto it), not as rooms.
+      setBusy('Packing the level…');
+      await new Promise(res => requestAnimationFrame(res));
+      await new Promise(res => requestAnimationFrame(res));
+      try {
+        const { map } = assembleLevel();
+        const packed = await arenaPackBytes(wadMapBytes(map, baseMap.label));
+        if (packed.length > ARENA_WAD_MAX_CHARS) throw new Error('it is too large for the arena (' + Math.round(packed.length / 1000) + 'k packed, limit ' + ARENA_WAD_MAX_CHARS / 1000 + 'k)');
+        localStorage.setItem('jerkwadArenaLevel', JSON.stringify({ v: 2, wad: packed, label: baseMap.label }));
+      } catch (e) { setBusy(null); setHint('Could not hand the level to the arena: ' + e.message); return; }
+      window.location.href = 'arena/?custom=1';
+      return;
+    }
     if (rooms.length < 1) { setHint('Place at least one room first.'); return; }
     try {
       const spec = arenaSanitizeLevel({ rooms, connections, things: thingsList, mood, relief, seed: arenaSeedRef.current });
@@ -8842,8 +9017,34 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     window.location.href = 'arena/?custom=1';
   };
 
+  // Rooms -> generator -> (loaded map + stitch). Shared by BUILD and ARENA.
+  const assembleLevel = () => {
+    const specs = rooms.map(r => ({
+      type: r.type, cx: r.cx, cy: r.cy, w: r.w, h: r.h, r: r.r, feature: r.feature, id: r.id,
+      customSpec: r.customSpec || null, elev: r.elev,
+    }));
+    const thingSpecs = thingsList.map(t => ({
+      type: t.type, x: t.x, y: t.y, angle: t.angle | 0, flags: t.flags == null ? 7 : t.flags,
+    }));
+    const rl = relief === 'flat' ? undefined : relief;
+    // An EtherWad level arrives with the seed it was built and stocked
+    // with; keep building with it, so the floors its things stand on are
+    // the floors they were placed on.
+    const sd = arena ? arenaSeedRef.current : levelSeedRef.current;
+    const genOpts = sd ? { mood, relief: rl, seed: sd } : { mood, relief: rl };
+    const roomConns = connections.filter(c => c.toId !== BASE_LINK);
+    const gen = rooms.length ? generateShapeShifterMap(specs, roomConns, thingSpecs, genOpts) : null;
+    if (!baseMap) return { map: gen, gen, notes: [] };
+    const links = connections.filter(c => c.toId === BASE_LINK)
+      .map(c => ({ room: rooms.findIndex(r => r.id === c.fromId), x: c.bx, y: c.by }))
+      .filter(l => l.room >= 0);
+    const st = wadStitchLevel({ base: baseMap.map, gen, rooms: specs.map((s, i) => ({ ...s, label: rooms[i].label })),
+      links, things: thingSpecs });
+    return { map: st.map, gen, notes: st.notes };
+  };
+
   const build = async () => {
-    if (rooms.length < 1) { setHint('Place at least one room first.'); return; }
+    if (rooms.length < 1 && !baseMap) { setHint('Place at least one room first.'); return; }
     // Warn ONCE per missing-essentials category before the real build.
     // Both confirms are cleared together at the bottom, so the user
     // never gets two warnings then a build that re-warns about the
@@ -8854,7 +9055,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
       setHint('⚠ No Player 1 start placed. Add one in THINGS, or tap BUILD again to auto-place it at the first room.');
       return;
     }
-    const hasExit = thingsList.some(t => t.type === EXIT_PILLAR_TYPE);
+    const hasExit = thingsList.some(t => t.type === EXIT_PILLAR_TYPE) || !!(baseMap && baseMap.exits);
     if (!hasExit && !needExitConfirm) {
       setNeedExitConfirm(true);
       setHint('⚠ No Exit Pillar placed. Add one in THINGS (player category) for a working exit, or tap BUILD again to ship without one.');
@@ -8870,26 +9071,16 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     await new Promise(r => requestAnimationFrame(r));
     await new Promise(r => requestAnimationFrame(r));
     try {
-      const specs = rooms.map(r => ({
-        type: r.type, cx: r.cx, cy: r.cy, w: r.w, h: r.h, r: r.r, feature: r.feature, id: r.id,
-        customSpec: r.customSpec || null, elev: r.elev,
-      }));
-      const thingSpecs = thingsList.map(t => ({
-        type: t.type, x: t.x, y: t.y, angle: t.angle | 0, flags: t.flags == null ? 7 : t.flags,
-      }));
-      const rl = relief === 'flat' ? undefined : relief;
-      // An EtherWad level arrives with the seed it was built and stocked
-      // with; keep building with it, so the floors its things stand on are
-      // the floors they were placed on.
-      const sd = arena ? arenaSeedRef.current : levelSeedRef.current;
-      const map = generateShapeShifterMap(specs, connections, thingSpecs,
-        sd ? { mood, relief: rl, seed: sd } : { mood, relief: rl });
-      const ht = heightText(map.heightPlan);
-      const htNote = ht && ht !== 'flat' ? ' Heights: ' + ht + '.' : '';
+      const { map, gen, notes } = assembleLevel();
+      const ht = gen ? heightText(gen.heightPlan) : '';
+      const htNote = (ht && ht !== 'flat' ? ' Heights: ' + ht + '.' : '') +
+        (notes.length ? ' Note: ' + notes.join('; ') + '.' : '');
       // Doom-character walk check: sample several points across each room,
       // ray-cast in 8 directions, and count any line whose flag/sidedef
       // combination would render as a "see-through but impassable" wall.
-      const issues = simulatePlayerWalk(map, rooms);
+      // (A loaded map has those on purpose — railings, windows — so it is
+      // not judged by this.)
+      const issues = baseMap ? { brokenLines: 0 } : simulatePlayerWalk(map, rooms);
       // Measure the real lumps against the engine's hard limits. A level can
       // build "clean" and still be one Doom cannot load.
       const b = measureMapBudget(map);
@@ -8950,21 +9141,18 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     setThingsList(ts => ts.map(t => t.id === selectedThingId ? { ...t, angle: ((t.angle | 0) + 45) % 360 } : t));
   };
 
+  // What BUILD made is what is exported. Until V0.63 the export put the
+  // editor's own thing list back in its place, which dropped what BUILD had
+  // added: the player 1 start it promised to place, the stock it gives a
+  // level with no things, and every teleporter's landing (so pads went
+  // nowhere). Exit Pillar markers never reach a WAD — vanilla stops with
+  // "P_SpawnMapThing: Unknown type" — and nor does anything else unknown.
+  const exportMap = (m) => ({ ...m, things: m.things.filter(t => t.type !== EXIT_PILLAR_TYPE && WAD_THING_TYPES.has(t.type | 0)) });
+
   const playWad = async () => {
     if (!previewMap) return;
     try {
-      // Substitute the edited thing list (with stable IDs) into the map.
-      // Exit Pillar MARKERS (type 32000) must never reach a real engine —
-      // vanilla/chocolate error out with "P_SpawnMapThing: Unknown type".
-      // The generated exit-post geometry is already baked into previewMap.
-      const finalThings = thingsList
-        .filter(t => t.type !== EXIT_PILLAR_TYPE)
-        .map((t, i) => ({
-          id: 't' + i, x: t.x | 0, y: t.y | 0,
-          angle: t.angle | 0, type: t.type, flags: t.flags == null ? 7 : t.flags,
-        }));
-      const finalMap = { ...previewMap, things: finalThings };
-      const buf = buildWad({ MAP01: finalMap });
+      const buf = buildWad({ MAP01: exportMap(previewMap) });
       const file = new File([buf], 'shapeshifter.wad', { type: 'application/octet-stream' });
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         try { await navigator.share({ files: [file], title: 'shapeshifter.wad' }); return; }
@@ -8991,14 +9179,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     try { win = window.open('play/?wait=1', '_blank'); } catch (e) {}
     (async () => {
       try {
-        const finalThings = thingsList
-          .filter(t => t.type !== EXIT_PILLAR_TYPE)
-          .map((t, i) => ({
-            id: 't' + i, x: t.x | 0, y: t.y | 0,
-            angle: t.angle | 0, type: t.type, flags: t.flags == null ? 7 : t.flags,
-          }));
-        const finalMap = { ...previewMap, things: finalThings };
-        const buf = buildWad({ MAP01: finalMap });
+        const buf = buildWad({ MAP01: exportMap(previewMap) });
         await new Promise((resolve, reject) => {
           const req = indexedDB.open('jerkwad', 1);
           req.onupgradeneeded = () => { req.result.createObjectStore('wads'); };
@@ -9047,11 +9228,19 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     const hs = worldToScreen(h.x, h.y);
     return dist2(sx, sy, hs.x, hs.y) < 26 * 26;
   }
+  // Both ends of a link in world units: room centres, or for a link to the
+  // loaded map, the spot on the map.
+  function connEnds(c) {
+    const a = roomById(c.fromId);
+    const b = c.toId === BASE_LINK ? (c.bx != null ? { cx: c.bx, cy: c.by } : null) : roomById(c.toId);
+    return a && b ? [a, b] : null;
+  }
   function hitConnection(sx, sy) {
     const w = screenToWorld(sx, sy);
     const TOL = 16 / view.zoom;
     for (const c of connections) {
-      const a = roomById(c.fromId), b = roomById(c.toId); if (!a || !b) continue;
+      const ends = connEnds(c); if (!ends) continue;
+      const [a, b] = ends;
       const dx = b.cx - a.cx, dy = b.cy - a.cy;
       const len2 = dx * dx + dy * dy;
       if (len2 < 1) continue;
@@ -9094,17 +9283,28 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     if (mode === 'connect') {
       const hit = hitRoom(sx, sy);
       if (hit) {
-        if (pendingConnect && pendingConnect !== hit.id) {
+        if (pendingConnect && typeof pendingConnect === 'object') {
+          // a spot on the loaded map was tapped first
+          linkToBase(hit.id, pendingConnect.x, pendingConnect.y);
+          setPendingConnect(null);
+        } else if (pendingConnect && pendingConnect !== hit.id) {
           tryConnectRooms(pendingConnect, hit.id);
           setPendingConnect(null);
         } else {
           setPendingConnect(hit.id);
-          setHint('Now tap a second room to draw the corridor.');
+          setHint(baseMap && connKind === 'teleporter' ? 'Now tap a second room, or a spot on the loaded map.'
+            : 'Now tap a second room to draw the corridor.');
         }
         gestureRef.current = { kind: 'tap' };
       } else {
         const co = hitConnection(sx, sy);
+        const w = screenToWorld(sx, sy);
         if (co) { deleteConnection(co.id); gestureRef.current = { kind: 'tap' }; }
+        else if (baseProbe && baseProbe.sectorAt(w.x, w.y)) {
+          // A tap on the loaded map. A drag from here still pans: the link
+          // is made when the finger lifts without having moved.
+          gestureRef.current = { kind: 'pan', startView: { x: view.x, y: view.y }, baseTap: { x: Math.round(w.x), y: Math.round(w.y) } };
+        }
         else gestureRef.current = { kind: 'pan', startView: { x: view.x, y: view.y } };
       }
       return;
@@ -9189,7 +9389,24 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     }
   };
   const onPointerUp = (e) => {
+    const rec = pointersRef.current.get(e.pointerId);
+    const g = gestureRef.current;
     pointersRef.current.delete(e.pointerId);
+    if (g && g.baseTap && rec && e.type === 'pointerup' && pointersRef.current.size === 0 &&
+        Math.hypot(rec.sx - rec.startX, rec.sy - rec.startY) < 10) {
+      const spot = g.baseTap;
+      if (connKind !== 'teleporter') {
+        setHint('Only a TELEPORTER joins a room to the loaded map — pick TELEPORTER, then tap a room and a spot on the map.');
+      } else if (typeof pendingConnect === 'string') {
+        linkToBase(pendingConnect, spot.x, spot.y);
+        setPendingConnect(null);
+      } else {
+        // say now, not after the room is tapped, if there is no floor for a pad
+        const pad = basePadSpot(spot.x, spot.y);
+        if (pad) { setPendingConnect(pad); setHint('Spot picked on the map — now tap the room to link it to.'); }
+        else setHint(NO_PAD_HINT);
+      }
+    }
     if (pointersRef.current.size === 0) gestureRef.current = null;
   };
 
@@ -9214,45 +9431,22 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
       }
       ctx.stroke();
     }
+    // A map held as world-unit paths (mapPaths), drawn through one transform.
+    const drawPaths = (P, fillAlpha, oneCol, twoCol, twoAlpha) => {
+      ctx.save();
+      ctx.setTransform(dpr * view.zoom, 0, 0, -dpr * view.zoom,
+        dpr * (rect.width / 2 - view.x * view.zoom), dpr * (rect.height / 2 + view.y * view.zoom));
+      ctx.globalAlpha = fillAlpha;
+      for (const [col, p] of P.fills) { ctx.fillStyle = col; ctx.fill(p, 'evenodd'); }
+      const px = 1 / view.zoom;
+      ctx.globalAlpha = twoAlpha; ctx.lineWidth = px; ctx.strokeStyle = twoCol; ctx.stroke(P.two);
+      ctx.globalAlpha = 1; ctx.strokeStyle = oneCol; ctx.stroke(P.one);
+      ctx.lineWidth = 2 * px; ctx.strokeStyle = '#ff5c5c'; ctx.stroke(P.doors);
+      ctx.restore();
+    };
     if (previewMap) {
-      // Render generated map: filled sectors + walls.
-      const vmap = new Map(previewMap.vertices.map(v => [v.id, v]));
-      const sdmap = new Map(previewMap.sidedefs.map(s => [s.id, s]));
-      const secMap = new Map(previewMap.sectors.map(s => [s.id, s]));
-      const loops = buildSectorLoops(previewMap);
-      for (const [sId, ls] of loops) {
-        const sec = secMap.get(sId); if (!sec) continue;
-        const tex = sec.floorTex || 'FLOOR0_1';
-        const rgb = FLAT_COLORS[tex] || [60, 70, 90];
-        ctx.fillStyle = 'rgb(' + rgb.join(',') + ')';
-        ctx.beginPath();
-        for (const loop of ls) {
-          loop.forEach((vid, i) => {
-            const v = vmap.get(vid); if (!v) return;
-            const s = worldToScreen(v.x, v.y);
-            if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
-          });
-          ctx.closePath();
-        }
-        ctx.fill('evenodd');
-      }
-      // Walls
-      ctx.lineWidth = 1; ctx.strokeStyle = COLORS.amber; ctx.beginPath();
-      for (const l of previewMap.linedefs) {
-        const v1 = vmap.get(l.v1), v2 = vmap.get(l.v2); if (!v1 || !v2) continue;
-        const a = worldToScreen(v1.x, v1.y), b = worldToScreen(v2.x, v2.y);
-        ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-      }
-      ctx.stroke();
-      // Doors highlighted
-      ctx.lineWidth = 2; ctx.strokeStyle = '#ff5c5c'; ctx.beginPath();
-      for (const l of previewMap.linedefs) {
-        if (l.special !== 1) continue;
-        const v1 = vmap.get(l.v1), v2 = vmap.get(l.v2); if (!v1 || !v2) continue;
-        const a = worldToScreen(v1.x, v1.y), b = worldToScreen(v2.x, v2.y);
-        ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-      }
-      ctx.stroke();
+      // Render the built map: filled sectors, walls amber, doors red.
+      if (previewPaths) drawPaths(previewPaths, 1, COLORS.amber, COLORS.amber, 1);
       // Things from the built map (includes any auto-inserted P1 start)
       for (const t of previewMap.things) {
         const info = SHAPESHIFTER_THING_LOOKUP.get(t.type);
@@ -9268,6 +9462,14 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
         ctx.strokeStyle = '#000'; ctx.lineWidth = 2; ctx.stroke();
       }
       return;
+    }
+    // The loaded map, under everything that is edited on top of it.
+    if (basePaths) drawPaths(basePaths, 0.42, '#9fb0c8', '#5d7290', 0.55);
+    if (pendingConnect && typeof pendingConnect === 'object') {
+      const p = worldToScreen(pendingConnect.x, pendingConnect.y);
+      ctx.fillStyle = '#9966ff'; ctx.font = '18px ui-monospace, monospace';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('◉', p.x, p.y);
     }
     // Fusion preview — for any overlapping rooms, run the same grid-emit
     // logic the build pass uses, and paint the resulting walls so the user
@@ -9305,7 +9507,8 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
     // Teleporters draw as a violet dotted link with ◉ endpoints; corridors as
     // a solid amber line. Invalid links are red dashed.
     for (const c of connections) {
-      const a = roomById(c.fromId), b = roomById(c.toId); if (!a || !b) continue;
+      const ends = connEnds(c); if (!ends) continue;
+      const [a, b] = ends;
       const pa = worldToScreen(a.cx, a.cy), pb = worldToScreen(b.cx, b.cy);
       const isTele = c.kind === 'teleporter', isWin = c.kind === 'window';
       ctx.lineWidth = isWin ? 2 : 4;
@@ -9339,13 +9542,14 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
       ctx.closePath();
       const selected = r.id === selectedId;
       const pending = r.id === pendingConnect;
-      ctx.fillStyle = pending ? COLORS.accent + '33'
+      const onMap = baseProbe ? onBaseMap(r) : false;
+      ctx.fillStyle = onMap ? COLORS.danger + '33' : pending ? COLORS.accent + '33'
                    : selected ? COLORS.amber + '33'
                    : fused ? COLORS.cyan + '11'
                    : COLORS.cyan + '22';
       ctx.fill();
-      if (!fused || selected || pending) {
-        ctx.strokeStyle = pending ? COLORS.accent : selected ? COLORS.amber : COLORS.cyan;
+      if (!fused || selected || pending || onMap) {
+        ctx.strokeStyle = onMap ? COLORS.danger : pending ? COLORS.accent : selected ? COLORS.amber : COLORS.cyan;
         ctx.lineWidth = (pending || selected) ? 3 : 2;
         ctx.setLineDash(fused && !selected && !pending ? [3, 3] : []);
         ctx.stroke();
@@ -9374,7 +9578,11 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
         ctx.fillText('floor ' + (r.elev > 0 ? '+' : '') + r.elev, c2.x, c2.y - 14);
         ctx.fillStyle = COLORS.text;
       }
-      if (fate && fate.keep === 'lost') {
+      if (onMap) {
+        ctx.fillStyle = COLORS.danger;
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText('on the loaded map: drag it clear', c2.x, c2.y + 14);
+      } else if (fate && fate.keep === 'lost') {
         ctx.fillStyle = COLORS.danger;
         ctx.font = '10px ui-monospace, monospace';
         ctx.fillText('overlap too deep: built plain', c2.x, c2.y + 14);
@@ -9412,7 +9620,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
       ctx.lineTo(p.x + Math.cos(a) * (radius + 6), p.y - Math.sin(a) * (radius + 6));
       ctx.strokeStyle = '#000'; ctx.lineWidth = 2; ctx.stroke();
     }
-  }, [rooms, connections, selectedId, pendingConnect, view, previewMap, thingsList, selectedThingId, mode, screenToWorld, worldToScreen, roomById]);
+  }, [rooms, connections, selectedId, pendingConnect, view, previewMap, previewPaths, basePaths, baseProbe, thingsList, selectedThingId, mode, screenToWorld, worldToScreen, roomById]);
 
   return (
     <div className="w-full h-screen flex flex-col overflow-hidden select-none"
@@ -9427,6 +9635,43 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
             textAlign: 'center', minWidth: 220 }}>
             <div style={{ fontSize: 22, marginBottom: 10 }}>{busy}</div>
             <div style={{ fontSize: 12, opacity: 0.7 }}>The app may be unresponsive for a moment — please wait.</div>
+          </div>
+        </div>
+      ) : null}
+      <input ref={wadInputRef} type="file" accept=".wad,.WAD,application/octet-stream"
+        onChange={onWadFile} style={{ display: 'none' }} data-testid="wad-input"/>
+      {wadPick ? (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 9000, background: 'rgba(0,0,0,0.6)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+          <div style={{ background: COLORS.bgPanel, border: '1px solid #c9a0ff', borderRadius: 6,
+            padding: 14, maxWidth: 420, width: '100%', maxHeight: '80vh', overflowY: 'auto', fontFamily: monoStack }}>
+            <div style={{ color: '#c9a0ff', fontSize: 13, fontWeight: 700, marginBottom: 4 }}>
+              {wadPick.name.slice(0, 40)}
+            </div>
+            <div style={{ color: COLORS.textDim, fontSize: 11, marginBottom: 10 }}>
+              {wadPick.dir.maps.length} maps — pick one to load.
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {wadPick.dir.maps.map(m => (
+                <button key={m.index} disabled={!m.ok} onClick={() => pickWadMap(m.name)}
+                  title={m.ok ? m.counts.linedefs + ' lines, ' + m.counts.things + ' things' : m.why}
+                  style={{ padding: '6px 10px', fontSize: 11, fontFamily: monoStack, fontWeight: 700,
+                           color: m.ok ? '#c9a0ff' : COLORS.textDim, background: COLORS.bg,
+                           border: '1px solid ' + (m.ok ? '#c9a0ff' : COLORS.border), borderRadius: 4 }}>
+                  {m.name}{m.ok ? '' : ' ✖'}
+                </button>
+              ))}
+            </div>
+            {wadPick.dir.maps.some(m => !m.ok) ? (
+              <div style={{ color: COLORS.textDim, fontSize: 10, marginTop: 8 }}>
+                ✖ {wadPick.dir.maps.find(m => !m.ok).why}
+              </div>
+            ) : null}
+            <button onClick={() => setWadPick(null)}
+              style={{ marginTop: 12, padding: '6px 12px', fontSize: 11, fontFamily: monoStack,
+                       color: COLORS.text, background: COLORS.bg, border: '1px solid ' + COLORS.border, borderRadius: 4 }}>
+              CANCEL
+            </button>
           </div>
         </div>
       ) : null}
@@ -9448,20 +9693,20 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
           paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div className="text-xs font-bold tracking-widest"
           style={{ color: COLORS.amber, letterSpacing: '0.06em', lineHeight: 1.15 }}>
-          SHAPESHIFTER <span style={{ display: 'block', fontSize: 9, color: COLORS.textDim }}>V0.62</span>
+          SHAPESHIFTER <span style={{ display: 'block', fontSize: 9, color: COLORS.textDim }}>V0.63</span>
         </div>
         <div className="flex gap-1.5" style={{ flexWrap: 'wrap', justifyContent: 'flex-end', marginLeft: 'auto', alignItems: 'stretch' }}>
-          {arena && !previewMap && (
-            <button onClick={sendToArena} disabled={rooms.length < 1}
+          {(arena || baseMap) && !previewMap && (
+            <button onClick={sendToArena} disabled={rooms.length < 1 && !baseMap}
               title="Take this level to the arena page to host it"
               style={{ padding: '6px 10px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
-                       background: rooms.length >= 1 ? '#7fff7f' : COLORS.bgPanel,
-                       color: rooms.length >= 1 ? COLORS.bg : COLORS.textDim,
+                       background: rooms.length >= 1 || baseMap ? '#7fff7f' : COLORS.bgPanel,
+                       color: rooms.length >= 1 || baseMap ? COLORS.bg : COLORS.textDim,
                        border: '1px solid #7fff7f', borderRadius: 4 }}>
               ARENA
             </button>
           )}
-          {onOpenEther && !arena && !previewMap && (
+          {onOpenEther && !arena && !previewMap && !baseMap && (
             <button onClick={onOpenEther}
               style={{ padding: '6px 9px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
                        background: COLORS.bgPanel, color: '#9966ff',
@@ -9490,10 +9735,10 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
             </button>
           )}
           {!previewMap && (
-            <button onClick={build} disabled={rooms.length < 1}
+            <button onClick={build} disabled={rooms.length < 1 && !baseMap}
               style={{ padding: '6px 9px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
-                       background: rooms.length >= 1 ? COLORS.amber : COLORS.bgPanel,
-                       color: rooms.length >= 1 ? COLORS.bg : COLORS.textDim,
+                       background: rooms.length >= 1 || baseMap ? COLORS.amber : COLORS.bgPanel,
+                       color: rooms.length >= 1 || baseMap ? COLORS.bg : COLORS.textDim,
                        border: '1px solid ' + COLORS.amber, borderRadius: 4 }}>
               BUILD
             </button>
@@ -9519,11 +9764,11 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
                        background: COLORS.bgPanel, color: COLORS.cyan,
                        border: '1px solid ' + COLORS.cyan, borderRadius: 4 }}>BACK</button>
             {arena ? (
-            <button onClick={sendToArena} disabled={rooms.length < 1}
+            <button onClick={sendToArena} disabled={rooms.length < 1 && !baseMap}
               title="Take this level to the arena page to host it"
               style={{ padding: '6px 10px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
-                       background: rooms.length >= 1 ? '#7fff7f' : COLORS.bgPanel,
-                       color: rooms.length >= 1 ? COLORS.bg : COLORS.textDim,
+                       background: rooms.length >= 1 || baseMap ? '#7fff7f' : COLORS.bgPanel,
+                       color: rooms.length >= 1 || baseMap ? COLORS.bg : COLORS.textDim,
                        border: '1px solid #7fff7f', borderRadius: 4 }}>
               ARENA
             </button>
@@ -9599,6 +9844,21 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
       {!previewMap && mode === 'place' && (
         <div style={{ background: COLORS.bgPanel, borderBottom: '1px solid ' + COLORS.border,
                       overflowX: 'auto', whiteSpace: 'nowrap', padding: '6px 8px' }}>
+          <button onClick={() => wadInputRef.current && wadInputRef.current.click()}
+            title="Load a map from a .wad file and build around it"
+            style={{ display: 'inline-block', padding: '6px 10px', marginRight: 6,
+                     fontSize: 11, fontFamily: monoStack, color: '#c9a0ff', fontWeight: 700,
+                     border: '1px solid #c9a0ff', borderRadius: 4, background: COLORS.bg }}>
+            ⇪ LOAD WAD
+          </button>
+          {baseMap ? (
+            <button onClick={unloadBase} title="Remove the loaded map and its things"
+              style={{ display: 'inline-block', padding: '6px 10px', marginRight: 6,
+                       fontSize: 11, fontFamily: monoStack, color: '#c9a0ff',
+                       border: '1px solid #c9a0ff', borderRadius: 4, background: COLORS.bg }}>
+              ✕ {baseMap.label}
+            </button>
+          ) : null}
           <button onClick={() => setDesignerPreset({ id: 'cstm_' + Date.now().toString(36),
               label: 'My Room', type: 'square', w: 768, h: 768, feature: 'custom',
               customSpec: { palette: {}, floorH: 0, ceilH: 192, light: 176, pillars: [], terrains: [] } })}
@@ -11575,7 +11835,670 @@ async function arenaPackLevel(raw) {
   return packed.length <= ARENA_LEVEL_MAX_CHARS ? packed : null;
 }
 async function arenaUnpackLevel(packed) {
-  if (typeof packed !== 'string' || packed.length > ARENA_LEVEL_MAX_CHARS || !/^[A-Za-z0-9_\-]+$/.test(packed)) throw new Error('not a packed level');
+  const all = await arenaInflate(packed, ARENA_LEVEL_MAX_CHARS, 2000000);
+  return arenaSanitizeLevel(JSON.parse(new TextDecoder().decode(all)));
+}
+
+// ============================================================================
+// WAD IMPORT (V0.63) — somebody else's map, made safe for this engine
+// ============================================================================
+// A .wad file is untrusted input twice over: it comes from a stranger, and
+// in a netgame it arrives from the relay. And the player is Chocolate Doom,
+// which stops dead on things a modern port shrugs off — a texture name it
+// does not know, a thing type it does not know, a sector special it does not
+// know, a line with no front side. So an imported map goes through three
+// stages and nothing skips one:
+//
+//   wadDirectory / wadReadMap   bounds-checked reading, one map at a time;
+//                               Hexen-format and UDMF maps are named and refused
+//   wadSanitizeMap              the trust boundary: every reference checked,
+//                               every name replaced by one the IWAD has, every
+//                               special the engine would die on removed
+//   buildWad                    our own nodes, blockmap and reject — the
+//                               file's are never read
+//
+// Only the map travels. A PWAD's own textures, flats, sprites, sounds and
+// music are not carried: its walls are repainted with the nearest stock ones.
+// ----------------------------------------------------------------------------
+/* IWAD-NAMES-BEGIN (scripts/gen-iwad-names.js; 963 textures, 240 flats) */
+const IWAD_TEXTURE_NAMES =
+  'AASHITTY ASHWALL2 ASHWALL3 ASHWALL4 ASHWALL6 ASHWALL7 BFALL1 BFALL2 BFALL3 BFALL4 BIGBRIK1 BIGBRIK2 ' +
+  'BIGBRIK3 BIGDOOR1 BIGDOOR2 BIGDOOR3 BIGDOOR4 BIGDOOR5 BIGDOOR6 BIGDOOR7 BLAKWAL1 BLAKWAL2 BLODRIP1 ' +
+  'BLODRIP2 BLODRIP3 BLODRIP4 BRICK1 BRICK10 BRICK11 BRICK12 BRICK2 BRICK3 BRICK4 BRICK5 BRICK6 BRICK7 ' +
+  'BRICK8 BRICK9 BRICKLIT BRNPOIS BRNSMAL1 BRNSMAL2 BRNSMALC BRNSMALL BRNSMALR BRONZE1 BRONZE2 BRONZE3 ' +
+  'BRONZE4 BROVINE2 BROWN1 BROWN144 BROWN96 BROWNGRN BROWNHUG BROWNPIP BRWINDOW BSTONE1 BSTONE2 BSTONE3 ' +
+  'CEMENT1 CEMENT2 CEMENT3 CEMENT4 CEMENT5 CEMENT6 CEMENT7 CEMENT8 CEMENT9 COMPBLUE COMPSPAN COMPSTA1 ' +
+  'COMPSTA2 COMPTALL COMPWERD CRACKLE2 CRACKLE4 CRATE1 CRATE2 CRATE3 CRATELIT CRATINY CRATWIDE DBRAIN1 ' +
+  'DBRAIN2 DBRAIN3 DBRAIN4 DOOR1 DOOR3 DOORBLU DOORBLU2 DOORRED DOORRED2 DOORSTOP DOORTRAK DOORYEL DOORYEL2 ' +
+  'EXITDOOR EXITSIGN EXITSTON FIREBLU1 FIREBLU2 FIRELAV2 FIRELAV3 FIRELAVA FIREMAG1 FIREMAG2 FIREMAG3 ' +
+  'FIREWALA FIREWALB FIREWALL GRAY1 GRAY2 GRAY4 GRAY5 GRAY7 GRAYBIG GRAYPOIS GRAYTALL GRAYVINE GSTFONT1 ' +
+  'GSTFONT2 GSTFONT3 GSTGARG GSTLION GSTONE1 GSTONE2 GSTSATYR GSTVINE1 GSTVINE2 ICKWALL1 ICKWALL2 ICKWALL3 ' +
+  'ICKWALL4 ICKWALL5 ICKWALL7 LITE3 LITE5 LITEBLU1 LITEBLU4 MARBFAC2 MARBFAC3 MARBFAC4 MARBFACE MARBGRAY ' +
+  'MARBLE1 MARBLE2 MARBLE3 MARBLOD1 METAL METAL1 METAL2 METAL3 METAL4 METAL5 METAL6 METAL7 MIDBARS1 ' +
+  'MIDBARS3 MIDBRN1 MIDBRONZ MIDGRATE MIDSPACE MODWALL1 MODWALL2 MODWALL3 MODWALL4 NUKE24 NUKEDGE1 NUKEPOIS ' +
+  'PANBLACK PANBLUE PANBOOK PANBORD1 PANBORD2 PANCASE1 PANCASE2 PANEL1 PANEL2 PANEL3 PANEL4 PANEL5 PANEL6 ' +
+  'PANEL7 PANEL8 PANEL9 PANRED PIPE1 PIPE2 PIPE4 PIPE6 PIPES PIPEWAL1 PIPEWAL2 PLAT1 REDWALL ROCK1 ROCK2 ' +
+  'ROCK3 ROCK4 ROCK5 ROCKRED1 ROCKRED2 ROCKRED3 SFALL1 SFALL2 SFALL3 SFALL4 SHAWN1 SHAWN2 SHAWN3 SILVER1 ' +
+  'SILVER2 SILVER3 SK_LEFT SK_RIGHT SKIN2 SKINCUT SKINEDGE SKINFACE SKINLOW SKINMET1 SKINMET2 SKINSCAB ' +
+  'SKINSYMB SKSNAKE1 SKSNAKE2 SKSPINE1 SKSPINE2 SKY1 SKY2 SKY3 SLADPOIS SLADSKUL SLADWALL SLOPPY1 SLOPPY2 ' +
+  'SP_DUDE1 SP_DUDE2 SP_DUDE4 SP_DUDE5 SP_DUDE7 SP_DUDE8 SP_FACE1 SP_FACE2 SP_HOT1 SP_ROCK1 SPACEW2 SPACEW3 ' +
+  'SPACEW4 SPCDOOR1 SPCDOOR2 SPCDOOR3 SPCDOOR4 STARBR2 STARG1 STARG2 STARG3 STARGR1 STARGR2 STARTAN2 ' +
+  'STARTAN3 STEP1 STEP2 STEP3 STEP4 STEP5 STEP6 STEPLAD1 STEPTOP STONE STONE2 STONE3 STONE4 STONE5 STONE6 ' +
+  'STONE7 STUCCO STUCCO1 STUCCO2 STUCCO3 SUPPORT2 SUPPORT3 SW1BLUE SW1BRCOM SW1BRIK SW1BRN1 SW1BRN2 ' +
+  'SW1BRNGN SW1BROWN SW1CMT SW1COMM SW1COMP SW1DIRT SW1EXIT SW1GARG SW1GRAY SW1GRAY1 SW1GSTON SW1HOT ' +
+  'SW1LION SW1MARB SW1MET2 SW1METAL SW1MOD1 SW1PANEL SW1PIPE SW1ROCK SW1SATYR SW1SKIN SW1SKULL SW1SLAD ' +
+  'SW1STARG SW1STON1 SW1STON2 SW1STON6 SW1STONE SW1STRTN SW1TEK SW1VINE SW1WDMET SW1WOOD SW1ZIM SW2BLUE ' +
+  'SW2BRCOM SW2BRIK SW2BRN1 SW2BRN2 SW2BRNGN SW2BROWN SW2CMT SW2COMM SW2COMP SW2DIRT SW2EXIT SW2GARG ' +
+  'SW2GRAY SW2GRAY1 SW2GSTON SW2HOT SW2LION SW2MARB SW2MET2 SW2METAL SW2MOD1 SW2PANEL SW2PIPE SW2ROCK ' +
+  'SW2SATYR SW2SKIN SW2SKULL SW2SLAD SW2STARG SW2STON1 SW2STON2 SW2STON6 SW2STONE SW2STRTN SW2TEK SW2VINE ' +
+  'SW2WDMET SW2WOOD SW2ZIM TANROCK2 TANROCK3 TANROCK4 TANROCK5 TANROCK7 TANROCK8 TEKBRON1 TEKBRON2 TEKGREN1 ' +
+  'TEKGREN2 TEKGREN3 TEKGREN4 TEKGREN5 TEKLITE TEKLITE2 TEKWALL1 TEKWALL4 TEKWALL6 WOOD1 WOOD10 WOOD12 ' +
+  'WOOD3 WOOD4 WOOD5 WOOD6 WOOD7 WOOD8 WOOD9 WOODGARG WOODMET1 WOODMET2 WOODMET3 WOODMET4 WOODVERT ZDOORB1 ' +
+  'ZDOORF1 ZELDOOR ZIMMER1 ZIMMER2 ZIMMER3 ZIMMER4 ZIMMER5 ZIMMER7 ZIMMER8 ZZWOLF1 ZZWOLF10 ZZWOLF11 ' +
+  'ZZWOLF12 ZZWOLF13 ZZWOLF2 ZZWOLF3 ZZWOLF4 ZZWOLF5 ZZWOLF6 ZZWOLF7 ZZWOLF9 ZZZFACE1 ZZZFACE2 ZZZFACE3 ' +
+  'ZZZFACE4 ZZZFACE5 ZZZFACE6 ZZZFACE7 ZZZFACE8 ZZZFACE9 AASTINKY GRAY3 GRAY6 GRAY8 GRAY9 GRAY10 GRAYTALG ' +
+  'GRAYWARN GRAYRED GRAYWIDE GRAYDANG GRAYTAN0 GRAYTAN1 GRAYTAN2 GRAYTAN3 GRAYTAN4 GRAYTAN5 GRAYTAN6 ' +
+  'GRAYTAN7 GRAYTAN8 GRAYTAN9 ICKDOOR1 ICKWALL6 BLODGR1 BLODGR2 BLODGR3 BLODGR4 BROVINE BROWNWEL CEMPOIS ' +
+  'COMPOHSO DOORHI LITE96 LITEMET LITERED MIDVINE1 MIDVINE2 SKINBORD SKINTEK1 SKINTEK2 SKULWAL3 SKULWALL ' +
+  'ASHWALL BRNBIGC BRNBIGL BRNBIGR BRNPOIS2 COMP2 COMPTILE COMPUTE1 COMPUTE2 COMPUTE3 LITE2 LITE4 LITEBLU2 ' +
+  'LITEBLU3 NUKESLAD PLANET1 SLADRIP1 SLADRIP2 SLADRIP3 STARTAN1 STONPOIS TEKWALL2 TEKWALL3 TEKWALL5 ' +
+  'ALTAQUA ASPHALT BIGMURAL BIGWALL BRNOPEN BTNTMETL BTNTSLVR CARLLF1 CARLLF2 CARLRT1 CARLRT2 CAVERN1 ' +
+  'CAVERN4 CAVERN5 CAVERN6 CAVERN7 CRBLWDH6 CRBWDH64 CRLWDL6B CRWDL128 CRAWHBP CR64HBRM CR64HBBP CR64HGBP ' +
+  'CR64SLGB CR64HBG CR128LG CR64LB CR64HBB CR64HGB CR64HGG CRBWHBP CRSMB CRWDL64A CRWDL64B CRWDL64C CRLWDT3 ' +
+  'CRWDT32 CRBWLBP CR128LB CRWDH64 CRWDH64B CRLWDS6 CR128HGB CRAWLBP CRWDS64 CRLWDH6B CRLWDL6 CRLWDL6E ' +
+  'CRLWDL6C CRLWDL6D CRTINYB CUBICLE CRLWDL12 CRLWDH6 CRBWDL12 CR64LG CRLWDVS DOC1 DOGRID DOWINDOW DOGLPANL ' +
+  'DOGRMSC DOKGRIR DOPUNK4 DRFRONT DRSIDE1 DRSIDE2 DRTOPFR DRTOPSID DORED DISASTER DOGLDIR DOKODO1B ' +
+  'DOKODO2B DOBWIRE DOBWIRE2 EGGREENI EGREDI EGSUPRT3 GRNMEN GRNOPEN LITEGRN1 LITERED1 LITERED2 LITEYEL1 ' +
+  'LITEYEL2 LITEYEL3 LONGWALL MURAL1 MURAL2 MTNT1 METAL-BD METAL-RM METAL2BD METALDR M_TEC M_RDOOR M_YDOOR ' +
+  'PILLAR PNK4EXIT REDOPEN SMGLASS1 SMSTONE6 STONEW1 STONEW5 SKIRTING STWALL TNTDOOR TYIRONLG TYIRONSM ' +
+  'TYWHEEL1 TYUNDER1 WEBL WEBR YELMETAL A-BRBRK A-BRBRK2 A-BRICK1 A-BRICK2 A-BRICK3 A-BROCK2 A-BROWN1 ' +
+  'A-BROWN2 A-BROWN3 A-BROWN4 A-BROWN5 A-DBRI1 A-DBRI2 A-CAMO1 A-CAMO2 A-CAMO3 A-CAMO4 A-CAMO5 A-CONCTE ' +
+  'A-DROCK1 A-DROCK2 A-GRATE A-MARBLE A-MOSBRI A-MOSROK A-MOSRK2 A-MOULD A-MUD A-MYWOOD A-POIS A-RAIL1 ' +
+  'A-ASKIN1 A-ASKIN2 A-ASKIN3 A-ASKIN4 A-ASKIN5 A-REDROK A-ROCK SLIME1 SLIME2 SLIME3 SLIME4 SLIME5 SLIME8 ' +
+  'A-TILE A-VINES A-VINE1 A-VINE2 A-VINE3 A-VINE4 A-WOOD1 A-YELLOW MIDSPCSM SPCDOOR0 SP_DUDE3 SP_DUDE6 ' +
+  'SP_ROCK2 WOODSKUL WFALL1 WFALL2 WFALL3 WFALL4 SKY4 EXITSGN2 REDWALL1 STARBR1 STARG4 LITESTON STONGARG ' +
+  'P-DBRAN1 MC2 MC3 MC4 MC5 MC6 MC7 MC8 MC10 MC11 MC12 MC13 MC14 MC15 MC16 MC17 MC18 MC19 P-DBRAN4 P-FRBLU1 ' +
+  'AROCK2 AROCK3 AROCK4 AROCK5 P-FRBLU2 P-SKY1 P-SKY2 P-SKY3 SW1PSKUL SW2PSKUL T-BLODG1 SW1TSKUL BLOD3 ' +
+  'T-BLODG4 T-WFALL1 SW2TSKUL FALL3 T-WFALL4 T-SKY1 T-SKY2 T-SKY3 T-SLDRP1 SLAD2 SLAD3 SLAD4 SLAD5 SLAD6 ' +
+  'SLAD7 SLAD8 SLAD9 SLAD10 SLAD11 T-SLDRP3 SW1TSTON SW2TSTON PDUMMY PRED PBLUE PGREEN PORAN PWHITE ' +
+  'DLEVSIGN AQCONC01 AQCONC02 AQCONC03 AQCONC04 AQCONC05 AQCONC06 AQCONC07 AQCONC08 AQCONC09 AQCONC10 ' +
+  'AQCONC11 AQCONC12 AQCONC13 AQCONC14 AQCONC15 AQCONC16 AQCONC17 AQCONC18 AQDOOR01 AQDOOR02 AQLITE01 ' +
+  'AQLITE02 AQLITE03 AQLITE04 AQLITE05 AQLITE06 AQLITE07 AQLITE08 AQLITE09 AQLITE10 AQLITE11 AQLITE12 ' +
+  'AQLITE13 AQLITE14 AQLITE15 AQLITE16 AQLITE17 AQLITE18 AQLITE19 AQLITE20 AQLITE21 AQLITE22 AQLITE23 ' +
+  'AQLITE24 AQLITE25 AQMETL01 AQMETL02 AQMETL03 AQMETL04 AQMETL05 AQMETL06 AQMETL07 AQMETL08 AQMETL09 ' +
+  'AQMETL10 AQMETL11 AQMETL12 AQMETL13 AQMETL14 AQMETL15 AQMETL16 AQMETL17 AQMETL18 AQMETL19 AQMETL20 ' +
+  'AQMETL21 AQMETL22 AQMETL23 AQMETL24 AQMETL25 AQMETL26 AQMETL27 AQMETL28 AQMETL29 AQMETL30 AQMETL31 ' +
+  'AQMETL32 AQMETL33 AQPANL01 AQPANL02 AQPANL03 AQPANL04 AQPANL05 AQPANL06 AQPANL07 AQPANL08 AQPANL09 ' +
+  'AQPANL10 AQPIPE01 AQPIPE02 AQPIPE03 AQPIPE04 AQPIPE05 AQPIPE06 AQPIPE07 AQPIPE08 AQPIPE09 AQPIPE10 ' +
+  'AQPIPE11 AQPIPE12 AQPIPE13 AQPIPE14 AQRUST01 AQRUST02 AQRUST03 AQRUST04 AQRUST05 AQRUST06 AQRUST07 ' +
+  'AQRUST08 AQRUST09 AQRUST10 AQSUPP01 AQSUPP02 AQSUPP03 AQSUPP04 AQSUPP05 AQSUPP06 AQSUPP07 AQSUPP08 ' +
+  'AQSUPP09 AQSUPP10 AQSUPP11 AQSUPP12 AQSUPP13 AQTRIM01 AQTRIM02 AQTRIM03 AQTRIM04 AQTRIM05 AQTRIM06 ' +
+  'AQTRIM07 AQTRIM08 AQDIRT01 AQDIRT02 AQDIRT03 AQBRIK01 AQBRIK02 AQBRIK03 AQSECT01 AQSECT02 AQSECT03 ' +
+  'AQSECT04 AQSECT05 AQSECT06 AQSECT07 AQSECT08 AQSECT09 AQSECT10 AQSECT11 AQSECT12 AQSECT13 AQSECT14 ' +
+  'AQSECT15 AQSECT16 AQCOMP01 AQTILE01 AQTILE02 AQTILE03 AMOD1 SHAWN01 SHAWN02 SHAWN03 MOD1 MOD2 MOD3 MOD4 ' +
+  'MOD5 DEXAL BASE BASE2 BASE3 CEILVINE CGRATE1 A-BRBK8 A-BRBK28 A-PBRIK8 A-PBRK18 A-PBRK28 A-BROK28 ' +
+  'A-DBRI18 A-DBRI28 A-MOSBK8 ESPITAN1 ESPITAN2 ESPITAN3 ESPIGR1 ESPIGR2 ESPIBR1 ESPIBR2 ESPIG1 ESPIG2 ' +
+  'ESPIG3 BIGDOR6A DOOR3L SKSNAKE3 SKSNAKE4 ZZWOLF2B ZZWOLF3B ZZWOLF4B ZZWOLF7B ZZWOLF8 COMPUTE4 COMPLIT1 ' +
+  'COMPLIT2 COMPLIT3 COMPVENT COMPWERA COMPWERB COMPWERC COMPWERE COMPWERF M_BDOOR METAL8 METAL9 PIPE3 ' +
+  'PIPE7 PIPE8 SLADAGN LITE1 LITEBLU5 SAW2';
+const IWAD_FLAT_NAMES =
+  'BLOOD1 BLOOD2 BLOOD3 CEIL1_2 CEIL1_3 CEIL3_1 CEIL3_2 CEIL3_4 CEIL3_5 CEIL3_6 CEIL4_3 CEIL5_1 CEIL5_2 ' +
+  'CEIL5_3 DEM1_3 DEM1_5 DEM1_6 DUMMY1 DUMMY2 DUMMY3 FLAT17 FLAT1_1 FLAT1_2 FLAT1_3 FLAT22 FLAT5_1 FLAT5_2 ' +
+  'FLAT5_6 FLAT5_7 FLAT8 FLOOR0_2 FLOOR0_7 FLOOR1_6 GRASS1 GRASS2 GRNLITE1 GRNROCK LAVA1 LAVA2 LAVA3 LAVA4 ' +
+  'MFLR8_3 MFLR8_4 RROCK01 RROCK02 RROCK03 RROCK04 RROCK05 RROCK06 RROCK07 RROCK08 RROCK09 RROCK10 RROCK11 ' +
+  'RROCK12 RROCK13 RROCK14 RROCK15 RROCK16 RROCK17 RROCK18 RROCK19 RROCK20 SFLR6_1 SFLR6_4 SFLR7_1 SFLR7_4 ' +
+  'SLIME01 SLIME02 SLIME03 SLIME04 SLIME05 SLIME06 SLIME07 SLIME08 SLIME09 SLIME10 SLIME11 SLIME12 SLIME13 ' +
+  'SLIME14 SLIME15 SLIME16 CEIL4_2 CONS1_1 CONS1_5 CONS1_7 CONS1_9 DEM1_1 DEM1_2 DEM1_4 FLAT1 FLAT10 FLAT14 ' +
+  'FLAT18 FLAT2 FLAT20 FLAT23 FLAT5 FLAT5_4 FLAT5_5 FLOOR0_1 FLOOR0_3 FLOOR0_6 FLOOR1_1 FLOOR1_7 FLOOR3_3 ' +
+  'FLOOR4_1 FLOOR4_5 FLOOR4_6 FLOOR4_8 FLOOR5_1 FLOOR5_2 FLOOR5_3 FLOOR5_4 FLOOR6_1 FLOOR6_2 FLOOR7_1 ' +
+  'FLOOR7_2 F_SKY1 MFLR8_1 NUKAGE1 NUKAGE2 NUKAGE3 STEP1 STEP2 TLITE6_1 TLITE6_4 TLITE6_5 TLITE6_6 CEIL1_1 ' +
+  'CEIL3_3 CEIL4_1 COMP01 FLAT3 FLAT4 FLAT5_3 FLAT5_8 FLAT9 FLOOR0_5 FWATER1 FWATER2 FWATER3 FWATER4 GATE1 ' +
+  'GATE2 GATE3 GATE4 CRATOP1 CRATOP2 FLAT19 MFLR8_2 SWATER1 SWATER2 SWATER3 SWATER4 AQF001 AQF002 AQF003 ' +
+  'AQF004 AQF005 AQF006 AQF007 AQF008 AQF009 AQF010 AQF011 AQF012 AQF013 AQF014 AQF015 AQF016 AQF017 AQF018 ' +
+  'AQF019 AQF020 AQF021 AQF022 AQF023 AQF024 AQF025 AQF026 AQF027 AQF028 AQF029 AQF030 AQF031 AQF032 AQF033 ' +
+  'AQF034 AQF035 AQF036 AQF037 AQF038 AQF039 AQF040 AQF041 AQF042 AQF043 AQF044 AQF045 AQF046 AQF047 AQF048 ' +
+  'AQF049 AQF050 AQF051 AQF052 AQF053 AQF054 AQF055 AQF056 AQF057 AQF058 AQF059 AQF060 AQF061 AQF062 AQF063 ' +
+  'AQF064 AQF065 AQF066 AQF067 AQF068 AQF069 AQF070 AQF071 AQF072 AQF073 AQF074 AQF075 AQF076 FCGRATE1 ' +
+  'FCGRATE2 FLAT5_6B FLAT5_6C SFLR4_1 SFLR4_4 SFLR5_1 SFLR5_4';
+/* IWAD-NAMES-END */
+const iwadNames = () => iwadNames.c || (iwadNames.c = {
+  tex: new Set(IWAD_TEXTURE_NAMES.split(' ')), flats: new Set(IWAD_FLAT_NAMES.split(' ')) });
+
+// Hard caps. The first four are what the format and the engine can index;
+// sectors is lower than the format allows because REJECT is sectors squared
+// bits (8192 sectors = 8 MB of it); blockCells bounds the work a map of
+// absurdly long lines would cost the blockmap builder.
+const WAD_LIMITS = { vertices: 65535, linedefs: 32767, sidedefs: 65535, sectors: 8192, things: 8192,
+  blockCells: 4000000, lumps: 100000 };
+const WAD_MAP_LUMPS = new Set(['THINGS', 'LINEDEFS', 'SIDEDEFS', 'VERTEXES', 'SEGS', 'SSECTORS', 'NODES',
+  'SECTORS', 'REJECT', 'BLOCKMAP', 'BEHAVIOR', 'SCRIPTS', 'TEXTMAP', 'ZNODES', 'DIALOGUE', 'ENDMAP',
+  'LEAFS', 'LIGHTS', 'MACROS']);
+const WAD_REC = { things: 10, linedefs: 14, sidedefs: 30, vertices: 4, sectors: 26 };
+const WAD_LUMP_OF = { things: 'THINGS', linedefs: 'LINEDEFS', sidedefs: 'SIDEDEFS', vertices: 'VERTEXES', sectors: 'SECTORS' };
+// Every thing the Doom II engine can spawn. Anything else is
+// "P_SpawnMapThing: Unknown type" and the level never starts.
+const WAD_THING_TYPES = (() => {
+  const s = new Set(), r = (a, b) => { for (let i = a; i <= b; i++) s.add(i); };
+  r(1, 89); r(2001, 2008); r(2010, 2015); r(2018, 2019); r(2022, 2026); s.add(2028); s.add(2035);
+  r(2045, 2049); r(3001, 3006);
+  return s;
+})();
+// Sector types the engine knows. A player standing in any other dies of
+// "P_PlayerInSpecialSector: unknown special".
+const WAD_SECTOR_SPECIALS = new Set([1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17]);
+// Push-to-open doors read the sector BEHIND the line; on a one-sided line
+// that is "EV_VerticalDoor: DR special type on 1-sided linedef".
+const WAD_MANUAL_DOORS = new Set([1, 26, 27, 28, 31, 32, 33, 34, 117, 118]);
+const WAD_EXIT_SPECIALS = new Set([11, 51, 52, 124]);
+
+// Stand-ins for names the IWAD does not have, by what the name suggests,
+// else spread over a few plain ones by the name itself so that two unknown
+// textures still look different from each other. All are 128 tall: the
+// engine only tiles a wall at 128, anything shorter smears.
+const WAD_WALL_HINTS = [
+  [/^SW1/, 'SW1BRN1'], [/^SW2/, 'SW2BRN1'], [/DOOR|^DR/, 'BIGDOOR2'], [/BRI?C?K/, 'BRICK1'],
+  [/WOOD|^WD/, 'WOOD1'], [/MARB/, 'MARBLE1'], [/STON|ROCK|^STN/, 'STONE2'], [/LITE|LIGHT|LAMP/, 'LITE3'],
+  [/TEK|TECH|COMP|SILV|SHAWN/, 'TEKWALL1'], [/MET|STEEL|IRON/, 'METAL1'], [/GR[AE]Y|CEM|CONC/, 'GRAY1'],
+  [/BRO?WN|DIRT|MUD|SAND/, 'BROWN1'], [/BLOOD|HELL|FIRE|LAVA|SKIN/, 'ROCKRED1'], [/SUPPORT|SUPP/, 'SUPPORT2'],
+];
+const WAD_WALL_PLAIN = ['STARTAN2', 'GRAY1', 'BROWN1', 'STONE2', 'METAL1', 'BRICK1'];
+const WAD_FLAT_HINTS = [
+  [/SKY/, 'F_SKY1'], [/WAT/, 'FWATER1'], [/NUK|SLIME|SLUDG|ACID/, 'NUKAGE1'], [/LAVA|FIRE|MAGMA/, 'LAVA1'],
+  [/BLOOD/, 'BLOOD1'], [/GRASS|^GRS/, 'GRASS1'], [/ROCK|STON|DIRT|MUD|SAND/, 'RROCK09'],
+  [/LITE|LIGHT|LAMP/, 'TLITE6_5'], [/MET|STEEL|IRON/, 'CEIL5_1'], [/WOOD/, 'FLAT5_2'],
+];
+const WAD_FLAT_PLAIN = ['FLOOR0_1', 'FLAT1', 'FLAT5_4', 'CEIL3_5', 'FLOOR4_8', 'MFLR8_1'];
+const wadNameHash = (s) => { let h = 7; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h; };
+function wadStandIn(name, hints, plain) {
+  for (const [re, to] of hints) if (re.test(name)) return to;
+  return plain[wadNameHash(name) % plain.length];
+}
+
+// Any of: Uint8Array, ArrayBuffer, DataView, a Node Buffer — from any realm.
+function wadBytesOf(b) {
+  if (b && ArrayBuffer.isView(b)) return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  if (b && typeof b.byteLength === 'number' && typeof b.slice === 'function') return new Uint8Array(b);
+  throw new Error('not a WAD file');
+}
+const wadName8 = (u8, o) => {
+  let s = '';
+  for (let j = 0; j < 8; j++) { const c = u8[o + j]; if (!c) break; s += String.fromCharCode(c & 0x7f); }
+  return s.toUpperCase();
+};
+const wadLabel = (s) => (String(s || '').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 8)) || 'MAP';
+
+// The file's table of contents, and which of its lumps are maps. Reads
+// nothing but the 12-byte header and the directory; every offset is checked
+// against the length of the buffer before anything is believed.
+function wadDirectory(buffer) {
+  const u8 = wadBytesOf(buffer);
+  if (u8.length < 12) throw new Error('not a WAD file');
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const id = String.fromCharCode(u8[0], u8[1], u8[2], u8[3]);
+  if (id !== 'IWAD' && id !== 'PWAD') throw new Error('not a WAD file');
+  const n = dv.getInt32(4, true), dirOff = dv.getInt32(8, true);
+  if (n < 0 || n > WAD_LIMITS.lumps || dirOff < 12 || dirOff + n * 16 > u8.length) throw new Error('the WAD directory is damaged');
+  const lumps = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = dirOff + i * 16;
+    const off = dv.getInt32(o, true), size = dv.getInt32(o + 4, true);
+    lumps[i] = { name: wadName8(u8, o + 8), off, size, ok: off >= 0 && size >= 0 && off + size <= u8.length };
+  }
+  const maps = [];
+  let custom = false;
+  for (let i = 0; i < n; i++) {
+    const nm = lumps[i].name;
+    if (nm === 'TEXTURE1' || nm === 'TEXTURE2' || nm === 'PNAMES' || nm === 'F_START' || nm === 'FF_START' ||
+        nm === 'P_START' || nm === 'PP_START' || nm === 'TX_START') custom = true;
+    if (WAD_MAP_LUMPS.has(nm)) continue;
+    // a map is a marker followed by its lumps, in any order, each once
+    const got = {};
+    let j = i + 1;
+    for (; j < n && j <= i + 16; j++) {
+      const m = lumps[j].name;
+      if (!WAD_MAP_LUMPS.has(m) || got[m]) break;
+      got[m] = lumps[j];
+    }
+    if (j === i + 1) continue;
+    const name = wadLabel(nm);
+    if (got.TEXTMAP) { maps.push({ name, index: i, format: 'udmf', ok: false, why: 'UDMF maps are not supported' }); i = j - 1; continue; }
+    if (!(got.THINGS && got.LINEDEFS && got.SIDEDEFS && got.VERTEXES && got.SECTORS)) continue;
+    const e = { name, index: i, format: got.BEHAVIOR ? 'hexen' : 'doom', ok: true, why: '', counts: {}, lumps: {} };
+    for (const k in WAD_REC) {
+      const l = got[WAD_LUMP_OF[k]];
+      e.lumps[k] = { off: l.off, size: l.size };
+      e.counts[k] = l.size > 0 ? Math.floor(l.size / WAD_REC[k]) : 0;
+      if (!l.ok) { e.ok = false; e.why = 'the map data runs off the end of the file'; }
+    }
+    if (e.ok && e.format === 'hexen') { e.ok = false; e.why = 'Hexen-format maps are not supported'; }
+    if (e.ok && (!e.counts.linedefs || !e.counts.sectors || !e.counts.vertices || !e.counts.sidedefs)) { e.ok = false; e.why = 'the map is empty'; }
+    for (const k of ['vertices', 'linedefs', 'sidedefs', 'sectors']) {
+      if (e.ok && e.counts[k] > WAD_LIMITS[k]) { e.ok = false; e.why = 'too large for this engine: ' + e.counts[k] + ' ' + k + ' (limit ' + WAD_LIMITS[k] + ')'; }
+    }
+    maps.push(e);
+    i = j - 1;
+  }
+  return { type: id, lumps: n, maps, custom };
+}
+
+// The five source lumps of one map, as numbers. `at` gives each lump's
+// offset and record count; both are checked here whoever computed them.
+function wadParseLumps(u8, at) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  for (const k in WAD_REC) {
+    const a = at[k];
+    if (!a || !(a.off >= 0) || !(a.n >= 0) || a.off + a.n * WAD_REC[k] > u8.length) throw new Error('the map data is damaged');
+    if (k !== 'things' && a.n > WAD_LIMITS[k]) throw new Error('too large for this engine: ' + a.n + ' ' + k + ' (limit ' + WAD_LIMITS[k] + ')');
+  }
+  const side = (v) => v === 0xffff ? -1 : v;
+  const raw = { vertices: [], linedefs: [], sidedefs: [], sectors: [], things: [] };
+  for (let i = 0, o = at.vertices.off; i < at.vertices.n; i++, o += 4) raw.vertices.push({ x: dv.getInt16(o, true), y: dv.getInt16(o + 2, true) });
+  for (let i = 0, o = at.linedefs.off; i < at.linedefs.n; i++, o += 14) raw.linedefs.push({
+    v1: dv.getUint16(o, true), v2: dv.getUint16(o + 2, true), flags: dv.getUint16(o + 4, true),
+    special: dv.getUint16(o + 6, true), tag: dv.getUint16(o + 8, true),
+    front: side(dv.getUint16(o + 10, true)), back: side(dv.getUint16(o + 12, true)) });
+  for (let i = 0, o = at.sidedefs.off; i < at.sidedefs.n; i++, o += 30) raw.sidedefs.push({
+    xOff: dv.getInt16(o, true), yOff: dv.getInt16(o + 2, true), upper: wadName8(u8, o + 4),
+    lower: wadName8(u8, o + 12), middle: wadName8(u8, o + 20), sector: dv.getUint16(o + 28, true) });
+  for (let i = 0, o = at.sectors.off; i < at.sectors.n; i++, o += 26) raw.sectors.push({
+    floorH: dv.getInt16(o, true), ceilH: dv.getInt16(o + 2, true), floorTex: wadName8(u8, o + 4),
+    ceilTex: wadName8(u8, o + 12), light: dv.getInt16(o + 20, true), special: dv.getUint16(o + 22, true),
+    tag: dv.getUint16(o + 24, true) });
+  const nt = Math.min(at.things.n, WAD_LIMITS.things);
+  for (let i = 0, o = at.things.off; i < nt; i++, o += 10) raw.things.push({
+    x: dv.getInt16(o, true), y: dv.getInt16(o + 2, true), angle: dv.getInt16(o + 4, true),
+    type: dv.getInt16(o + 6, true), flags: dv.getUint16(o + 8, true) });
+  raw.thingsCut = at.things.n - nt;
+  return raw;
+}
+function wadReadMap(buffer, entry) {
+  const u8 = wadBytesOf(buffer);
+  if (!entry || !entry.lumps) throw new Error('no such map');
+  if (!entry.ok) throw new Error(entry.why || 'this map cannot be read');
+  const at = {};
+  for (const k in WAD_REC) {
+    const l = entry.lumps[k];
+    if (!l || !(l.size >= 0)) throw new Error('the map data is damaged');
+    at[k] = { off: l.off, n: Math.floor(l.size / WAD_REC[k]) };
+  }
+  return wadParseLumps(u8, at);
+}
+
+// THE TRUST BOUNDARY for map data. Takes the numbers wadParseLumps read (or
+// anything shaped like them) and returns a map the engine will load: ids in
+// place of indices, every reference resolved, everything unused dropped. It
+// is idempotent — a sanitized map sanitizes to itself — which is what lets a
+// host and a joiner each run it and still build the same bytes.
+function wadSanitizeMap(raw) {
+  raw = raw && typeof raw === 'object' ? raw : {};
+  const arr = (a) => Array.isArray(a) ? a : [];
+  const rv = arr(raw.vertices), rl = arr(raw.linedefs), rs = arr(raw.sidedefs), rc = arr(raw.sectors);
+  let rt = arr(raw.things);
+  for (const [k, a] of [['vertices', rv], ['linedefs', rl], ['sidedefs', rs], ['sectors', rc]]) {
+    if (a.length > WAD_LIMITS[k]) throw new Error('too large for this engine: ' + a.length + ' ' + k + ' (limit ' + WAD_LIMITS[k] + ')');
+  }
+  const N = iwadNames();
+  const rep = { imported: true, linedefs: 0, sidedefs: 0, sectors: 0, vertices: 0, things: 0,
+    textures: 0, textureNames: [], flats: 0, flatNames: [], thingsDropped: 0, thingTypes: [],
+    linesDropped: 0, linesRepaired: 0, sectorSpecials: 0, lineActions: 0, exits: 0, notes: [] };
+  const int = (v) => { v = Math.round(+v); return Number.isFinite(v) ? v : 0; };
+  const i16 = (v) => { v = int(v); return v < -32768 ? -32768 : v > 32767 ? 32767 : v; };
+  const u16 = (v) => int(v) & 0xffff;
+  const idx = (v, n) => { v = +v; return Number.isInteger(v) && v >= 0 && v < n ? v : -1; };
+
+  // vertices that share a position are one vertex
+  const vFirst = new Int32Array(rv.length), vx = new Int32Array(rv.length), vy = new Int32Array(rv.length);
+  {
+    const seen = new Map();
+    for (let i = 0; i < rv.length; i++) {
+      const v = rv[i] || {};
+      vx[i] = i16(v.x); vy[i] = i16(v.y);
+      const k = (vx[i] + 32768) * 65536 + (vy[i] + 32768);
+      const f = seen.get(k);
+      if (f === undefined) { seen.set(k, i); vFirst[i] = i; } else vFirst[i] = f;
+    }
+  }
+  const sideOk = (s) => { s = idx(s, rs.length); return s >= 0 && rs[s] && idx(rs[s].sector, rc.length) >= 0 ? s : -1; };
+  const lines = [];
+  let cells = 0;
+  for (const l0 of rl) {
+    const l = l0 || {};
+    let v1 = idx(l.v1, rv.length), v2 = idx(l.v2, rv.length);
+    if (v1 < 0 || v2 < 0) { rep.linesDropped++; continue; }
+    v1 = vFirst[v1]; v2 = vFirst[v2];
+    if (v1 === v2) { rep.linesDropped++; continue; }
+    let front = sideOk(l.front), back = sideOk(l.back);
+    if (front < 0 && back < 0) { rep.linesDropped++; continue; }
+    // a line with only a back side is that line, drawn the other way round
+    if (front < 0) { front = back; back = -1; const t = v1; v1 = v2; v2 = t; rep.linesRepaired++; }
+    // the two-sided flag and the back side must agree: the engine follows
+    // the flag into the back sidedef without looking
+    let flags = u16(l.flags) & 0x1ff;
+    if (back >= 0) flags |= 4; else flags &= ~4;
+    let special = u16(l.special);
+    const tag = u16(l.tag);
+    if (back < 0 && WAD_MANUAL_DOORS.has(special)) { special = 0; rep.linesRepaired++; }
+    if (special > 141) rep.lineActions++;
+    if (WAD_EXIT_SPECIALS.has(special)) rep.exits++;
+    cells += ((Math.abs(vx[v1] - vx[v2]) >> 7) + 1) * ((Math.abs(vy[v1] - vy[v2]) >> 7) + 1);
+    lines.push({ v1, v2, flags, special, tag, front, back });
+  }
+  if (cells > WAD_LIMITS.blockCells) throw new Error('this map is too large to build');
+  if (!lines.length) throw new Error('the map has no usable lines');
+
+  // keep what the lines still use, in the file's order
+  const sdNew = new Int32Array(rs.length).fill(-1), sdTwo = new Uint8Array(rs.length);
+  const secNew = new Int32Array(rc.length).fill(-1), vNew = new Int32Array(rv.length).fill(-1);
+  for (const l of lines) {
+    sdNew[l.front] = 0; if (l.back >= 0) { sdNew[l.back] = 0; sdTwo[l.front] = 1; sdTwo[l.back] = 1; }
+    vNew[l.v1] = 0; vNew[l.v2] = 0;
+  }
+  const noteName = (list, name) => { if (list.length < 12 && !list.includes(name)) list.push(name); };
+  const wall = (name, none) => {
+    name = typeof name === 'string' ? name.toUpperCase() : '-';
+    if (name === '-' || name === '') return '-';
+    if (N.tex.has(name)) return name;
+    rep.textures++; noteName(rep.textureNames, name.replace(/[^!-~]/g, '?').slice(0, 8));
+    return none ? '-' : wadStandIn(name, WAD_WALL_HINTS, WAD_WALL_PLAIN);
+  };
+  const flat = (name) => {
+    name = typeof name === 'string' ? name.toUpperCase() : '';
+    if (N.flats.has(name)) return name;
+    rep.flats++; noteName(rep.flatNames, name.replace(/[^!-~]/g, '?').slice(0, 8) || '?');
+    return wadStandIn(name, WAD_FLAT_HINTS, WAD_FLAT_PLAIN);
+  };
+  const secSpecial = (sp) => {
+    if (sp === 0 || WAD_SECTOR_SPECIALS.has(sp)) return sp;
+    rep.sectorSpecials++;
+    if (sp < 32) return 0;
+    // Boom's generalized types: damage in bits 5-6, secret in bit 7
+    const dmg = (sp >> 5) & 3;
+    if (dmg) return dmg === 1 ? 7 : dmg === 2 ? 5 : 16;
+    if (sp & 128) return 9;
+    return WAD_SECTOR_SPECIALS.has(sp & 31) ? (sp & 31) : 0;
+  };
+  const map = { vertices: [], linedefs: [], sidedefs: [], sectors: [], things: [] };
+  for (let i = 0; i < rs.length; i++) if (sdNew[i] === 0) secNew[idx(rs[i].sector, rc.length)] = 0;
+  for (let i = 0; i < rc.length; i++) {
+    if (secNew[i] !== 0) continue;
+    const s = rc[i] || {};
+    secNew[i] = map.sectors.length;
+    map.sectors.push({ id: 's' + map.sectors.length, floorH: i16(s.floorH), ceilH: i16(s.ceilH),
+      floorTex: flat(s.floorTex), ceilTex: flat(s.ceilTex),
+      light: Math.max(0, Math.min(255, i16(s.light))), special: secSpecial(u16(s.special)), tag: u16(s.tag) });
+  }
+  for (let i = 0; i < rs.length; i++) {
+    if (sdNew[i] !== 0) continue;
+    const s = rs[i];
+    sdNew[i] = map.sidedefs.length;
+    map.sidedefs.push({ id: 'sd' + map.sidedefs.length, xOff: i16(s.xOff), yOff: i16(s.yOff),
+      upper: wall(s.upper, false), lower: wall(s.lower, false),
+      // an unknown texture hung in an opening would be drawn through the
+      // floor and ceiling; an opening is better left open
+      middle: wall(s.middle, !!sdTwo[i]),
+      sector: 's' + secNew[idx(s.sector, rc.length)] });
+  }
+  for (let i = 0; i < rv.length; i++) {
+    if (vNew[i] !== 0) continue;
+    vNew[i] = map.vertices.length;
+    map.vertices.push({ id: 'v' + map.vertices.length, x: vx[i], y: vy[i] });
+  }
+  for (const l of lines) {
+    map.linedefs.push({ id: 'l' + map.linedefs.length, v1: 'v' + vNew[l.v1], v2: 'v' + vNew[l.v2],
+      flags: l.flags, special: l.special, tag: l.tag,
+      front: 'sd' + sdNew[l.front], back: l.back >= 0 ? 'sd' + sdNew[l.back] : -1 });
+  }
+  const dropped = new Map();
+  let cut = int(raw.thingsCut) > 0 ? int(raw.thingsCut) : 0;
+  if (rt.length > WAD_LIMITS.things) { cut += rt.length - WAD_LIMITS.things; rt = rt.slice(0, WAD_LIMITS.things); }
+  for (const t0 of rt) {
+    const t = t0 || {};
+    const type = int(t.type);
+    if (!WAD_THING_TYPES.has(type)) { rep.thingsDropped++; dropped.set(type, (dropped.get(type) || 0) + 1); continue; }
+    map.things.push({ x: i16(t.x), y: i16(t.y), angle: ((int(t.angle) % 360) + 360) % 360, type,
+      flags: t.flags == null ? 7 : (u16(t.flags) & 0x1f) });
+  }
+  rep.thingTypes = [...dropped.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, 8).map(e => e[0]);
+  if (cut) rep.notes.push(cut + ' things past the first ' + WAD_LIMITS.things + ' were left out');
+  rep.linedefs = map.linedefs.length; rep.sidedefs = map.sidedefs.length; rep.sectors = map.sectors.length;
+  rep.vertices = map.vertices.length; rep.things = map.things.length;
+  rep.starts = [1, 2, 3, 4].filter(n => map.things.some(t => t.type === n));
+  rep.dmStarts = map.things.filter(t => t.type === 11).length;
+  return { map, report: rep };
+}
+
+// One map out of a .wad file: { map, report, label, dir }.
+function wadImportMap(buffer, which) {
+  const dir = wadDirectory(buffer);
+  if (!dir.maps.length) throw new Error('there is no map in this WAD');
+  const entry = typeof which === 'number' ? dir.maps[which]
+    : which ? dir.maps.find(m => m.name === which) : (dir.maps.find(m => m.ok) || dir.maps[0]);
+  if (!entry) throw new Error('no such map in this WAD');
+  if (!entry.ok) throw new Error(entry.name + ': ' + entry.why);
+  const out = wadSanitizeMap(wadReadMap(buffer, entry));
+  out.label = entry.name; out.dir = dir;
+  out.report.label = entry.name; out.report.customArt = dir.custom;
+  return out;
+}
+
+// What an import had to change, as sentences for a person.
+function wadReportNotes(rep) {
+  if (!rep) return [];
+  const out = [], pl = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+  if (rep.textures || rep.flats) {
+    const names = rep.textureNames.concat(rep.flatNames).slice(0, 4);
+    out.push((rep.textures ? pl(rep.textures, 'wall texture') : '') + (rep.textures && rep.flats ? ' and ' : '') +
+      (rep.flats ? pl(rep.flats, 'flat') : '') + ' not in the game ' + (rep.textures + rep.flats === 1 ? 'was' : 'were') + ' replaced' + (names.length ? ' (' + names.join(', ') + (rep.textureNames.length + rep.flatNames.length > 4 ? ', …' : '') + ')' : ''));
+  }
+  if (rep.thingsDropped) out.push(pl(rep.thingsDropped, 'thing') + ' of unknown type left out' + (rep.thingTypes.length ? ' (type ' + rep.thingTypes.slice(0, 4).join(', ') + ')' : ''));
+  if (rep.lineActions) out.push(pl(rep.lineActions, 'line action') + ' this engine does not have will do nothing');
+  if (rep.sectorSpecials) out.push(pl(rep.sectorSpecials, 'sector effect') + ' converted or removed');
+  if (rep.linesDropped || rep.linesRepaired) out.push((rep.linesDropped ? pl(rep.linesDropped, 'broken line') + ' dropped' : '') +
+    (rep.linesDropped && rep.linesRepaired ? ', ' : '') + (rep.linesRepaired ? pl(rep.linesRepaired, 'line') + ' repaired' : ''));
+  if (!rep.exits) out.push('no exit');
+  return out.concat(rep.notes || []);
+}
+
+// ---- the form a map travels in -------------------------------------------
+// 'JWM1', an 8-byte label, five record counts, then THINGS LINEDEFS SIDEDEFS
+// VERTEXES SECTORS exactly as a WAD holds them. No nodes: both ends build
+// their own from this, with the same code, and get the same bytes.
+const WAD_MAGIC = [0x4a, 0x57, 0x4d, 0x31];
+const WAD_BYTE_ORDER = ['things', 'linedefs', 'sidedefs', 'vertices', 'sectors'];
+function wadMapBytes(map, label) {
+  const vIdx = new Map(map.vertices.map((v, i) => [v.id, i]));
+  const sdIdx = new Map(map.sidedefs.map((s, i) => [s.id, i]));
+  const secIdx = new Map(map.sectors.map((s, i) => [s.id, i]));
+  const things = map.things.filter(t => WAD_THING_TYPES.has(t.type | 0));
+  const n = { things: things.length, linedefs: map.linedefs.length, sidedefs: map.sidedefs.length,
+    vertices: map.vertices.length, sectors: map.sectors.length };
+  let size = 32;
+  for (const k of WAD_BYTE_ORDER) size += n[k] * WAD_REC[k];
+  const u8 = new Uint8Array(size), dv = new DataView(u8.buffer);
+  u8.set(WAD_MAGIC, 0);
+  const lab = wadLabel(label);
+  for (let i = 0; i < lab.length; i++) u8[4 + i] = lab.charCodeAt(i);
+  WAD_BYTE_ORDER.forEach((k, i) => dv.setUint32(12 + i * 4, n[k], true));
+  let o = 32;
+  for (const t of things) {
+    dv.setInt16(o, t.x | 0, true); dv.setInt16(o + 2, t.y | 0, true); dv.setInt16(o + 4, t.angle | 0, true);
+    dv.setInt16(o + 6, t.type | 0, true); dv.setUint16(o + 8, (t.flags == null ? 7 : t.flags) & 0xffff, true); o += 10;
+  }
+  for (const l of map.linedefs) {
+    dv.setUint16(o, resolveIdx(l.v1, vIdx) & 0xffff, true); dv.setUint16(o + 2, resolveIdx(l.v2, vIdx) & 0xffff, true);
+    dv.setUint16(o + 4, (l.flags == null ? 1 : l.flags) & 0xffff, true);
+    dv.setUint16(o + 6, (l.special | 0) & 0xffff, true); dv.setUint16(o + 8, (l.tag | 0) & 0xffff, true);
+    dv.setUint16(o + 10, resolveIdxOrNeg(l.front, sdIdx) & 0xffff, true);
+    dv.setUint16(o + 12, resolveIdxOrNeg(l.back, sdIdx) & 0xffff, true); o += 14;
+  }
+  for (const s of map.sidedefs) {
+    dv.setInt16(o, s.xOff | 0, true); dv.setInt16(o + 2, s.yOff | 0, true);
+    writeStr(dv, o + 4, s.upper || '-', 8); writeStr(dv, o + 12, s.lower || '-', 8); writeStr(dv, o + 20, s.middle || '-', 8);
+    dv.setUint16(o + 28, resolveIdx(s.sector, secIdx) & 0xffff, true); o += 30;
+  }
+  for (const v of map.vertices) { dv.setInt16(o, v.x | 0, true); dv.setInt16(o + 2, v.y | 0, true); o += 4; }
+  for (const s of map.sectors) {
+    dv.setInt16(o, s.floorH | 0, true); dv.setInt16(o + 2, s.ceilH | 0, true);
+    writeStr(dv, o + 4, s.floorTex || 'FLAT1', 8); writeStr(dv, o + 12, s.ceilTex || 'FLAT1', 8);
+    dv.setInt16(o + 20, s.light | 0, true); dv.setUint16(o + 22, (s.special | 0) & 0xffff, true);
+    dv.setUint16(o + 24, (s.tag | 0) & 0xffff, true); o += 26;
+  }
+  return u8;
+}
+const wadIsMapBytes = (u8) => !!u8 && u8.length >= 32 && u8[0] === WAD_MAGIC[0] && u8[1] === WAD_MAGIC[1] &&
+  u8[2] === WAD_MAGIC[2] && u8[3] === WAD_MAGIC[3];
+function wadBytesRaw(bytes) {
+  const u8 = wadBytesOf(bytes);
+  if (!wadIsMapBytes(u8)) throw new Error('not a packed map');
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const at = {};
+  let o = 32;
+  WAD_BYTE_ORDER.forEach((k, i) => {
+    const n = dv.getUint32(12 + i * 4, true);
+    if (n > 0x100000) throw new Error('the packed map is damaged');
+    at[k] = { off: o, n };
+    o += n * WAD_REC[k];
+  });
+  if (o !== u8.length) throw new Error('the packed map is damaged');
+  return { raw: wadParseLumps(u8, at), label: wadLabel(wadName8(u8, 4)) };
+}
+
+// What a netgame cannot start without, found on the built geometry: a
+// player 1 start if the map has none, players 2-4 beside player 1, and
+// deathmatch starts spread as far apart as the map allows when there are
+// fewer than four. Integer arithmetic only — two browsers must agree.
+function wadAddStarts(map, notes, opts) {
+  const things = map.things;
+  const have = (n) => things.some(t => t.type === n);
+  const dmHave = things.filter(t => t.type === 11).length;
+  const p1Only = !!(opts && opts.p1Only);
+  if (have(1) && (p1Only || (have(2) && have(3) && have(4) && dmHave >= 4))) return 0;
+  const probe = dirProbe(map), walk = dirWalk(probe);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const L of probe.lines) {
+    x0 = Math.min(x0, L.x1, L.x2); x1 = Math.max(x1, L.x1, L.x2);
+    y0 = Math.min(y0, L.y1, L.y2); y1 = Math.max(y1, L.y1, L.y2);
+  }
+  if (!(x1 > x0) || !(y1 > y0)) return 0;
+  const span = Math.max(x1 - x0, y1 - y0);
+  const STEP = span > 24000 ? 192 : span > 12000 ? 128 : 64;
+  // nothing may be put where something already stands
+  const TH = 128, cells = new Map();
+  for (const t of things) {
+    const k = Math.floor(t.x / TH) * 100003 + Math.floor(t.y / TH);
+    const a = cells.get(k); if (a) a.push(t); else cells.set(k, [t]);
+  }
+  const free = (x, y, gap) => {
+    for (let cx = Math.floor((x - gap) / TH); cx <= Math.floor((x + gap) / TH); cx++) {
+      for (let cy = Math.floor((y - gap) / TH); cy <= Math.floor((y + gap) / TH); cy++) {
+        for (const t of cells.get(cx * 100003 + cy) || []) {
+          if ((t.x - x) * (t.x - x) + (t.y - y) * (t.y - y) < gap * gap) return false;
+        }
+      }
+    }
+    return true;
+  };
+  const put = (type, x, y, angle) => {
+    const t = { x, y, angle, type, flags: 7 };
+    things.push(t);
+    const k = Math.floor(x / TH) * 100003 + Math.floor(y / TH);
+    const a = cells.get(k); if (a) a.push(t); else cells.set(k, [t]);
+    return t;
+  };
+  const spots = [];
+  for (let y = Math.floor(y0 / STEP) * STEP + (STEP >> 1); y < y1; y += STEP) {
+    for (let x = Math.floor(x0 / STEP) * STEP + (STEP >> 1); x < x1; x += STEP) {
+      const s = probe.canStand(x, y, 20, 56);
+      if (s) spots.push({ x, y, s });
+    }
+  }
+  let added = 0;
+  let p1 = things.find(t => t.type === 1);
+  if (!p1) {
+    // nearest standable spot to the middle of them all
+    let sx = 0, sy = 0;
+    for (const q of spots) { sx += q.x; sy += q.y; }
+    const mx = spots.length ? Math.round(sx / spots.length) : Math.round((x0 + x1) / 2);
+    const my = spots.length ? Math.round(sy / spots.length) : Math.round((y0 + y1) / 2);
+    let best = null, bd = Infinity;
+    for (const q of spots) {
+      if (!free(q.x, q.y, 64)) continue;
+      const d = (q.x - mx) * (q.x - mx) + (q.y - my) * (q.y - my);
+      if (d < bd) { bd = d; best = q; }
+    }
+    p1 = put(1, best ? best.x : mx, best ? best.y : my, 90);
+    added++;
+    if (notes) notes.push('no player 1 start: one was added');
+  }
+  if (p1Only) return added;
+  const home = probe.sectorAt(p1.x, p1.y);
+  // steps from the start, sector by sector
+  const depth = new Map();
+  if (home) {
+    depth.set(home, 0);
+    for (let q = [home], i = 0; i < q.length; i++) {
+      for (const e of walk.fwd.get(q[i]) || []) if (!depth.has(e.to)) { depth.set(e.to, depth.get(q[i]) + 1); q.push(e.to); }
+    }
+  }
+  const reach = spots.filter(q => depth.has(q.s));
+  const d2p1 = (q) => (q.x - p1.x) * (q.x - p1.x) + (q.y - p1.y) * (q.y - p1.y);
+  const near = reach.slice().sort((a, b) => depth.get(a.s) - depth.get(b.s) || d2p1(a) - d2p1(b) || a.y - b.y || a.x - b.x);
+  let coop = 0;
+  for (const n of [2, 3, 4]) {
+    if (have(n)) continue;
+    let q = near.find(c => free(c.x, c.y, 56));
+    if (!q) {
+      // nowhere measured: beside player 1 is still better than inside them
+      const ring = [[56, 0], [-56, 0], [0, 56], [0, -56], [56, 56], [-56, 56], [56, -56], [-56, -56], [112, 0], [-112, 0], [0, 112], [0, -112]]
+        .map(o => ({ x: p1.x + o[0], y: p1.y + o[1] })).filter(c => free(c.x, c.y, 48));
+      q = ring.find(c => probe.canStand(c.x, c.y, 16, 56)) || ring[0];
+    }
+    if (!q) break;
+    put(n, q.x, q.y, p1.angle | 0); coop++; added++;
+  }
+  let dm = 0;
+  if (dmHave < 4 && reach.length) {
+    let sx = 0, sy = 0;
+    for (const q of reach) { sx += q.x; sy += q.y; }
+    const mx = Math.round(sx / reach.length), my = Math.round(sy / reach.length);
+    const chosen = things.filter(t => t.type === 11).map(t => ({ x: t.x, y: t.y }));
+    const far = new Float64Array(reach.length).fill(Infinity);
+    const relax = (c) => { for (let i = 0; i < reach.length; i++) { const d = (reach[i].x - c.x) * (reach[i].x - c.x) + (reach[i].y - c.y) * (reach[i].y - c.y); if (d < far[i]) far[i] = d; } };
+    if (!chosen.length) relax({ x: mx, y: my }); else chosen.forEach(relax);
+    while (dmHave + dm < 8) {
+      let bi = -1, bd = 0;
+      for (let i = 0; i < reach.length; i++) if (far[i] > bd && free(reach[i].x, reach[i].y, 56)) { bd = far[i]; bi = i; }
+      if (bi < 0 || (dmHave + dm >= 4 && bd < 256 * 256)) break;
+      const q = reach[bi];
+      const ang = (Math.round(Math.atan2(my - q.y, mx - q.x) * 4 / Math.PI) * 45 + 360) % 360;
+      put(11, q.x, q.y, ang); relax(q); dm++; added++;
+    }
+  }
+  if (notes && (coop || dm)) {
+    notes.push('added ' + [coop ? coop + ' co-op start' + (coop > 1 ? 's' : '') : '', dm ? dm + ' deathmatch start' + (dm > 1 ? 's' : '') : '']
+      .filter(Boolean).join(' and ') + ' a netgame needs');
+  }
+  return added;
+}
+
+// An imported map, ready for the arena. A pure function of the bytes: the
+// host calls it on what it loaded, a joiner on what the relay handed over.
+function arenaBuildImported(bytes) {
+  const { raw, label } = wadBytesRaw(bytes);
+  const { map, report } = wadSanitizeMap(raw);
+  report.label = label;
+  const notes = [];
+  wadAddStarts(map, notes);
+  report.notes = report.notes.concat(notes);
+  report.things = map.things.length;
+  return { map, things: map.things, report, label };
+}
+
+// Pack / unpack. arenaPackBytes never refuses: the caller knows which relay
+// it is talking to and what that relay will hold.
+const ARENA_WAD_MAX_CHARS = 400000;
+async function arenaInflate(packed, maxChars, maxBytes) {
+  if (typeof packed !== 'string' || packed.length > maxChars || !/^[A-Za-z0-9_\-]+$/.test(packed)) throw new Error('not a packed level');
   const bin = atob(packed.replace(/-/g, '+').replace(/_/g, '/'));
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -11586,12 +12509,264 @@ async function arenaUnpackLevel(packed) {
     const { done, value } = await reader.read();
     if (done) break;
     total += value.length;
-    if (total > 2000000) { reader.cancel(); throw new Error('packed level is too large'); }
+    if (total > maxBytes) { reader.cancel(); throw new Error('packed level is too large'); }
     chunks.push(value);
   }
   const all = new Uint8Array(total); let o = 0;
   for (const c of chunks) { all.set(c, o); o += c.length; }
-  return arenaSanitizeLevel(JSON.parse(new TextDecoder().decode(all)));
+  return all;
+}
+async function arenaPackBytes(bytes) {
+  const stream = new Blob([wadBytesOf(bytes)]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  return arenaB64(new Uint8Array(await new Response(stream).arrayBuffer()));
+}
+// Whatever the relay (or localStorage) handed over: a hand-made level's
+// description, or an imported map. { kind: 'spec', spec } | { kind: 'wad', bytes }
+async function arenaOpenLevel(packed) {
+  const all = await arenaInflate(packed, ARENA_WAD_MAX_CHARS, 4000000);
+  if (wadIsMapBytes(all)) return { kind: 'wad', bytes: all };
+  if (packed.length > ARENA_LEVEL_MAX_CHARS || all.length > 2000000) throw new Error('packed level is too large');
+  return { kind: 'spec', spec: arenaSanitizeLevel(JSON.parse(new TextDecoder().decode(all))) };
+}
+
+// ---- a loaded map with rooms around it (ShapeShifter) ----------------------
+// ShapeShifter can load a map as a BASE and keep building around it: its
+// things are edited like any others, rooms are placed in the space outside
+// it, and a TELEPORTER link joins a room to a spot on the map. The rooms are
+// built by the generator as always; this step then joins the two:
+//   - nothing the generator built may touch the map (lines, or one inside
+//     the other) — the rooms must be moved clear, it is never guessed;
+//   - the generator's tags are moved above the map's, so a lift or a pad
+//     of ours never answers a switch of theirs;
+//   - a teleporter pad is carved at each end of each link: a 64x64 GATE1
+//     square, flush with the floor, WR 97 on its four edges facing out,
+//     a landing (type 14) in the middle;
+//   - an Exit Pillar standing on the map becomes an exit post, as it would
+//     in a room.
+const wadTagMax = (m) => {
+  let t = 0;
+  for (const s of m.sectors) if ((s.tag | 0) > t) t = s.tag | 0;
+  for (const l of m.linedefs) if ((l.tag | 0) > t) t = l.tag | 0;
+  return t;
+};
+// Both maps in one, with fresh index ids; ids[k] maps part k's old ids.
+function wadConcatMaps(parts) {
+  const out = { vertices: [], linedefs: [], sidedefs: [], sectors: [], things: [] };
+  const ids = [];
+  for (const m of parts) {
+    const vM = new Map(), sdM = new Map(), sM = new Map();
+    ids.push({ v: vM, sd: sdM, s: sM });
+    if (!m) continue;
+    for (const v of m.vertices) { const id = 'v' + out.vertices.length; vM.set(v.id, id); out.vertices.push({ id, x: v.x | 0, y: v.y | 0 }); }
+    for (const s of m.sectors) {
+      const id = 's' + out.sectors.length; sM.set(s.id, id);
+      out.sectors.push({ id, floorH: s.floorH | 0, ceilH: s.ceilH | 0, floorTex: s.floorTex, ceilTex: s.ceilTex,
+        light: s.light | 0, special: s.special | 0, tag: s.tag | 0 });
+    }
+    for (const sd of m.sidedefs) {
+      const sec = sM.get(sd.sector);
+      if (!sec) continue;
+      const id = 'sd' + out.sidedefs.length; sdM.set(sd.id, id);
+      out.sidedefs.push({ id, xOff: sd.xOff | 0, yOff: sd.yOff | 0, upper: sd.upper || '-', lower: sd.lower || '-',
+        middle: sd.middle || '-', sector: sec });
+    }
+    for (const l of m.linedefs) {
+      const v1 = vM.get(l.v1), v2 = vM.get(l.v2);
+      const front = (l.front === -1 || l.front == null) ? null : sdM.get(l.front);
+      const back = (l.back === -1 || l.back == null) ? null : sdM.get(l.back);
+      if (!v1 || !v2 || !front) continue;
+      out.linedefs.push({ id: 'l' + out.linedefs.length, v1, v2, flags: l.flags == null ? 1 : l.flags,
+        special: l.special | 0, tag: l.tag | 0, front, back: back || -1 });
+    }
+  }
+  return { map: out, ids };
+}
+// The generator's tags, moved to start above `above`. Same order, same
+// relations: every line that named a sector by tag still names it.
+function wadRetag(m, above) {
+  const used = new Set();
+  for (const s of m.sectors) if (s.tag) used.add(s.tag | 0);
+  for (const l of m.linedefs) if (l.tag) used.add(l.tag | 0);
+  const order = [...used].sort((a, b) => a - b);
+  if (above + order.length > 32767) throw new Error('the loaded map uses too many tags to add rooms with doors, lifts or teleporters');
+  const to = new Map(order.map((t, i) => [t, above + 1 + i]));
+  return { ...m,
+    sectors: m.sectors.map(s => s.tag ? { ...s, tag: to.get(s.tag | 0) } : s),
+    linedefs: m.linedefs.map(l => l.tag ? { ...l, tag: to.get(l.tag | 0) } : l) };
+}
+// Where the rooms touch the map, if they do: { x, y } of the first contact.
+function wadOverlap(base, gen) {
+  const pB = dirProbe(base), pG = dirProbe(gen);
+  const CELL = 256, grid = new Map();
+  for (const L of pB.lines) {
+    for (let cx = Math.floor(Math.min(L.x1, L.x2) / CELL); cx <= Math.floor(Math.max(L.x1, L.x2) / CELL); cx++) {
+      for (let cy = Math.floor(Math.min(L.y1, L.y2) / CELL); cy <= Math.floor(Math.max(L.y1, L.y2) / CELL); cy++) {
+        const k = cx * 100003 + cy, a = grid.get(k);
+        if (a) a.push(L); else grid.set(k, [L]);
+      }
+    }
+  }
+  const orient = (ax, ay, bx, by, cx, cy) => Math.sign((bx - ax) * (cy - ay) - (by - ay) * (cx - ax));
+  const onSeg = (ax, ay, bx, by, px, py) => px >= Math.min(ax, bx) && px <= Math.max(ax, bx) && py >= Math.min(ay, by) && py <= Math.max(ay, by);
+  const cross = (A, B) => {
+    const d1 = orient(A.x1, A.y1, A.x2, A.y2, B.x1, B.y1), d2 = orient(A.x1, A.y1, A.x2, A.y2, B.x2, B.y2);
+    const d3 = orient(B.x1, B.y1, B.x2, B.y2, A.x1, A.y1), d4 = orient(B.x1, B.y1, B.x2, B.y2, A.x2, A.y2);
+    if (d1 !== d2 && d3 !== d4 && d1 * d2 <= 0 && d3 * d4 <= 0) return true;
+    if (!d1 && onSeg(A.x1, A.y1, A.x2, A.y2, B.x1, B.y1)) return true;
+    if (!d2 && onSeg(A.x1, A.y1, A.x2, A.y2, B.x2, B.y2)) return true;
+    if (!d3 && onSeg(B.x1, B.y1, B.x2, B.y2, A.x1, A.y1)) return true;
+    if (!d4 && onSeg(B.x1, B.y1, B.x2, B.y2, A.x2, A.y2)) return true;
+    return false;
+  };
+  for (const A of pG.lines) {
+    const seen = new Set();
+    for (let cx = Math.floor(Math.min(A.x1, A.x2) / CELL); cx <= Math.floor(Math.max(A.x1, A.x2) / CELL); cx++) {
+      for (let cy = Math.floor(Math.min(A.y1, A.y2) / CELL); cy <= Math.floor(Math.max(A.y1, A.y2) / CELL); cy++) {
+        for (const B of grid.get(cx * 100003 + cy) || []) {
+          if (seen.has(B)) continue;
+          seen.add(B);
+          if (cross(A, B)) return { x: Math.round((A.x1 + A.x2) / 2), y: Math.round((A.y1 + A.y2) / 2) };
+        }
+      }
+    }
+  }
+  // no line crosses: one may still lie wholly inside the other
+  for (const v of gen.vertices) if (pB.sectorAt(v.x, v.y)) return { x: v.x, y: v.y };
+  for (const v of base.vertices) if (pG.sectorAt(v.x, v.y)) return { x: v.x, y: v.y };
+  return null;
+}
+const WAD_DAMAGE = new Set([4, 5, 7, 11, 16]);
+const WAD_PAD_REACH = 384;     // how far from the tapped spot a pad may land
+// A clear, safe spot near (x, y): no line and no thing within `clear` of
+// it, a floor that does not hurt, `ok(sector, x, y)` if given. Nearest
+// first, on the 8-grid, deterministic.
+function wadFindSpot(probe, x, y, clear, maxR, ok, things) {
+  const gap = clear + 24;
+  const taken = (tx, ty) => {
+    if (things) for (const t of things) if (Math.abs(t.x - tx) < gap && Math.abs(t.y - ty) < gap) return true;
+    return false;
+  };
+  x = Math.round(x / 8) * 8; y = Math.round(y / 8) * 8;
+  for (let r = 0; r <= maxR; r += 32) {
+    const n = r ? Math.max(8, Math.round(r * 2 * Math.PI / 48)) : 1;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      const tx = Math.round((x + Math.cos(a) * r) / 8) * 8, ty = Math.round((y + Math.sin(a) * r) / 8) * 8;
+      const s = probe.canStand(tx, ty, clear, 72);
+      if (!s || WAD_DAMAGE.has(s.special | 0) || probe.near(tx, ty, clear).length || taken(tx, ty)) continue;
+      if (ok && !ok(s, tx, ty)) continue;
+      return { x: tx, y: ty, s };
+    }
+  }
+  return null;
+}
+// Cut a closed outline (counter-clockwise, y up, so the host is on the
+// right of every edge) into `host`, as a new sector. Returns the lines.
+function wadCarve(map, host, pts, sector, line) {
+  const sid = 's' + map.sectors.length;
+  map.sectors.push({ id: sid, ...sector });
+  const v0 = map.vertices.length;
+  pts.forEach((p, i) => map.vertices.push({ id: 'v' + (v0 + i), x: p.x, y: p.y }));
+  const out = [];
+  for (let i = 0; i < pts.length; i++) {
+    const f = 'sd' + map.sidedefs.length;
+    map.sidedefs.push({ id: f, xOff: 0, yOff: 0, upper: '-', lower: '-', middle: '-', sector: host.id });
+    const b = 'sd' + map.sidedefs.length;
+    map.sidedefs.push({ id: b, xOff: 0, yOff: 0, upper: '-', lower: '-', middle: '-', sector: sid });
+    const l = { id: 'l' + map.linedefs.length, v1: 'v' + (v0 + i), v2: 'v' + (v0 + (i + 1) % pts.length),
+      flags: 4, special: 0, tag: 0, front: f, back: b, ...line };
+    map.linedefs.push(l);
+    out.push({ line: l, front: map.sidedefs[map.sidedefs.length - 2] });
+  }
+  return { sid, lines: out };
+}
+function wadCarvePad(map, spot, ownTag, destTag) {
+  const h = 32, s = spot.s;
+  wadCarve(map, s, [{ x: spot.x - h, y: spot.y - h }, { x: spot.x + h, y: spot.y - h },
+    { x: spot.x + h, y: spot.y + h }, { x: spot.x - h, y: spot.y + h }],
+  { floorH: s.floorH, ceilH: s.ceilH, floorTex: 'GATE1', ceilTex: s.ceilTex, light: 255, special: 8, tag: ownTag },
+  { special: 97, tag: destTag });
+  map.things.push({ x: spot.x, y: spot.y, angle: 90, type: 14, flags: 7 });
+}
+// The exit post the generator builds in a room, for a spot on a loaded map.
+function wadCarveExit(map, probe, mk) {
+  // room to stand at the south face, where the switch is
+  const spot = wadFindSpot(probe, mk.x, mk.y + 16, 40, 512, (s, x, y) =>
+    s.ceilH - s.floorH >= 72 && !!probe.canStand(x, y - 48, 16, 56), map.things);
+  if (!spot) return false;
+  const s = spot.s, top = s.floorH + 64;
+  const { lines } = wadCarve(map, s, [{ x: spot.x - 32, y: spot.y - 16 }, { x: spot.x + 32, y: spot.y - 16 },
+    { x: spot.x + 32, y: spot.y + 16 }, { x: spot.x - 32, y: spot.y + 16 }],
+  { floorH: top, ceilH: top, floorTex: 'CEIL5_1', ceilTex: 'CEIL5_1', light: Math.min(255, (s.light | 0) + 32), special: 0, tag: 0 }, {});
+  lines.forEach((p, i) => {
+    p.front.lower = i === 0 ? 'SW1EXIT' : 'SUPPORT2';
+    if (s.ceilH > top) p.front.upper = 'SUPPORT2';
+    if (i === 0) p.line.special = 11;
+  });
+  return true;
+}
+// opts = { base, gen, rooms, links: [{ room, x, y }], things }
+//   base   the loaded map (sanitized; its own things are not used)
+//   gen    what the generator built for the rooms, or null
+//   rooms  the room specs gen was built from (for links and exits)
+//   things the editor's things; Exit Pillar markers off every room are
+//          carved into the map here (the generator did the ones in rooms)
+// Returns { map, notes, links: [true|false per link] }.
+function wadStitchLevel(opts) {
+  const base = opts.base, rooms = opts.rooms || [], notes = [];
+  let gen = opts.gen || null;
+  if (gen) {
+    gen = wadRetag(gen, wadTagMax(base));
+    const hit = wadOverlap(base, gen);
+    if (hit) {
+      const r = rooms.find(q => pointInPolygon(hit.x, hit.y, roomOutline(q, -32)));
+      throw new Error((r && r.label ? r.label : 'A room') + ' overlaps the loaded map near ' + hit.x + ', ' + hit.y + ' — drag it clear');
+    }
+  }
+  const { map, ids } = wadConcatMaps([base, gen]);
+  const nBase = base.sectors.length;
+  const onBase = (s) => +s.id.slice(1) < nBase;
+  const valid = (t) => WAD_THING_TYPES.has(t.type | 0);
+  const user = (opts.things || []).map(t => ({ x: t.x | 0, y: t.y | 0, angle: t.angle | 0, type: t.type | 0,
+    flags: t.flags == null ? 7 : t.flags }));
+  map.things = (gen ? gen.things.map(t => ({ x: t.x | 0, y: t.y | 0, angle: t.angle | 0, type: t.type | 0,
+    flags: t.flags == null ? 7 : t.flags })) : user).filter(valid);
+  let tag = wadTagMax(map);
+  const linkOk = [];
+  for (const lk of opts.links || []) {
+    const r = rooms[lk.room];
+    const hp = gen && gen.heightPlan && gen.heightPlan.rooms[lk.room];
+    if (!r || !hp) { linkOk.push(false); continue; }
+    let probe = dirProbe(map);
+    const outer = ids[1].s.get(hp.outer);
+    const poly = roomOutline(r, 48);
+    const inRoom = (s, x, y) => !onBase(s) && pointInPolygon(x, y, poly);
+    const reach = Math.max(r.w || 0, r.h || 0, (r.r || 0) * 2) / 2;
+    const a = wadFindSpot(probe, r.cx, r.cy, 48, reach, (s, x, y) => s.id === outer && inRoom(s, x, y), map.things) ||
+      wadFindSpot(probe, r.cx, r.cy, 48, reach, inRoom, map.things);
+    const b = wadFindSpot(probe, lk.x, lk.y, 48, WAD_PAD_REACH, (s) => onBase(s), map.things);
+    if (!a || !b) {
+      linkOk.push(false);
+      notes.push('teleporter ' + (r.label ? 'from ' + r.label + ' ' : '') + 'not built: ' +
+        (!a ? 'no clear floor for a pad in the room' : 'no clear floor for a pad near that spot on the map'));
+      continue;
+    }
+    const tA = ++tag, tB = ++tag;
+    wadCarvePad(map, a, tA, tB);
+    probe = dirProbe(map);
+    const b2 = wadFindSpot(probe, b.x, b.y, 48, 64, (s) => onBase(s), map.things) || b;
+    wadCarvePad(map, b2, tB, tA);
+    linkOk.push(true);
+  }
+  // exits standing on the map (the ones in rooms are the generator's)
+  const marks = (opts.things || []).filter(t => t.type === EXIT_PILLAR_TYPE &&
+    !rooms.some(r => pointInPolygon(t.x, t.y, roomOutline(r))));
+  for (const mk of marks) {
+    if (!wadCarveExit(map, dirProbe(map), mk)) notes.push('an Exit Pillar on the map had no clear floor around it and was left out');
+  }
+  if (!map.things.some(t => t.type === 1)) wadAddStarts(map, notes, { p1Only: true });
+  if (tag > 32767) throw new Error('too many tags');
+  return { map, notes, links: linkOk };
 }
 
 function directorText(rep) {
@@ -11716,7 +12891,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         padding: '6px 8px', borderBottom: '1px solid ' + COLORS.border, background: COLORS.bgPanel,
         paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div style={{ color: '#9966ff', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>
-          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.62</span>
+          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.63</span>
         </div>
         <button onClick={onBack}
           style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -11938,6 +13113,8 @@ function JerkwadRoot() {
     try {
       const raw = JSON.parse(localStorage.getItem('jerkwadArenaEdit') || 'null');
       localStorage.removeItem('jerkwadArenaEdit');
+      // a loaded map (V0.63): unpacked and sanitized by the editor
+      if (raw && typeof raw.wad === 'string') return { importPacked: raw.wad, fromArena: true };
       if (!raw || !Array.isArray(raw.rooms) || !raw.rooms.length) return null;
       return { ...arenaSanitizeLevel(raw), fromArena: true };
     } catch (e) { return null; }

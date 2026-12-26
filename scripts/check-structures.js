@@ -63,8 +63,8 @@ function inspect(preset, seed) {
   if (vl.length) problems.push(vl.length + ' line(s) out in the void or inside another sector (first near ' + vl[0].x + ',' + vl[0].y + ')');
 
   // directed walk graph
-  const liftTags = new Set(map.linedefs.filter(l => LIFTS.has(l.special) && l.tag).map(l => l.tag));
-  const isLift = s => !!(s.tag && liftTags.has(s.tag)), closed = s => s.ceilH === s.floorH;
+  const lows = G.liftLows(map, LIFTS);
+  const isLift = s => lows.has(s.id), closed = s => s.ceilH === s.floorH;
   const fwd = new Map(), rev = new Map();
   const edge = (a, b) => { (fwd.get(a) || fwd.set(a, new Set()).get(a)).add(b); (rev.get(b) || rev.set(b, new Set()).get(b)).add(a); };
   for (const l of map.linedefs) {
@@ -73,7 +73,7 @@ function inspect(preset, seed) {
     if (!A || !B || A === B) continue;
     if (DOORS.has(l.special)) { edge(A.id, B.id); edge(B.id, A.id); continue; }
     if ((l.flags & 1) || closed(A) || closed(B)) continue;
-    if (isLift(A) || isLift(B)) { edge(A.id, B.id); edge(B.id, A.id); continue; }
+    if (isLift(A) || isLift(B)) { if (G.liftStep(lows, A, B)) edge(A.id, B.id); if (G.liftStep(lows, B, A)) edge(B.id, A.id); continue; }
     if (Math.min(A.ceilH, B.ceilH) - Math.max(A.floorH, B.floorH) < HEADROOM) continue;
     if (B.floorH - A.floorH <= STEP) edge(A.id, B.id);
     if (A.floorH - B.floorH <= STEP) edge(B.id, A.id);
@@ -93,14 +93,19 @@ function inspect(preset, seed) {
   // sector too, but a small one — anything no wider than a big column is
   // furniture, not somewhere a player is meant to stand. Building ROOFTOPS
   // (courtyard / cityblock skylines) are large and deliberately out of reach.
-  const box = new Map();
+  // One sector can be many pieces (V0.64: every merlon of a castle wall is the
+  // same sector), so it is furniture when every PIECE of it is.
+  const pieces = new Map();                    // sector -> [{ends, box}]
   for (const l of map.linedefs) for (const side of [l.front, l.back]) {
     if (side === -1) continue;
-    const id = sd.get(side).sector;
-    const e = box.get(id) || box.set(id, { x0: 1e9, x1: -1e9, y0: 1e9, y1: -1e9 }).get(id);
-    for (const v of [V.get(l.v1), V.get(l.v2)]) { e.x0 = Math.min(e.x0, v.x); e.x1 = Math.max(e.x1, v.x); e.y0 = Math.min(e.y0, v.y); e.y1 = Math.max(e.y1, v.y); }
+    const id = sd.get(side).sector, a = V.get(l.v1), b = V.get(l.v2);
+    const list = pieces.get(id) || pieces.set(id, []).get(id);
+    const mine = { ends: new Set([l.v1, l.v2]), x0: Math.min(a.x, b.x), x1: Math.max(a.x, b.x), y0: Math.min(a.y, b.y), y1: Math.max(a.y, b.y) };
+    for (let k = list.length - 1; k >= 0; k--) { const e = list[k]; if (!e.ends.has(l.v1) && !e.ends.has(l.v2)) continue;
+      for (const v of e.ends) mine.ends.add(v); mine.x0 = Math.min(mine.x0, e.x0); mine.x1 = Math.max(mine.x1, e.x1); mine.y0 = Math.min(mine.y0, e.y0); mine.y1 = Math.max(mine.y1, e.y1); list.splice(k, 1); }
+    list.push(mine);
   }
-  const isProp = (s) => { const e = box.get(s.id); return !e || Math.min(e.x1 - e.x0, e.y1 - e.y0) <= 112; };
+  const isProp = (s) => (pieces.get(s.id) || []).every(e => Math.min(e.x1 - e.x0, e.y1 - e.y0) <= 112);
   // TOWERS (V0.61) are skyline too, but only the towers: anything more than
   // 128 above the highest floor that IS walked on. The terraces under them
   // are ground and still have to be reachable.

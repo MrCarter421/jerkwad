@@ -29,8 +29,8 @@ const DAMAGE = new Set([4, 5, 7, 11, 16]);
 function analyze(map) {
   const sec = new Map(map.sectors.map(s => [s.id, s]));
   const sd = new Map(map.sidedefs.map(s => [s.id, s]));
-  const liftTags = new Set(map.linedefs.filter(l => LIFTS.has(l.special) && l.tag).map(l => l.tag));
-  const isLift = (s) => !!(s.tag && liftTags.has(s.tag));
+  const lows = G.liftLows(map, LIFTS);
+  const isLift = (s) => lows.has(s.id);
   const closed = (s) => s.ceilH === s.floorH;
   const fwd = new Map(), rev = new Map();
   const edge = (a, b) => {
@@ -46,7 +46,7 @@ function analyze(map) {
     if (DOORS.has(l.special)) { edge(A.id, B.id); edge(B.id, A.id); continue; }
     if (l.flags & 1) continue;
     if (closed(A) || closed(B)) continue;
-    if (isLift(A) || isLift(B)) { edge(A.id, B.id); edge(B.id, A.id); continue; }
+    if (isLift(A) || isLift(B)) { if (G.liftStep(lows, A, B)) edge(A.id, B.id); if (G.liftStep(lows, B, A)) edge(B.id, A.id); continue; }
     if (Math.min(A.ceilH, B.ceilH) - Math.max(A.floorH, B.floorH) < HEADROOM) continue;
     if (B.floorH - A.floorH <= STEP) edge(A.id, B.id);
     if (A.floorH - B.floorH <= STEP) edge(B.id, A.id);

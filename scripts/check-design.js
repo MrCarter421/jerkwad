@@ -96,8 +96,8 @@ function model(map) {
     return !(pos === 4 || neg === 4);
   });
   // directed walk graph; key doors labelled
-  const liftTags = new Set(map.linedefs.filter(l => LIFTS.has(l.special) && l.tag).map(l => l.tag));
-  const isLift = (s) => !!(s.tag && liftTags.has(s.tag));
+  const lows = G.liftLows(map, LIFTS);
+  const isLift = (s) => lows.has(s.id);
   const fwd = new Map(), rev = new Map();
   const edge = (a, b, key) => {
     (fwd.get(a) || fwd.set(a, []).get(a)).push({ to: b, key });
@@ -110,7 +110,7 @@ function model(map) {
     if (DOORS.has(l.special)) { edge(A, B, null); edge(B, A, null); continue; }
     if (l.flags & 1) continue;
     if (A.ceilH <= A.floorH || B.ceilH <= B.floorH) continue;
-    if (isLift(A) || isLift(B)) { edge(A, B, null); edge(B, A, null); continue; }
+    if (isLift(A) || isLift(B)) { if (G.liftStep(lows, A, B)) edge(A, B, null); if (G.liftStep(lows, B, A)) edge(B, A, null); continue; }
     if (Math.min(A.ceilH, B.ceilH) - Math.max(A.floorH, B.floorH) < 56) continue;
     if (B.floorH - A.floorH <= 24) edge(A, B, null);
     if (A.floorH - B.floorH <= 24) edge(B, A, null);

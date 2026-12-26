@@ -7,7 +7,8 @@ description: Height in generated Doom levels as this repo builds it — the elev
 
 Companion to `doom-level-design` (what goes IN the rooms). This one is about the
 floors themselves. Built in V0.61; every rule names where it lives and which validator
-proves it. **Change a rule and its validator in the same commit** —
+proves it. Big outdoor country (lakes, canyons, castles) has its own skill since V0.64:
+`doom-landscapes`. **Change a rule and its validator in the same commit** —
 `scripts/check-heights.js` reads the built map, not the generator's bookkeeping.
 
 The one-line version: *rooms sit at different heights, corridors carry the difference
@@ -76,15 +77,21 @@ line the three apps show.
 ## 3. Stairs
 
 A corridor between floors more than 24 apart becomes: **door (its own room's floor) ·
-landing · treads · landing · door**.
+landing · treads · landing · door**. Since V0.64 the bottom landing is two pieces on one
+floor: a **vestibule** (8–16) at the door's +72, then a **lobby** with up to +120. A player
+is a box: running down, his heels are still on a tread 24 up when his front reaches the
+landing, and under a +72 ceiling that left 48 for a body of 56. Every flight with 32-deep
+treads was impassable downhill, and no sector-to-sector check could see it.
+**Rule: a +72 ceiling stays ≥ 40 clear of any floor above +16.**
 
 - Risers `[8, 16, 16, …, remainder]` (`stairRisers`). The 8 comes first because the low
   landing's ceiling is pinned at door height (+72): an 8 riser under it leaves 64, and a
   baron gets through.
 - Treads 32–64 deep (48 is typical), as deep as the corridor allows. Tighter flights
   (24, then 16) only when nothing else fits; `heightPlan` counts them as `tight`.
-- Ceilings: landings +72, treads +88 (capped at the top landing's ceiling) — anything
-  that fits the corridor fits the stairs.
+- Ceilings: vestibule and top landing +72, lobby and treads up to +120 (capped at the top
+  landing's ceiling) — anything that fits the corridor fits the stairs, and a player
+  dropping from tread to tread has nothing to hit his head on.
 - Treads are `STEP2` on the floor; risers are painted by the resolve pass.
 - A corridor with a failing light blinks on its **bottom landing only**. Every tread on
   its own timer is a strobe, not a mood.
@@ -216,7 +223,9 @@ Adding one — the rules `check-structures.js` holds every preset to:
    that tall too. Give everything that stands in it a sky ceiling.
 4. A sector nobody can reach is only allowed ≥ 128 above the highest walked floor (a
    tower top). Anything lower that cannot be reached is a bug.
-5. Put it in `FUSE_ISLAND` (deep terrain is kept whole or not at all when fused), the
+5. Steps carry `kind: 'step'`. The pass that gives pits a way out must skip them: until
+   V0.64 it stood a 64 × 32 block in the middle of all five flights of Terraced Heights.
+6. Put it in `FUSE_ISLAND` (deep terrain is kept whole or not at all when fused), the
    flat-yard list (corridors meet it at yard level), and `DIR_FORTS` if it is defensible
    ground — that is where the director puts a deathmatch power weapon.
 
@@ -261,6 +270,7 @@ From John Romero's documented rules for the original levels and the classic hand
 | Windows | pass 5a + stage B, `fusedDoorAtts`, `etherProposeWindows` | `check-heights.js` (WINDOWS), `check-void.js` |
 | Structures | `terraces`, `sunkencourt`, `stairSides` | `check-structures.js` (all three reliefs) |
 | Sky rim | `_skyRim`, `rimId`, `RIM_W`, `RIM_MAX`, `rimWidth`, 7a "SKY RIM on the grid", `courtWall` | `check-heights.js` (SKYLINE, all three styles), `check-structures.js`, `check-fusion.js`, `check-void.js` |
+| A player-sized box really gets there and back | vestibule / lobby, `scripts/lib/walk.js` | `check-walk.js` (every gap × rise, every preset, steep levels) |
 | Relief in the arena seed | `ARENA_RELIEFS`, `arenaReliefOfSeed`, `arenaSeedWithStyle` | `check-arena.js` F, `check-arena-flow.mjs` 1b |
 | Pinned floors, hostile heights | `clampElev`, `arenaSanitizeLevel` | `check-arena.js` F |
 | Editor controls | FLOOR ▼/▲, WINDOW link, relief button, EtherWad Relief | `check-editor-heights.mjs` |

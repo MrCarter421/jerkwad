@@ -80,16 +80,19 @@ workers/doom-relay — relay + lobby Worker (deploy once, see below)
 - **Size.** The rooms slider goes to 100. GENERATE shows the measured budget and PLAY
   is disabled if a level comes out over 100% — it would build and start, then lose
   collision at the far end. Measured at 100 rooms (blockmap, average and worst of 6
-  seeds, V0.62):
+  seeds, V0.62; steep re-measured in V0.64):
 
   | | flat | rolling | steep |
   |---|---|---|---|
-  | corridors | 91% (99) | 94% (101) | 97% (105) |
-  | mixed | 66% (73) | 66% (72) | 70% (74) |
-  | overlapped | 40% (44) | 41% (45) | 42% (52) |
+  | corridors | 91% (99) | 94% (101) | 90% (97) |
+  | mixed | 66% (73) | 66% (72) | 82% (87) |
+  | overlapped | 40% (44) | 41% (45) | 52% (57) |
 
   Stairs and galleries are extra lines, so terrain costs a few percent; at the very top
-  of the slider about one corridor seed in six with terrain lands just over. GENERATE rolls
+  of the slider about one rolling corridor seed in six lands just over. **Steep** levels are
+  built round up to four big landscapes (lakes, canyons, mountains, a dam, a castle), and
+  each costs what four to six rooms do — so in the corridor style, past 70 rooms, each
+  takes the place of up to six, and a 100-room steep level has about 76 rooms in it. GENERATE rolls
   again (up to three times) when that happens, and only then asks for fewer rooms, a
   flatter terrain or a more overlapped style.
 

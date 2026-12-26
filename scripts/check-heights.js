@@ -251,6 +251,9 @@ for (const relief of RELIEFS) {
         for (let k = 0; k + 1 < P.length; k++) {
           const a = P[k].s, n = P[k + 1].s, r = (n.floorH - a.floorH) * dir;
           st.risers++;
+          // the bottom landing is two pieces on one floor since V0.64: a short
+          // vestibule under the door's ceiling, then a lobby with headroom
+          if (r === 0 && P[k].kind === 'landing' && P[k + 1].kind === 'landing') continue;
           if (r <= 0) fail('a stair that does not climb', `${tag}: ${P[k].sec} ${a.floorH} -> ${n.floorH}`);
           if (r > STEP) fail('a riser taller than a step', `${tag}: ${P[k].sec} -> ${P[k + 1].sec}: ${r}`);
           if (Math.min(a.ceilH, n.ceilH) - Math.max(a.floorH, n.floorH) < HEADROOM) fail('a stair with no headroom', `${tag}: ${P[k].sec} -> ${P[k + 1].sec}`);
@@ -296,7 +299,14 @@ for (const relief of RELIEFS) {
     if (!rb.start) { fail('no start to walk from', tag); continue; }
     st.rooms += rb.total; st.roomsOk += rb.ok.length;
     // the same level built flat: height must never cost a room
-    const fb = G.arenaBuild(E, { seed, rooms: ROOMS, enemies: ROOMS * 2, mode, style: STYLE, relief: 'flat' });
+    // (the same ROOMS, that is: since V0.64 a steep layout deals landscapes and
+    // a flat one does not, so the same seed is no longer the same plan)
+    const sameRooms = () => {
+      const connections = b.lvl.connections.filter(c => c.kind !== 'window');
+      const m = E.generateShapeShifterMap(b.lvl.rooms, connections, b.things.filter(t => t.type === 1 || t.type === 32000), { seed });
+      return { map: m, lvl: { rooms: b.lvl.rooms, connections } };
+    };
+    const fb = relief === 'steep' ? sameRooms() : G.arenaBuild(E, { seed, rooms: ROOMS, enemies: ROOMS * 2, mode, style: STYLE, relief: 'flat' });
     const fr = roomsBothWays(fb.map, walkGraph(fb.map));
     if (STYLE === 'corridor' && rb.lost.length) fail('a room that cannot be walked to and back from', `${tag}: rooms ${rb.lost.join(',')}`);
     if (rb.ok.length < fr.ok.length) { st.worse++; fail('height cut off a room the flat level reaches', `${tag}: ${rb.ok.length} vs ${fr.ok.length} flat`); }

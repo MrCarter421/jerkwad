@@ -108,4 +108,23 @@ function voidLines(map) {
   }
   return out;
 }
-module.exports = { ROOT, loadEngine, mulberry32, arenaBuild, genLevel, voidLines };
+// Lifts as the walk graphs should see them (V0.64): sector id -> how low it
+// goes (the lowest floor beside it). A lift carries you to whatever is within
+// a step of either end. The graphs used to join it to everything it touched,
+// so the posts either side of a shaft counted as places you could go.
+function liftLows(map, specials) {
+  const sd = new Map(map.sidedefs.map(s => [s.id, s])), sec = new Map(map.sectors.map(s => [s.id, s]));
+  const tags = new Set(map.linedefs.filter(l => specials.has(l.special) && l.tag).map(l => l.tag)), low = new Map();
+  for (const l of map.linedefs) {
+    if (l.front === -1 || l.back === -1 || l.front == null || l.back == null) continue;
+    const A = sec.get(sd.get(l.front).sector), B = sec.get(sd.get(l.back).sector); if (!A || !B || A === B) continue;
+    for (const [s, n] of [[A, B], [B, A]]) if (s.tag && tags.has(s.tag) && s.ceilH > s.floorH) low.set(s.id, Math.min(low.has(s.id) ? low.get(s.id) : s.floorH, n.floorH));
+  }
+  return low;
+}
+// ...and whether you can step from sector A to B when either is a lift.
+function liftStep(low, A, B) {
+  const f = low.has(B.id) ? low.get(B.id) : B.floorH;
+  return f - A.floorH <= 24 && Math.min(A.ceilH, B.ceilH) - f >= 56;
+}
+module.exports = { liftLows, liftStep, ROOT, loadEngine, mulberry32, arenaBuild, genLevel, voidLines };

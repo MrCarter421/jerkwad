@@ -28,7 +28,8 @@ commit** — `scripts/check-design.js` is written independently of the director 
 ## 2. Progression
 
 - **The exit goes in the deepest room** of the connection graph, so the whole level is on
-  the way to it. Monster tier, group size and weapons ramp with depth (`tOf[room]`, 0…1).
+  the way to it. An outdoor landscape counts as 1.5 rooms deeper (V0.64): a summit is worth
+  finishing on, and the post stands on its goal, not in the middle of its lake. Monster tier, group size and weapons ramp with depth (`tOf[room]`, 0…1).
 - **The start room is clean** and nothing stands within 384 units of the start — overlapping
   rooms share one space, so "not in the start room" alone is not enough.
 - **Pacing breathes**: the first room after the start is gentle (×0.5), every third depth
@@ -99,7 +100,7 @@ so skills 1–2 see 60 % and 4–5 see 140 % — exactly, level-wide. Pickups ar
 
 (Floor heights, stairs, lifts, windows and terraces have their own skill since V0.61:
 `.claude/skills/doom-verticality/SKILL.md`. Read it before touching anything that
-changes a floor.)
+changes a floor. Lakes, canyons, mountains, castles: `doom-landscapes`, V0.64.)
 
 - Height is advantage; make reaching it a choice. Low cover (≈ 40) stops shots without
   hiding a standing player. Never cover dead centre — that is where a start lands.

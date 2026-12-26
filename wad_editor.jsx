@@ -1175,7 +1175,874 @@ const SHAPESHIFTER_PRESETS = [
   // under two towers, and a hall whose floor is a court sunk below a gallery.
   { id: 'terraces',    label: 'Terraced Heights', type: 'square', w: 1408, h: 1152, feature: 'terraces' },
   { id: 'sunkencourt', label: 'Sunken Court', type: 'square',  w: 1024, h: 1024, feature: 'sunkencourt' },
+  // V0.64 — landscapes (see LANDSCAPES below). `land` marks them: they are
+  // several times the size of anything above, so the automatic layouts deal
+  // them out deliberately instead of drawing them from the pool.
+  { id: 'greatlake',   label: 'Great Lake',   type: 'square',  w: 2048, h: 1792, feature: 'greatlake', land: true },
+  { id: 'canyon',      label: 'River Canyon', type: 'square',  w: 2560, h: 1664, feature: 'canyon', land: true },
+  { id: 'mountain',    label: 'The Mountain', type: 'square',  w: 2048, h: 2048, feature: 'mountain', land: true },
+  { id: 'reservoir',   label: 'The Dam',      type: 'square',  w: 2560, h: 1920, feature: 'reservoir', land: true },
+  { id: 'castle',      label: 'Castle',       type: 'square',  w: 2048, h: 2048, feature: 'castle', land: true },
+  { id: 'spire',       label: 'The Spire',    type: 'square',  w: 1280, h: 1280, feature: 'spire', land: true },
+  { id: 'greathall',   label: 'Great Hall',   type: 'square',  w: 1664, h: 1280, feature: 'greathall', land: true },
 ];
+// ============================================================================
+// LANDSCAPES (V0.64) — lakes, canyons, mountains, a dam, a castle, a spire.
+//
+// Everything a room could have in it before this was a rectangle or a
+// column. That is how you build furniture, not country. A landscape is a map
+// of the whole floor instead: a lattice of 32-unit cells, each belonging to
+// one STYLE (a height, a floor, the rock its cliffs are made of), painted
+// with noise, sets and distances, then drawn as the outlines between styles
+// with the corners cut at 45 degrees, so a shore curves and a hill has
+// contours. The generator draws it inside the room's own yard, exactly, both
+// for a room on its own and (through a hole in the grid) for a fused one.
+//
+// What the shapes are for comes from measuring two hand-made maps with big
+// outdoors (HOOVER.WAD and a valley built in this editor): one space joined
+// up under one sky several times the size of our largest yard, a quarter to a
+// third of the ground water, and — the thing you remember — long edges to
+// stand on with 250 to 350 of air below them. Nothing of theirs is copied;
+// the numbers are what these are drawn to.
+//
+// Rules every landscape keeps:
+//   YARD    everything outside the painting is level ground at the room's own
+//           floor, LAND_RING wide or more, so doors, windows, pads and seams
+//           meet flat floor whatever is in the middle
+//   STAIRS  a riser is 16 (24 at most), a tread 32 or more, a flight 96 wide
+//   RETURN  landSettle() walks the finished cells: ground a player can drop
+//           onto but not leave is pushed down to the ground beside it, and a
+//           place that is MEANT to be reached and is not fails the painting
+//   CLOSED  a building with an inside is a solid block to the sky's eye:
+//           floor = ceiling = roof under F_SKY1, or its walls would be drawn
+//           all the way up (see "sky rim")
+// Own dice (one number drawn from the generator's), no reads of anything
+// outside: same room, same seed, same land on every machine.
+// ============================================================================
+const LAND_C = 32, LAND_RING = 128;
+// rim: height of the yard's own wall. top: tallest thing above the floor.
+// min: the smallest room it still makes sense in.
+const LAND_FEATURES = {
+  greatlake: { rim: 192, sky: 720, minW: 1536, minH: 1408 },
+  canyon:    { rim: 192, sky: 608, minW: 1792, minH: 1408 },
+  mountain:  { rim: 192, sky: 800, minW: 1664, minH: 1664 },
+  reservoir: { rim: 224, sky: 640, minW: 2048, minH: 1536 },
+  castle:    { rim: 176, sky: 736, minW: 1792, minH: 1792 },
+  spire:     { rim: 176, sky: 832, minW: 1152, minH: 1152 },
+  greathall: { rim: 0,   sky: 0,   minW: 1408, minH: 1152, roof: 352 },
+};
+const isLand = (f) => Object.prototype.hasOwnProperty.call(LAND_FEATURES, f);
+
+// feature, room size, R = its dice, wall = the room's palette, isFree(x, y) =
+// may the cell centred there (relative to the room's middle) be painted.
+// Returns { nx, ny, x0, y0, lab, styles, goal } or null (stay a plain yard).
+function paintLand(feature, w, h, R, isFree, themeIn) {
+  const C = LAND_C;
+  // The lattice sits on the world's 32 grid, like everything else.
+  const nx0 = Math.floor(w / 64) * 2, ny0 = Math.floor(h / 64) * 2;
+  const swap = h > w;                          // u = the long axis, always
+  const nu = swap ? ny0 : nx0, nv = swap ? nx0 : ny0, N = nu * nv;
+  const flipU = R() < 0.5, flipV = R() < 0.5;
+  const toI = (u, v) => { const a = flipU ? nu - 1 - u : u, b = flipV ? nv - 1 - v : v; return swap ? [b, a] : [a, b]; };
+  const x0 = -nx0 * C / 2, y0 = -ny0 * C / 2;
+  const at = (u, v) => u * nv + v;
+  const inB = (u, v) => u >= 0 && v >= 0 && u < nu && v < nv;
+  const free = new Uint8Array(N);
+  for (let u = 0; u < nu; u++) for (let v = 0; v < nv; v++) {
+    const [i, j] = toI(u, v);
+    free[at(u, v)] = isFree(x0 + (i + 0.5) * C, y0 + (j + 0.5) * C) ? 1 : 0;
+  }
+  const pick = (a) => a[Math.floor(R() * a.length)];
+  const rnd = (a, b) => a + Math.floor(R() * (b - a + 1));
+  // ---- sets of cells
+  const set = () => new Uint8Array(N);
+  const each = (fn) => { for (let u = 0; u < nu; u++) for (let v = 0; v < nv; v++) fn(u, v, u * nv + v); };
+  const or = (a, b) => { const o = set(); for (let k = 0; k < N; k++) o[k] = a[k] | b[k]; return o; };
+  const sub = (a, b) => { const o = set(); for (let k = 0; k < N; k++) o[k] = a[k] && !b[k] ? 1 : 0; return o; };
+  const and = (a, b) => { const o = set(); for (let k = 0; k < N; k++) o[k] = a[k] & b[k]; return o; };
+  const rect = (s, u0, u1, v0, v1, on = 1) => { for (let u = Math.max(0, u0); u <= Math.min(nu - 1, u1); u++) for (let v = Math.max(0, v0); v <= Math.min(nv - 1, v1); v++) s[at(u, v)] = on; return s; };
+  // grow by m cells, square (two running passes, so it costs the same at any m)
+  const grow = (s, m) => {
+    const t = set(), o = set();
+    for (let v = 0; v < nv; v++) { let last = -1e9; for (let u = 0; u < nu; u++) { if (s[at(u, v)]) last = u; if (u - last <= m) t[at(u, v)] = 1; } last = 1e9; for (let u = nu - 1; u >= 0; u--) { if (s[at(u, v)]) last = u; if (last - u <= m) t[at(u, v)] = 1; } }
+    for (let u = 0; u < nu; u++) { let last = -1e9; for (let v = 0; v < nv; v++) { if (t[at(u, v)]) last = v; if (v - last <= m) o[at(u, v)] = 1; } last = 1e9; for (let v = nv - 1; v >= 0; v--) { if (t[at(u, v)]) last = v; if (last - v <= m) o[at(u, v)] = 1; } }
+    return o;
+  };
+  const inv = (s) => { const o = set(); for (let k = 0; k < N; k++) o[k] = s[k] ? 0 : 1; return o; };
+  const shrink = (s, m) => inv(grow(inv(s), m));
+  const within = (s, t) => { for (let k = 0; k < N; k++) if (s[k] && !t[k]) return false; return true; };
+  const count = (s) => { let n = 0; for (let k = 0; k < N; k++) n += s[k]; return n; };
+  // Smooth noise, -1 .. 1, one bump every `s` cells. Sampled on 64-unit
+  // blocks: a coast of 32-unit steps is a lot of lines and reads as fuzz.
+  const noise = (s) => {
+    const W = Math.ceil(nu / s) + 3, H = Math.ceil(nv / s) + 3, g = new Float64Array(W * H);
+    for (let k = 0; k < g.length; k++) g[k] = R() * 2 - 1;
+    const f = (t) => t * t * (3 - 2 * t);
+    return (u, v) => { const a = ((u >> 1) * 2 + 1) / s, b = ((v >> 1) * 2 + 1) / s, i = Math.floor(a), j = Math.floor(b), p = f(a - i), q = f(b - j);
+      const z = (x, y) => g[Math.min(W - 1, x) * H + Math.min(H - 1, y)];
+      return (z(i, j) * (1 - p) + z(i + 1, j) * p) * (1 - q) + (z(i, j + 1) * (1 - p) + z(i + 1, j + 1) * p) * q; };
+  };
+  const mid = (u) => (u >> 1) * 2 + 1;         // the middle of a cell's block
+  const blob = (cu, cv, ru, rv, amp, n) => { const s = set(); each((u, v, k) => { const a = (mid(u) - cu) / ru, b = (mid(v) - cv) / rv; if (Math.sqrt(a * a + b * b) < 1 + amp * n(u, v)) s[k] = 1; }); return s; };
+  // ---- styles
+  const lab = new Int16Array(N);               // 0 = the yard
+  const styles = [{ dh: 0 }];
+  const byKey = new Map();
+  const style = (dh, floorTex, riser, more = {}) => {
+    const key = more.unique ? null : JSON.stringify([dh, floorTex, riser, more]);
+    if (key && byKey.has(key)) return byKey.get(key);
+    styles.push({ dh, floorTex, riser, ...more });
+    if (key) byKey.set(key, styles.length - 1);
+    return styles.length - 1;
+  };
+  const paint = (s, l) => { for (let k = 0; k < N; k++) if (s[k]) lab[k] = l; };
+  const must = [];                             // [u, v]: a player has to be able to get here
+  let goal = null;                             // the best place in it, for an exit
+  const theme = themeIn || pick(LAND_THEMES);
+  const { ground, high, cliff, bed, water, stone, block, plank } = theme;
+  const step = (dh) => style(dh, stone, block, { kind: 'step' });
+  // A FLIGHT along a straight edge. The high ground H gets a rectangle of
+  // fill behind the flight so there is an edge to be straight along; the
+  // flight lies outside it, `wide` cells across, one tread a cell, and ends
+  // on a landing of high ground. dir: which way it climbs. side: which side
+  // of H it runs along ('+v' '-v' '+u' '-u'). Returns { run, h: Set } where
+  // run = every cell of flight and landing, or null.
+  const along = (side) => {
+    const s = side[0] === '+' ? 1 : -1, vert = side[1] === 'v';
+    return vert ? { s, P: nu, Q: nv, k: (p, q) => at(p, s > 0 ? q : nv - 1 - q), ok: (p, q) => inB(p, q) }
+                : { s, P: nv, Q: nu, k: (p, q) => at(s > 0 ? q : nu - 1 - q, p), ok: (p, q) => inB(q, p) };
+  };
+  const flight = (H, side, p0, climb, rise, wide, dhLow, plateau, treadLen = 1) => {
+    const A = along(side), n = Math.ceil(rise / 16) - 1, land = 3, L = n * treadLen + land;
+    if (p0 < 0 || p0 + L > A.P) return null;
+    let q1 = -1;                               // the outermost row of H in this stretch
+    let qc = Infinity;                         // ...and the innermost, to fill from
+    for (let p = p0; p < p0 + L; p++) { let top = -1; for (let q = A.Q - 1; q >= 0; q--) if (H[A.k(p, q)]) { top = q; break; } if (top > q1) q1 = top; if (top >= 0 && top < qc) qc = top; }
+    if (q1 < 0 || q1 + wide >= A.Q) return null;
+    const run = set(), cells = [], uv = (p, q) => { const k = A.k(p, q); return [Math.floor(k / nv), k % nv]; };
+    const footP = climb > 0 ? p0 - 2 : p0 + L + 1, topP = climb > 0 ? p0 + L - 2 : p0 + 1;
+    if (footP < 0 || footP >= A.P) return null;
+    for (let p = p0; p < p0 + L; p++) {
+      for (let q = Math.min(qc, q1); q <= q1; q++) H[A.k(p, q)] = 1;
+      const m = climb > 0 ? p - p0 : p0 + L - 1 - p;           // 0 at the foot
+      const isLand = m >= n * treadLen;
+      for (let q = q1 + 1; q <= q1 + wide; q++) { const k = A.k(p, q); run[k] = 1; if (isLand) H[k] = 1; else cells.push([k, dhLow + 16 * (Math.floor(m / treadLen) + 1)]); }
+    }
+    // nothing of H may stand in front of the bottom step
+    for (let a = 1; a <= 3; a++) { const p = climb > 0 ? p0 - a : p0 + L - 1 + a; if (p < 0 || p >= A.P) return null; for (let q = q1 + 1; q <= q1 + wide; q++) H[A.k(p, q)] = 0; }
+    return { run, cells, foot: uv(footP, q1 + 2), top: uv(topP, q1 + 2) };
+  };
+  // A SHAFT with a lift in it, 64 square, let into the edge of high ground H
+  // from the low side, with a post either side so it reads as a machine and
+  // nobody walks into the shaft from beside it. Same frame as flight().
+  const liftNo = { n: 0 };
+  const hoist = (H, side, p, dhHigh) => {
+    const A = along(side);
+    if (p < 2 || p + 3 >= A.P) return null;
+    let q1 = -1, qc = Infinity;
+    for (let a = p - 2; a <= p + 3; a++) { let top = -1; for (let q = A.Q - 1; q >= 0; q--) if (H[A.k(a, q)]) { top = q; break; } if (top > q1) q1 = top; if (top >= 0 && top < qc) qc = top; }
+    if (q1 < 0 || q1 + 6 >= A.Q) return null;
+    for (let a = p - 2; a <= p + 3; a++) for (let q = Math.min(qc, q1); q <= q1; q++) H[A.k(a, q)] = 1;
+    const cab = [], posts = [], all = set();
+    for (let a = p - 1; a <= p + 2; a++) for (let q = q1 + 1; q <= q1 + 2; q++) { const k = A.k(a, q); all[k] = 1; (a === p || a === p + 1 ? cab : posts).push(k); }
+    const front = set();
+    for (let a = p - 1; a <= p + 2; a++) for (let q = q1 + 3; q <= q1 + 6; q++) front[A.k(a, q)] = 1;
+    const label = style(dhHigh, 'STEP1', 'SUPPORT2', { kind: 'lift', lift: ++liftNo.n, unique: true, light: 32 });
+    return { all, front, stand: (() => { const k = A.k(p, q1 + 5); return [Math.floor(k / nv), k % nv]; })(), draw: () => { const post = style(dhHigh + 40, 'CEIL5_2', 'SUPPORT3', { kind: 'post' }); for (const k of posts) lab[k] = post; for (const k of cab) lab[k] = label; } };
+  };
+  // A free-standing TOWER: a square deck `n` cells a side at height dh, a
+  // hoist let into the middle of one face, a stub of parapet at each corner.
+  const tower = (u0, v0, n, dh, base, side, tex) => {
+    const deck = set(); rect(deck, u0, u0 + n - 1, v0, v0 + n - 1);
+    paint(deck, style(dh, stone, tex || block, { kind: 'deck' }));
+    const m = (n >> 1) - 1, par = style(dh + 40, 'CEIL5_2', tex || block, { kind: 'parapet' });
+    for (const [a, b] of [[0, 0], [n - 1, 0], [0, n - 1], [n - 1, n - 1]]) lab[at(u0 + a, v0 + b)] = par;
+    const label = style(dh, 'STEP1', 'SUPPORT2', { kind: 'lift', lift: ++liftNo.n, unique: true, light: 32 });
+    for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) {
+      const [x, y] = side === '-v' ? [m + a, b] : side === '+v' ? [m + a, n - 1 - b] : side === '-u' ? [b, m + a] : [n - 1 - b, m + a];
+      lab[at(u0 + x, v0 + y)] = label;
+    }
+    // stand in the middle of what is left of the deck
+    must.push(side === '-v' ? [u0 + m, v0 + n - 3] : side === '+v' ? [u0 + m, v0 + 2] : side === '-u' ? [u0 + n - 3, v0 + m] : [u0 + 2, v0 + m]);
+    return deck;
+  };
+  // A BUILDING you can go into: walls two cells thick, solid to the sky (see
+  // CLOSED), doorways 3 cells wide in the sides asked for, slits to look out
+  // of. dh = the ground it stands on, roof = the top of its walls.
+  const building = (u0, u1, v0, v1, dh, roof, doors, tex, ceil = 144) => {
+    const slab = style(roof, 'CEIL5_1', tex, { kind: 'slab', closed: true });
+    const inner = style(dh, plank, tex, { kind: 'inside', ceil: dh + ceil, ceilTex: 'CEIL5_1', upper: tex, light: -48 });
+    const s = set(); rect(s, u0, u1, v0, v1); paint(s, slab);
+    const s2 = set(); rect(s2, u0 + 2, u1 - 2, v0 + 2, v1 - 2); paint(s2, inner);
+    const bay = style(dh, stone, tex, { kind: 'bay', ceil: roof, upper: tex, light: 0 });
+    const throat = style(dh, stone, tex, { kind: 'throat', ceil: dh + 96, ceilTex: 'CEIL5_1', upper: tex, light: -16 });
+    const sill = style(dh + 32, stone, tex, { kind: 'slitout', ceil: roof, upper: tex, light: 0 });
+    const slit = style(dh + 32, stone, tex, { kind: 'slit', ceil: dh + 104, ceilTex: 'CEIL5_1', upper: tex, light: -16 });
+    const cut = (side, c, wide, outer, innerL) => {
+      for (let a = 0; a < wide; a++) for (let b = 0; b < 2; b++) {
+        const [u, v] = side === '-v' ? [c + a, v0 + b] : side === '+v' ? [c + a, v1 - b] : side === '-u' ? [u0 + b, c + a] : [u1 - b, c + a];
+        lab[at(u, v)] = b ? innerL : outer;
+      }
+    };
+    for (const side of ['-v', '+v', '-u', '+u']) {
+      const lo = side[1] === 'v' ? u0 : v0, hi = side[1] === 'v' ? u1 : v1, c = lo + ((hi - lo + 1) >> 1) - 1;
+      if (doors.includes(side)) cut(side, c, 3, bay, throat);
+      if (hi - lo >= 13) for (const x of [lo + 3, hi - 4]) if (Math.abs(x - c) > 4) cut(side, x, 2, sill, slit);
+    }
+    must.push([(u0 + u1) >> 1, (v0 + v1) >> 1]);
+    return { inner, slab };
+  };
+  // Loose rock: single 64 blocks well inside open ground of one style.
+  const boulders = (on, n, lo, hi, tex) => {
+    const ok = shrink(on, 5); let left = n;
+    for (let t = 0; t < n * 14 && left; t++) {
+      const u = rnd(1, (nu >> 1) - 2) * 2, v = rnd(1, (nv >> 1) - 2) * 2, k = at(u, v);
+      if (!ok[k] || !ok[at(u + 1, v + 1)]) continue;
+      const base = styles[lab[k]].dh;
+      rect(ok, u - 4, u + 5, v - 4, v + 5, 0);
+      const big = R() < 0.4, l = style(base + rnd(lo, hi) * 8, high, tex || cliff, { kind: 'rock' });
+      const s = set(); rect(s, u, u + (big ? 3 : 1), v, v + 1); if (big && !within(s, on)) continue;
+      paint(s, l); left--;
+    }
+  };
+  // The middle of the biggest clear square: where a painting goes when part
+  // of the room has been taken by another.
+  const heart = () => {
+    let best = -1, bu = nu >> 1, bv = nv >> 1, s = free;
+    const depth = new Int16Array(N);
+    for (let m = 0; m < 64; m++) { let any = false; for (let k = 0; k < N; k++) if (s[k]) { depth[k] = m; any = true; } if (!any) break; s = shrink(s, 1); }
+    each((u, v, k) => { const e = depth[k] * 1000 - Math.sqrt((u - nu / 2) * (u - nu / 2) + (v - nv / 2) * (v - nv / 2)); if (free[k] && e > best) { best = e; bu = u; bv = v; } });
+    // eu, ev: how far the ground is clear to BOTH sides along each axis
+    const run = (du, dv) => { let n = 0; while (inB(bu + du * (n + 1), bv + dv * (n + 1)) && free[at(bu + du * (n + 1), bv + dv * (n + 1))]) n++; return n; };
+    return { u: bu, v: bv, r: best < 0 ? 0 : depth[at(bu, bv)] + 1, eu: Math.min(run(1, 0), run(-1, 0)), ev: Math.min(run(0, 1), run(0, -1)) };
+  };
+  // a clear a x b patch of a set (with `pad` cells of it all round)
+  const spot = (on, a, b, pad = 0) => {
+    for (let t = 0; t < 60; t++) {
+      const u = rnd(0, nu - a - 1), v = rnd(0, nv - b - 1); let good = true;
+      for (let x = u - pad; x < u + a + pad && good; x++) for (let y = v - pad; y < v + b + pad; y++) if (!inB(x, y) || !on[at(x, y)]) { good = false; break; }
+      if (good) return [u, v];
+    }
+    return null;
+  };
+  const grow1 = (s, u, v, m) => { for (let a = u - m; a <= u + m; a++) for (let b = v - m; b <= v + m; b++) if (inB(a, b) && s[at(a, b)]) return true; return false; };
+  // A MASSIF: K shelves, worked out from the top down, because each shelf has
+  // to be big enough for the one on it, the flight up to that one, and room
+  // to walk past both. rise[0] is the lowest shelf. Returns null if it does
+  // not fit the free ground.
+  const massif = (cu, cv, { K, rise, ru, rv, spread, amp, crag }) => {
+    const n = noise(8), sides = ['+v', '+u', '-v', '-u'], off = rnd(0, 3), turn = R() < 0.5 ? 1 : 3;
+    const tops = []; let h = 0; for (const x of rise) tops.push(h += x);
+    let S = blob(cu, cv, ru, rv, amp, n); const lv = [];
+    for (let k = K - 1; k >= 0; k--) {
+      const low = k ? tops[k - 1] : 0, side = sides[(off + k * turn) % 4], vert = side[1] === 'v';
+      const len = Math.ceil(rise[k] / 16) - 1 + 3, p = (vert ? cu : cv) - (len >> 1) + rnd(-1, 1);
+      const f = flight(S, side, p, R() < 0.5 ? 1 : -1, rise[k], 3, low);
+      if (!f) return null;
+      lv.unshift({ S, f, dh: tops[k] });
+      if (k) { const g = (K - k) * spread; S = or(blob(cu, cv, ru + g, rv + g, amp * 0.8, n), grow(or(S, f.run), 4)); }
+    }
+    const foot = or(lv[0].S, lv[0].f.run);
+    if (!within(foot, free)) return null;
+    const draw = () => {
+      let flights = set(); for (const l of lv) flights = or(flights, l.f.run);
+      const keep = grow(flights, 3), n3 = noise(5);
+      lv.forEach((l, k) => {
+        paint(l.S, style(l.dh, k === K - 1 ? high : k % 2 ? ground : high, cliff, { kind: 'shelf', light: k >= K / 2 ? 16 : 0 }));
+        for (const [c, dh] of l.f.cells) lab[c] = step(dh);
+        must.push(l.f.top);
+      });
+      // half-height outcrops against the cliffs, where the shelf below is
+      // wide enough to spare the floor
+      lv.forEach((l, k) => {
+        const under = k ? lv[k - 1].S : null, lowDh = k ? lv[k - 1].dh : 0, on = under ? shrink(under, 3) : and(free, shrink(free, 1));
+        const s = set(); const g = grow(l.S, 2);
+        each((u, v, c) => { if (g[c] && !l.S[c] && on[c] && !keep[c] && n3(u, v) > 0.12) s[c] = 1; });
+        paint(s, style(lowDh + Math.round((l.dh - lowDh) * 0.55 / 8) * 8, high, cliff, { kind: 'ledge' }));
+      });
+      // what makes a hill a mountain: bare rock on the back half of the summit
+      if (crag) { const t = lv[K - 1], in2 = shrink(t.S, 2), s = set(), dv = summit[1] > cv ? -1 : 1;
+        each((u, v, c) => { if (in2[c] && !keep[c] && (v - cv) * dv >= 1 && n3(v, u) > -0.55) s[c] = 1; });
+        paint(s, style(t.dh + 128, high, cliff, { kind: 'crag' })); const s2 = shrink(s, 1); paint(s2, style(t.dh + 200, high, cliff, { kind: 'crag' })); }
+    };
+    const top = lv[K - 1].f.top, summit = [Math.round((top[0] + cu) / 2), Math.round((top[1] + cv) / 2)];
+    return { foot, draw, summit };
+  };
+  const ok = LAND_PAINTERS[feature] && LAND_PAINTERS[feature]({ nu, nv, N, R, pick, rnd, at, free, set, each, or, sub, and, rect, grow, shrink, inv, within, count, noise,
+    mid, blob, lab, styles, style, paint, must, theme, step, flight, hoist, tower, building, boulders, heart, spot, grow1, massif,
+    goal: (u, v) => { goal = [u, v]; } });
+  if (!ok) return null;
+  for (let k = 0; k < N; k++) if (lab[k] && !free[k]) return null;       // it ran out of the room
+  for (let k = 0; ; k++) {
+    if (k === 6 || !landSettle(lab, styles, nu, nv, must, free)) return null;
+    const n = landSnug(lab, styles, nu, nv, free);
+    if (n < 0) return null;
+    if (!n) break;
+  }
+  // back to the world's axes
+  const out = new Int16Array(nx0 * ny0);
+  each((u, v, k) => { const [i, j] = toI(u, v); out[i * ny0 + j] = lab[k]; });
+  let g = null;
+  if (goal) { const [i, j] = toI(goal[0], goal[1]); g = { x: x0 + (i + 0.5) * C, y: y0 + (j + 0.5) * C }; }
+  return { nx: nx0, ny: ny0, x0, y0, lab: out, styles, goal: g, theme };
+}
+// Themes: ground / high ground / river bed flats, water, the rock of the
+// cliffs, dressed stone (floor and wall) and boards. Doom II names only.
+// Picked by measured colour (freedoom2.wad averages): the ground and the
+// cliff beside it differ by 25 or more in brightness, or you cannot see where
+// a shelf ends until you have walked off it.
+const LAND_THEMES = [
+  { ground: 'GRASS1', high: 'RROCK20', bed: 'MFLR8_4', water: 'FWATER1', cliff: 'SP_ROCK1', stone: 'FLAT5_4', block: 'STONE2', plank: 'FLAT5_2', wall: 'SP_ROCK1' },
+  { ground: 'MFLR8_3', high: 'RROCK11', bed: 'RROCK17', water: 'FWATER1', cliff: 'TANROCK5', stone: 'FLAT1', block: 'BIGBRIK2', plank: 'FLAT5_2', wall: 'TANROCK3' },
+  { ground: 'RROCK17', high: 'RROCK09', bed: 'MFLR8_4', water: 'FWATER1', cliff: 'TANROCK2', stone: 'FLAT19', block: 'STONE6', plank: 'CEIL1_1', wall: 'TANROCK8' },
+  { ground: 'RROCK13', high: 'MFLR8_1', bed: 'MFLR8_4', water: 'FWATER1', cliff: 'ZIMMER8', stone: 'FLAT19', block: 'GRAY7', plank: 'FLAT5_1', wall: 'ZIMMER8' },
+  { ground: 'RROCK11', high: 'GRASS1', bed: 'MFLR8_2', water: 'FWATER1', cliff: 'ZIMMER3', stone: 'FLAT5_4', block: 'BIGBRIK1', plank: 'FLAT5_5', wall: 'ZIMMER4' },
+];
+const LAND_PAINTERS = {
+  // THE GREAT LAKE. Most of the room is water you can wade; an island with a
+  // lighthouse (a lift up to its gallery) reached by a boardwalk; a crag over
+  // the shore with a path up it.
+  greatlake(L) {
+    const { free, R, theme, rnd } = L, c = L.heart();
+    if (c.r < 16) return false;
+    const n = L.noise(11), f1 = L.shrink(free, 1);
+    // the crag stands at one end of the long axis, the island toward the other
+    const end = R() < 0.5 ? 1 : -1;
+    const crag = L.massif(c.u + end * Math.round(c.eu * 0.62), c.v + (R() < 0.5 ? 1 : -1) * Math.round(c.ev * 0.42), { K: 2, rise: [64, 64], ru: 6, rv: 5, spread: 4.5, amp: 0.2 });
+    const keep = crag ? L.grow(crag.foot, 4) : L.set();
+    // (a rounded box rather than an oval: it fills the room it has been given)
+    const basin = L.set();
+    L.each((u, v, k) => { const a = Math.abs(L.mid(u) - c.u) / (c.eu * 0.98), b = Math.abs(L.mid(v) - c.v) / (c.ev * 0.98), m = 1 + 0.2 * n(u, v); if (a * a * a + b * b * b < m * m * m) basin[k] = 1; });
+    const water = L.sub(L.and(basin, f1), keep);
+    const iu = c.u - end * Math.round(c.eu * 0.24), iv = c.v + rnd(-2, 2);
+    const isle = L.blob(iu, iv, 10, 9, 0.16, L.noise(7));
+    if (!L.within(L.grow(isle, 2), free)) return false;
+    const beach = L.sub(L.and(L.grow(water, 1), f1), keep);
+    L.paint(beach, L.style(-8, theme.bed, theme.cliff));
+    const wet = L.style(-16, theme.water, theme.cliff, { kind: 'water', light: -8 });
+    L.paint(water, wet);
+    L.paint(L.and(L.grow(isle, 1), f1), L.style(-8, theme.bed, theme.cliff));
+    L.paint(isle, L.style(0, theme.high, theme.cliff));
+    // boardwalk: from the island to the nearer long shore
+    const dv = iv > c.v ? 1 : -1, pl = L.set();
+    for (let v = iv; v > 3 && v < L.nv - 4; v += dv) { L.rect(pl, iu - 1, iu + 2, v, v); if (Math.abs(v - iv) > 9 && !water[L.at(iu, v)] && !beach[L.at(iu, v)]) break; }
+    L.paint(L.sub(L.and(L.sub(pl, isle), free), keep), L.style(0, theme.plank, 'WOOD5', { kind: 'plank' }));
+    // rocks that break the water, never where the boards run
+    L.boulders(L.sub(water, L.grow(L.or(pl, isle), 2)), rnd(4, 8), 4, 9);
+    if (crag) crag.draw();
+    L.tower(iu - 3, iv - 3, 6, 224 + 16 * rnd(0, 3), 0, dv > 0 ? '-v' : '+v', theme.block);
+    L.goal(iu + 7, iv);
+    return true;
+  },
+
+  // THE CANYON. A gash 224 deep the length of the room, a river in the
+  // bottom of it, ledges down its walls. One natural bridge crosses it, so
+  // there are two canyons: a path cut into the wall goes down into one, a
+  // hoist into the other. The rim all round is the high ground.
+  canyon(L) {
+    const { nu, nv, at, free, R, theme, rnd } = L, c = L.heart();
+    if (c.r < 14 || c.eu < 26) return false;
+    const DEEP = -(208 + 16 * rnd(0, 3)), n1 = L.noise(13), n2 = L.noise(9), n3 = L.noise(6);
+    const u0 = c.u - c.eu + 1, u1 = c.u + c.eu - 1, span = Math.min(c.ev - 2, 14);
+    const mid = (u) => c.v + n1(u, 0) * (c.ev - span + 2);
+    const line = new Float64Array(nu); for (let u = 0; u < nu; u++) line[u] = mid(u);
+    let F = L.set();
+    L.each((u, v, k) => {
+      const e = Math.min(u - u0, u1 - u); if (e < 0) return;
+      const taper = e >= 10 ? 1 : 0.45 + 0.055 * e;
+      if (Math.abs(L.mid(v) - line[(u >> 1) * 2]) < (span - 2 + 2.4 * n2(u, v)) * taper) F[k] = 1;
+    });
+    F = L.and(F, L.shrink(free, 1));
+    const lowRim = L.set(), highRim = L.set();
+    L.each((u, v, k) => { if (!F[k]) (v < line[(u >> 1) * 2] ? lowRim : highRim)[k] = 1; });
+    // the bridge, a little off the middle
+    const ub = c.u + rnd(-3, 3), bridge = L.set(); L.rect(bridge, ub - 3, ub + 2, 0, nv - 1);
+    const B = L.and(bridge, F);
+    // ways down
+    const flip = R() < 0.5, runs = [];
+    const place = (lo, hi, kind, up) => {
+      const H = up ? highRim : lowRim, side = up ? '-v' : '+v';
+      for (let t = 0; t < 10; t++) {
+        const len = kind === 'path' ? Math.ceil(-DEEP / 16) + 2 : 4;
+        const p = rnd(lo, hi - len); if (hi - len < lo) return null;
+        const h = H.slice(), r = kind === 'path' ? L.flight(h, side, p, R() < 0.5 ? 1 : -1, -DEEP, 3, DEEP) : L.hoist(h, side, p, 0);
+        if (!r) continue;
+        const cells = kind === 'path' ? r.run : L.or(r.all, r.front);
+        // it must stand in the canyon, with floor beside it, and not cut it in two
+        const room = L.grow(cells, 3), other = up ? lowRim : highRim;
+        if (!L.within(cells, L.and(free, L.sub(L.inv(other), B)))) continue;
+        let clash = false; for (let k = 0; k < L.N; k++) if (room[k] && (other[k] || bridge[k])) { clash = true; break; }
+        if (clash || runs.some(q => L.count(L.and(q.zone, room)))) continue;
+        for (let k = 0; k < L.N; k++) H[k] = h[k];
+        runs.push({ kind, r, cells, zone: room, H }); return r;
+      }
+      return null;
+    };
+    const A = [u0 + 3, ub - 5], Z = [ub + 5, u1 - 3];
+    if (!place(...(flip ? A : Z), 'path', R() < 0.5)) return false;
+    if (!place(...(flip ? Z : A), 'lift', R() < 0.5)) return false;
+    place(...(flip ? Z : A), 'path', R() < 0.5);
+    // the floor is what is left, plus the ground in front of every way down
+    let zone = L.set(); for (const q of runs) zone = L.or(zone, q.zone);
+    F = L.sub(L.sub(L.sub(F, lowRim), highRim), B);
+    for (const q of runs) F = L.or(F, L.and(L.sub(q.cells, q.H), free));
+    const floor = L.style(DEEP, theme.bed, theme.cliff, { light: -16 });
+    L.paint(F, floor);
+    // ledges: the walls step down where the noise says so
+    const e1 = L.shrink(F, 2), e2 = L.shrink(F, 4), ledge = L.set(), low = L.set();
+    L.each((u, v, k) => { if (!F[k] || zone[k]) return; const z = n3(u, v); if (!e1[k] && z > -0.1) ledge[k] = 1; else if (!e2[k] && z > 0.15) low[k] = 1; });
+    L.paint(ledge, L.style(Math.round(DEEP * 0.4 / 8) * 8, theme.high, theme.cliff, { kind: 'ledge' }));
+    L.paint(low, L.style(Math.round(DEEP * 0.72 / 8) * 8, theme.high, theme.cliff, { kind: 'ledge' }));
+    // the river
+    const river = L.set(), clear = L.sub(L.sub(L.shrink(F, 1), L.or(ledge, low)), zone);
+    L.each((u, v, k) => { if (clear[k] && Math.abs(L.mid(v) - line[(u >> 1) * 2] - 3 * n3(u, 1)) < 3 + n2(u, 2)) river[k] = 1; });
+    L.paint(river, L.style(DEEP - 16, theme.water, theme.cliff, { kind: 'water', light: -16 }));
+    for (const q of runs) if (q.kind === 'path') for (const [k, dh] of q.r.cells) L.lab[k] = L.step(DEEP + dh - DEEP); else q.r.draw();
+    L.boulders(L.sub(L.sub(F, L.grow(river, 1)), L.or(zone, L.or(ledge, low))), rnd(2, 5), 5, 10);
+    for (const q of runs) { const f = q.kind === 'path' ? q.r.foot : q.r.stand; L.must.push(f); }
+    // a watchtower on the rim, where the rim is wide enough for one
+    const rim = L.and(L.shrink(L.and(L.inv(F), free), 2), free), s = L.spot(rim, 6, 6);
+    if (s) L.tower(s[0], s[1], 6, 128 + 16 * rnd(0, 4), 0, s[1] > c.v ? '+v' : '-v', theme.block);
+    // the far floor, away from the ways down
+    const den = L.spot(L.sub(L.sub(L.sub(F, river), zone), L.or(ledge, low)), 5, 4) || L.spot(L.sub(F, zone), 5, 4);
+    if (den) L.goal(den[0] + 2, den[1] + 2); else L.goal(runs[1].r.stand[0], runs[1].r.stand[1]);
+    return true;
+  },
+
+  // THE MOUNTAIN. Four shelves of it, each reached by a flight along the cliff
+  // of the one below, a quarter turn further round every time: you walk the
+  // hill to climb it, and every shelf looks out over everything lower. A
+  // tarn at its foot.
+  mountain(L) {
+    const { free, R, theme, rnd } = L, c = L.heart();
+    const K = c.r >= 27 ? 4 : c.r >= 21 ? 3 : 0;
+    if (!K) return false;
+    const rise = []; for (let k = 0; k < K; k++) rise.push(64 + 16 * rnd(0, 2));
+    const m = L.massif(c.u + rnd(-1, 1), c.v + rnd(-1, 1), { K, rise, ru: 6, rv: 6, spread: (c.r - 7) / K, amp: 0.2, crag: true });
+    if (!m) return false;
+    const f1 = L.shrink(free, 1), foot = L.grow(m.foot, 3);
+    // water wherever the foot of the hill leaves room for it
+    const n = L.noise(9), want = L.set();
+    L.each((u, v, k) => { if (n(u, v) > -0.3) want[k] = 1; });
+    const tarn = L.shrink(L.grow(L.shrink(L.and(L.sub(f1, foot), want), 1), 1), 0);
+    L.paint(L.and(L.sub(L.grow(tarn, 1), foot), f1), L.style(-8, theme.bed, theme.cliff));
+    L.paint(tarn, L.style(-16, theme.water, theme.cliff, { kind: 'water', light: -8 }));
+    m.draw();
+    L.goal(m.summit[0], m.summit[1]);
+    return true;
+  },
+
+  // THE DAM. A lake held level with the rim by a curved wall 160 thick you
+  // can walk along, and on the other side of it a valley 256 down with the
+  // river running away from the foot of the wall.
+  reservoir(L) {
+    const { nu, nv, at, free, R, theme, rnd } = L, c = L.heart();
+    if (c.eu < 28 || c.ev < 15) return false;
+    const DEEP = -256, T = 5, n1 = L.noise(12), n2 = L.noise(8), n3 = L.noise(6);
+    const f1 = L.shrink(free, 1), hv = c.ev - 2, d0 = c.u - Math.round(c.eu * 0.12);
+    const face = (v) => { const q = (L.mid(v) - c.v) / hv; return d0 + Math.round(3 * q * q) * 2; };   // the wall's upstream edge: bows toward the lake
+    const dam = L.set(), lake = L.set(); let F = L.set();
+    const line = (u) => c.v + n1(u, 0) * 4;
+    L.each((u, v, k) => {
+      const a = face(v);
+      if (u >= a && u < a + T) dam[k] = 1;
+      else if (u < a && u >= c.u - c.eu + 1 + Math.abs(n2(u, v)) * 5 && Math.abs(L.mid(v) - c.v) < hv + 1.5 * n2(v, u) - (u < c.u - c.eu + 8 ? 4 : 0)) lake[k] = 1;
+      else if (u >= a + T && u <= c.u + c.eu - 2) {
+        const t = (u - a - T) / Math.max(1, c.u + c.eu - a - T), e = c.u + c.eu - 2 - u;
+        const half = (hv - 0.5) * (1 - 0.32 * t) + 2 * n2(u, v) * Math.min(1, t * 4) - (e < 6 ? (6 - e) * 0.9 : 0);
+        if (Math.abs(L.mid(v) - (c.v + (line((u >> 1) * 2) - c.v) * Math.min(1, t * 3))) < half) F[k] = 1;
+      }
+    });
+    F = L.and(F, f1);
+    // the valley's sides, and the wall itself with whatever stands behind it
+    const lowRim = L.set(), highRim = L.set(), wall = L.set();
+    L.each((u, v, k) => { if (F[k]) return; if (u < face(v) + T) wall[k] = 1; else (v < c.v ? lowRim : highRim)[k] = 1; });
+    const lift = L.hoist(wall, '+u', c.v - 1 + rnd(-4, 4), 0);
+    if (!lift) return false;
+    const up = R() < 0.5, H = up ? highRim : lowRim, len = 15 + 3;
+    let path = null;
+    for (let t = 0; t < 12 && !path; t++) {
+      const lo = d0 + T + 7, hi = c.u + c.eu - 6 - len; if (hi < lo) return false;
+      const h = H.slice(), r = L.flight(h, up ? '-v' : '+v', rnd(lo, hi), R() < 0.5 ? 1 : -1, 256, 3, DEEP);
+      if (!r || !L.within(r.run, free)) continue;
+      const z = L.grow(r.run, 3), o = up ? lowRim : highRim; let bad = false;
+      for (let k = 0; k < L.N; k++) if (z[k] && (o[k] || wall[k] || lift.all[k])) { bad = true; break; }
+      if (bad) continue;
+      for (let k = 0; k < L.N; k++) H[k] = h[k];
+      path = r; path.zone = z;
+    }
+    if (!path) return false;
+    const zone = L.or(L.grow(L.or(lift.all, lift.front), 2), path.zone);
+    F = L.or(L.sub(L.sub(L.sub(F, wall), lowRim), highRim), L.and(L.or(L.or(lift.all, lift.front), path.run), free));
+    for (let k = 0; k < L.N; k++) if (H[k] || wall[k]) F[k] = 0;
+    L.paint(lake, L.style(-16, theme.water, theme.cliff, { kind: 'water', light: -8 }));
+    const conc = L.pick(['GRAY7', 'CEMENT9', 'BROWNHUG', 'STONE2']);
+    L.paint(L.and(dam, free), L.style(0, 'FLAT19', conc, { kind: 'crest' }));
+    L.paint(F, L.style(DEEP, theme.bed, theme.cliff, { light: -16 }));
+    // rock steps down the valley's sides, three deep
+    const e = [L.shrink(F, 1), L.shrink(F, 3), L.shrink(F, 5)], nearWall = L.grow(wall, 2);
+    const bands = [L.set(), L.set(), L.set()];
+    L.each((u, v, k) => { if (!F[k] || zone[k] || nearWall[k]) return; const z = n3(u, v);
+      if (!e[0][k] ? z > -0.5 : false) bands[0][k] = 1; else if (!e[1][k] && z > -0.2) bands[1][k] = 1; else if (!e[2][k] && z > 0.1) bands[2][k] = 1; });
+    let rocks = L.set();
+    [-64, -128, -192].forEach((d, i) => { L.paint(bands[i], L.style(d, theme.high, theme.cliff, { kind: 'ledge' })); rocks = L.or(rocks, bands[i]); });
+    // buttresses down the wall's face
+    const but = L.style(-56, 'CEIL5_1', conc, { kind: 'buttress' }), low = L.style(-152, 'CEIL5_1', conc, { kind: 'buttress' });
+    for (let v = 4; v < nv - 4; v += 6) for (let a = 0; a < 2; a++) { const u = face(v) + T; const k = at(u, v + a), k2 = at(u + 1, v + a); if (F[k] && !zone[k]) { L.lab[k] = but; if (F[k2] && !zone[k2]) L.lab[k2] = low; } }
+    // the river, from the foot of the wall
+    const clear = L.sub(L.sub(L.shrink(F, 1), rocks), zone), river = L.set();
+    L.each((u, v, k) => { const t = Math.min(1, (u - d0 - T) / 12); if (clear[k] && u > face(v) + T + 1 && Math.abs(L.mid(v) - line((u >> 1) * 2) * t - (c.v + 5) * (1 - t)) < 3.4 + 1.6 * n2(u, 3)) river[k] = 1; });
+    L.paint(river, L.style(DEEP - 16, theme.water, theme.cliff, { kind: 'water', light: -16 }));
+    // a rail of merlons along the drop
+    const mer = L.style(40, 'CEIL5_1', conc, { kind: 'parapet' });
+    L.each((u, v, k) => { if (u === face(v) + T - 1 && dam[k] && (v >> 1) % 2 === 0 && !lift.all[k] && !L.grow1(lift.all, u, v, 3) && free[k]) { if (F[at(u + 1, v)]) L.lab[k] = mer; } });
+    lift.draw();
+    for (const [k, dh] of path.cells) L.lab[k] = L.step(dh);
+    // the powerhouse, on the valley floor
+    const site = L.spot(L.sub(L.sub(F, L.or(rocks, zone)), river), 13, 11, 2);
+    if (site) L.building(site[0] + 1, site[0] + 11, site[1] + 1, site[1] + 9, DEEP, DEEP + 176, [site[1] + 5 > c.v ? '-v' : '+v', '+u'], conc);
+    L.boulders(L.sub(L.sub(F, L.grow(river, 1)), L.or(L.grow(rocks, 1), zone)), rnd(1, 4), 5, 9);
+    L.must.push(lift.stand, path.foot);
+    L.goal(lift.stand[0] + 4, lift.stand[1]);
+    return true;
+  },
+
+  // THE CASTLE. A moat, a wall 160 thick with a walk along the top, four
+  // corner towers, two gates, and in the middle of the bailey a keep you can
+  // go into. Stairs up the inside of the wall on one hand, a hoist on the other.
+  castle(L) {
+    const { nu, nv, at, free, R, theme, rnd } = L, c = L.heart();
+    const ru = Math.min(c.eu, 30), rv = Math.min(c.ev, 30);
+    const small = Math.min(ru, rv) < 23;
+    if (ru < 20 || rv < 20) return false;
+    const cu = c.u, cv = c.v, WALL = 144, TOP = WALL + 64;
+    const box = (a, b) => L.rect(L.set(), cu - a, cu + a - 1, cv - b, cv + b - 1);
+    const moatO = box(ru - 1, rv - 1), wallO = box(ru - 5, rv - 5), wallI = box(ru - 10, rv - 10);
+    L.paint(moatO, L.style(-8, theme.bed, theme.cliff));
+    L.paint(box(ru - 2, rv - 2), L.style(-24, theme.water, theme.cliff, { kind: 'water', light: -8 }));
+    const walk = L.style(WALL, theme.stone, theme.block, { kind: 'wall' });
+    const court = L.style(0, theme.stone, theme.block, { kind: 'court' });
+    const wall = L.sub(wallO, wallI);
+    L.paint(wall, walk); L.paint(wallI, court);
+    // gates: 128 wide, open to the sky, north and south, boards over the moat
+    for (const s of [-1, 1]) {
+      const v0 = s < 0 ? cv - rv : cv + rv - 10, g = L.rect(L.set(), cu - 2, cu + 1, v0, v0 + 9);
+      L.paint(L.and(g, wall), court);
+      L.paint(L.sub(L.and(g, moatO), wallO), L.style(0, theme.plank, 'WOOD5', { kind: 'plank' }));
+      const gt = L.style(TOP + 32, 'CEIL5_1', theme.block, { kind: 'gatehouse' });
+      for (const a of [cu - 5, cu + 2]) L.paint(L.and(L.rect(L.set(), a, a + 2, v0, v0 + 9), wall), gt);
+    }
+    // merlons on the outer edge of the walk
+    const mer = L.style(WALL + 40, 'CEIL5_1', theme.block, { kind: 'parapet' }), rim = L.sub(wallO, box(ru - 6, rv - 6));
+    L.each((u, v, k) => { if (rim[k] && L.lab[k] === walk && (((u - cu + 64) >> 1) + ((v - cv + 64) >> 1)) % 2 === 0) L.lab[k] = mer; });
+    // corner towers, a few steps up from the walk on both hands
+    const deck = L.style(TOP, theme.stone, theme.block, { kind: 'deck' }), merT = L.style(TOP + 40, 'CEIL5_1', theme.block, { kind: 'parapet' });
+    for (const a of [-1, 1]) for (const b of [-1, 1]) {
+      const u0 = a < 0 ? cu - ru + 4 : cu + ru - 11, v0 = b < 0 ? cv - rv + 4 : cv + rv - 11;
+      L.paint(L.rect(L.set(), u0, u0 + 6, v0, v0 + 6), deck);
+      for (const [x, y] of [[0, 0], [6, 0], [0, 6], [6, 6]]) L.lab[at(u0 + x, v0 + y)] = merT;
+      for (let t = 1; t <= 3; t++) {
+        const l = L.step(TOP - 16 * t), du = a < 0 ? u0 + 6 + t : u0 - t, dv = b < 0 ? v0 + 6 + t : v0 - t;
+        for (let q = 0; q < 5; q++) { const e = 1 + q; L.lab[at(du, b < 0 ? v0 + e : v0 + 6 - e)] = l; L.lab[at(a < 0 ? u0 + e : u0 + 6 - e, dv)] = l; }
+      }
+      L.must.push([u0 + 3, v0 + 3]);
+    }
+    // up onto the walk: stairs on the inside of the west wall, a hoist on the east
+    const west = L.set(), east = L.set();
+    L.each((u, v, k) => { if (wall[k] && Math.abs(v - cv) < rv - 14) { if (u < cu) west[k] = 1; else east[k] = 1; } });
+    const jog = Math.max(0, Math.min(3, rv - 21));
+    const st = L.flight(west, '+u', cv - 6 + rnd(-jog, jog), R() < 0.5 ? 1 : -1, WALL, 3, 0), li = L.hoist(east, '-u', cv - 1 + rnd(-4, 4), WALL);
+    if (!st || !li) return false;
+    L.paint(L.and(west, wallI), walk); L.paint(L.and(east, wallI), walk);
+    for (const [k, dh] of st.cells) L.lab[k] = L.step(dh);
+    li.draw(); L.must.push([cu - ru + 7, cv], [cu + ru - 8, cv]);
+    // the keep, and inside it four columns and a dais
+    const k = small ? 5 : Math.min(ru, rv) >= 27 ? 7 : 6;
+    const b = L.building(cu - k, cu + k - 1, cv - k, cv + k - 1, 0, 336, ['-v', '+v'], theme.block === 'STONE2' ? 'STONE3' : theme.block, 192);
+    const col = L.style(192, 'CEIL5_1', 'MARBLE1', { kind: 'column', ceil: 192, ceilTex: 'CEIL5_1', closed: true });
+    if (!small) for (const a of [-3, 2]) for (const q of [-3, 2]) L.lab[at(cu + a, cv + q)] = col;
+    // the well
+    const wu = cu + (R() < 0.5 ? -1 : 1) * (k + 4), wv = cv + rnd(6, 8);
+    L.paint(L.rect(L.set(), wu - 1, wu, wv - 1, wv), L.style(-16, theme.water, theme.block, { kind: 'water', light: -24 }));
+    L.goal(cu, cv);
+    return true;
+  },
+
+  // THE SPIRE. A tower with the stairs on the outside: once round it, 272 up,
+  // one open flight a side, and out onto the deck. Or take the hoist.
+  spire(L) {
+    const { R, theme, rnd, at } = L, c = L.heart();
+    if (c.r < 11) return false;
+    const n = 8, u0 = c.u - 4, v0 = c.v - 4, W = 3, e = n - 1;
+    const f1 = L.shrink(L.free, 1);
+    if (!L.within(L.rect(L.set(), u0 - W, u0 + e + W, v0 - W, v0 + e + W), L.free)) return false;
+    // a pool round part of the foot
+    const pond = L.sub(L.and(L.blob(c.u, c.v, c.eu, c.ev, 0.5, L.noise(6)), f1), L.rect(L.set(), u0 - W - 4, u0 + e + W + 4, v0 - W - 4, v0 + e + W + 4));
+    L.each((u, v, k) => { if (u < u0 - W - 4) pond[k] = 0; });
+    L.paint(L.shrink(L.grow(pond, 1), 0), L.style(-8, theme.bed, theme.cliff));
+    for (let k = 0; k < L.N; k++) if (L.lab[k] && !L.free[k]) L.lab[k] = 0;
+    L.paint(pond, L.style(-16, theme.water, theme.cliff, { kind: 'water', light: -8 }));
+    let h = 0;
+    const up = (a0, a1, b0, b1) => { h += 16; L.paint(L.rect(L.set(), a0, a1, b0, b1), L.step(h)); };
+    const lo = u0 - W, hi = u0 + e, vl = v0 - W, vh = v0 + e;
+    up(u0 + 2, u0 + 3, vl, v0 - 1); up(u0 + 4, u0 + 5, vl, v0 - 1); up(u0 + 6, u0 + 7, vl, v0 - 1);
+    up(hi + 1, hi + W, vl, v0 - 1);
+    for (let k = 0; k < 4; k++) up(hi + 1, hi + W, v0 + 2 * k, v0 + 2 * k + 1);
+    up(hi + 1, hi + W, vh + 1, vh + W);
+    for (let k = 3; k >= 0; k--) up(u0 + 2 * k, u0 + 2 * k + 1, vh + 1, vh + W);
+    up(lo, u0 - 1, vh + 1, vh + W);
+    for (let k = 3; k >= 0; k--) up(lo, u0 - 1, v0 + 2 * k, v0 + 2 * k + 1);
+    const H = h + 16;
+    // the deck, its needle, and the hoist in the corner the stairs leave free
+    L.paint(L.rect(L.set(), u0, u0 + e, v0, v0 + e), L.style(H, theme.stone, theme.block, { kind: 'deck' }));
+    L.paint(L.rect(L.set(), u0 + e - 1, u0 + e, v0 + e - 1, v0 + e), L.style(H + 208, 'CEIL5_1', theme.block, { kind: 'needle' }));
+    const par = L.style(H + 40, 'CEIL5_1', theme.block, { kind: 'parapet' });
+    for (const [a, b] of [[e, 0], [0, e]]) L.lab[at(u0 + a, v0 + b)] = par;
+    const cab = L.style(H, 'STEP1', 'SUPPORT2', { kind: 'lift', lift: 1, unique: true, light: 32 });
+    L.paint(L.rect(L.set(), u0, u0 + 1, v0, v0 + 1), cab);
+    L.must.push([u0 + 4, v0 + 4]);
+    L.goal(u0 + 4, v0 + 4);
+    return true;
+  },
+
+  // THE GREAT HALL. Indoors, 352 to the roof. A gallery on three sides, 128
+  // up, with a grand stair rising to the middle of it and a hoist at the end
+  // of each arm; a pool in the floor of the hall.
+  greathall(L) {
+    const { theme, at, rnd } = L, c = L.heart();
+    if (c.eu < 17 || c.ev < 11) return false;
+    const eu = Math.min(c.eu, 22), ev = Math.min(c.ev, 16), UP = 128;
+    const u0 = c.u - eu + 1, u1 = c.u + eu - 2, v0 = c.v - ev + 1, v1 = c.v + ev - 2;
+    const gal = L.set();
+    L.rect(gal, u0, u1 - 2, v0, v0 + 4); L.rect(gal, u0, u1 - 2, v1 - 4, v1); L.rect(gal, u0, u0 + 4, v0, v1);
+    L.paint(gal, L.style(UP, theme.plank, theme.block, { kind: 'gallery', light: 16 }));
+    // the grand stair, seven treads, 6 cells wide
+    const w0 = c.v - 3, w1 = c.v + 2;
+    for (let k = 1; k <= 7; k++) L.paint(L.rect(L.set(), u0 + 12 - k, u0 + 12 - k, w0, w1), L.step(16 * k));
+    const newel = L.style(UP + 40, theme.stone, 'MARBLE1', { kind: 'post' });
+    for (const v of [w0 - 1, w1 + 1]) { L.lab[at(u0 + 4, v)] = newel; L.lab[at(u0 + 12, v)] = L.style(40, theme.stone, 'MARBLE1', { kind: 'post' }); }
+    // hoists let into the free ends of the arms
+    for (const v of [v0 + 1, v1 - 2]) {
+      const cab = L.style(UP, 'STEP1', 'SUPPORT2', { kind: 'lift', lift: v, unique: true, light: 32 });
+      L.paint(L.rect(L.set(), u1 - 3, u1 - 2, v, v + 1), cab);
+      L.must.push([u0 + 8, v + 1]);
+    }
+    // the pool, and columns from floor to roof along the arms
+    const p0 = u0 + 16, p1 = u1 - 4;
+    if (p1 - p0 >= 7) { L.paint(L.rect(L.set(), p0, p1, c.v - 4, c.v + 3), L.style(-8, theme.stone, theme.block)); L.paint(L.rect(L.set(), p0 + 1, p1 - 1, c.v - 3, c.v + 2), L.style(-24, theme.water, theme.block, { kind: 'water', light: 16 })); }
+    const col = L.style(352, 'CEIL5_1', 'MARBLE1', { kind: 'column', closed: true });
+    for (let u = u0 + 14; u <= u1 - 5; u += 7) for (const v of [v0 + 4, v1 - 4]) L.lab[at(u, v)] = col;
+    L.must.push([u0 + 2, c.v]);
+    L.goal(u0 + 2, c.v);
+    return true;
+  },
+};
+// Walk the cells before anything is built. A player here is 64 wide, not 32
+// (a square of four cells): anything he can do, a real one can do easily.
+//   1. every cell in `must` is reached from the yard and can get back to it
+//   2. ground he can fall onto and not get back from takes the style of the
+//      lowest reachable ground beside it, again and again until none is left
+function landSettle(lab, styles, nu, nv, must, free) {
+  const P = nu - 1, Q = nv - 1, M = P * Q;
+  const H = 56, STEP = 24;
+  const F = new Float64Array(M), LO = new Float64Array(M), CE = new Float64Array(M), open = new Uint8Array(M);
+  const nat = (l) => LAND_SOFT.has(styles[l].kind) || !l;
+  // the lowest ground beside each lift
+  const liftLow = new Map();
+  const readLifts = () => {
+    liftLow.clear();
+    for (let u = 0; u < nu; u++) for (let v = 0; v < nv; v++) {
+      const s = styles[lab[u * nv + v]]; if (!s.lift) continue;
+      for (const [a, b] of [[u + 1, v], [u - 1, v], [u, v + 1], [u, v - 1]]) if (a >= 0 && b >= 0 && a < nu && b < nv) {
+        const d = styles[lab[a * nv + b]].dh; const cur = liftLow.get(s.lift); if (cur === undefined || d < cur) liftLow.set(s.lift, Math.min(d, s.dh)); }
+    }
+  };
+  const read = (u, v) => {
+    let f = -1e9, l = -1e9, c = 1e9, ok = 1;
+    for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) {
+      const s = styles[lab[(u + a) * nv + v + b]];
+      if (s.closed) ok = 0;
+      f = Math.max(f, s.dh); l = Math.max(l, s.lift ? liftLow.get(s.lift) : s.dh); if (s.ceil != null) c = Math.min(c, s.ceil);
+    }
+    const k = u * Q + v; F[k] = f; LO[k] = l; CE[k] = c; open[k] = ok && c - l >= H ? 1 : 0;
+  };
+  const can = (p, q) => {
+    for (const z of F[p] === LO[p] ? [F[p]] : [F[p], LO[p]]) for (const f of F[q] === LO[q] ? [F[q]] : [F[q], LO[q]]) if (CE[q] - f >= H && CE[q] - z >= H && f - z <= STEP) return true;
+    return false;
+  };
+  const refresh = () => { readLifts(); for (let u = 0; u < P; u++) for (let v = 0; v < Q; v++) read(u, v); };
+  // 0. a slot one cell wide is ground a player (32) can drop into and this
+  //    walk (64) cannot follow him: any cell with no 64 square to stand on at
+  //    its own height is filled in to the lowest natural ground above it
+  const fill = () => {
+    let any = false;
+    for (let u = 0; u < nu; u++) for (let v = 0; v < nv; v++) {
+      const c = u * nv + v, me = lab[c], dh = styles[me].dh; if (!nat(me) || !free[c]) continue;
+      let ok = false;
+      for (let a = -1; a <= 0 && !ok; a++) for (let b = -1; b <= 0 && !ok; b++) { const x = u + a, y = v + b; if (x >= 0 && y >= 0 && x < P && y < Q && F[x * Q + y] <= dh) ok = true; }
+      if (ok) continue;
+      let up = -1;
+      for (const [a, b] of [[u + 1, v], [u - 1, v], [u, v + 1], [u, v - 1]]) if (a >= 0 && b >= 0 && a < nu && b < nv) { const l = lab[a * nv + b]; if (nat(l) && styles[l].dh > dh && (up < 0 || styles[l].dh < styles[up].dh)) up = l; }
+      if (up >= 0) { lab[c] = up; any = true; }
+    }
+    return any;
+  };
+  for (let pass = 0; pass < 32; pass++) {
+    refresh();
+    for (let g = 0; g < 8 && fill(); g++) refresh();
+    const walk = (fwd) => {
+      const seen = new Uint8Array(M), q = [0]; seen[0] = 1;        // the corner of the room is yard
+      while (q.length) { const k = q.pop(), u = (k / Q) | 0, v = k % Q;
+        for (const [a, b] of [[u + 1, v], [u - 1, v], [u, v + 1], [u, v - 1]]) { if (a < 0 || b < 0 || a >= P || b >= Q) continue; const n = a * Q + b; if (seen[n] || !open[n]) continue; if (fwd ? can(k, n) : can(n, k)) { seen[n] = 1; q.push(n); } } }
+      return seen;
+    };
+    const out = walk(true), home = walk(false);
+    const bad = new Set();
+    for (let k = 0; k < M; k++) if (out[k] && !home[k]) { const u = (k / Q) | 0, v = k % Q; let top = null; for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) { const c = (u + a) * nv + v + b; if (styles[lab[c]].dh === F[k]) top = c; } if (top != null) bad.add(top); }
+    if (!bad.size) {
+      for (const [u, v] of must) { let hit = false; for (let a = -1; a <= 0 && !hit; a++) for (let b = -1; b <= 0 && !hit; b++) { const x = u + a, y = v + b; if (x < 0 || y < 0 || x >= P || y >= Q) continue; const k = x * Q + y; if (out[k] && home[k]) hit = true; } if (!hit) return false; }
+      return true;
+    }
+    let moved = false;
+    for (const c of bad) { const u = (c / nv) | 0, v = c % nv, me = lab[c]; if (styles[me].lift) continue; let best = null;
+      for (const [a, b] of [[u + 1, v], [u - 1, v], [u, v + 1], [u, v - 1]]) { if (a < 0 || b < 0 || a >= nu || b >= nv) continue; const l = lab[a * nv + b], s = styles[l]; if (l === me || s.closed || s.lift || s.kind === 'step') continue; const d = Math.abs(s.dh - styles[me].dh); if (!best || d < best.d) best = { l, d }; }
+      if (best) { lab[c] = best.l; moved = true; } }
+    if (!moved) return false;
+  }
+  return false;
+}
+
+// The cells as lines: every stretch of boundary between two styles, straight
+// runs joined, and a corner cut off wherever exactly two NATURAL styles meet
+// at it (stairs, walls and machines keep their corners square). A corner may
+// take at most half of each run it stands on and never more than one cell, so
+// two cuts can meet but not cross. `a` lies to the RIGHT of (x1,y1)->(x2,y2).
+// The last word: walk the DRAWN outline, cut corners and all, with a player's
+// own box on an 8-unit grid. landSettle works in whole cells, so between a
+// rock and a cliff whose corner has been cut toward it there can be a nook it
+// never sees, just big enough to drop into and too small to turn round in.
+// Such nooks are filled in to the ground above them. Returns how many cells
+// it changed, or -1 if they would not go.
+function landSnug(lab, styles, nu, nv, free) {
+  const X = nu * 4, Y = nv * 4, P = X - 4, Q = Y - 4, W = 5;
+  const lows = new Map(); let changed = 0;
+  for (let pass = 0; pass < 12; pass++) {
+    const hi = new Float32Array(X * Y), lo = new Float32Array(X * Y), ce = new Float32Array(X * Y);
+    lows.clear();
+    for (let u = 0; u < nu; u++) for (let v = 0; v < nv; v++) {
+      const s = styles[lab[u * nv + v]]; if (!s.lift) continue;
+      for (const [a, b] of [[u + 1, v], [u - 1, v], [u, v + 1], [u, v - 1]]) if (a >= 0 && b >= 0 && a < nu && b < nv) lows.set(s.lift, Math.min(lows.has(s.lift) ? lows.get(s.lift) : s.dh, styles[lab[a * nv + b]].dh));
+    }
+    for (let u = 0; u < nu; u++) for (let v = 0; v < nv; v++) {
+      const s = styles[lab[u * nv + v]], l = s.lift ? lows.get(s.lift) : s.dh, c = s.closed ? -1e6 : s.ceil != null ? s.ceil : 1e6;
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) { const k = (u * 4 + a) * Y + v * 4 + b; hi[k] = s.dh; lo[k] = l; ce[k] = c; }
+    }
+    const cuts = []; landOutline({ nx: nu, ny: nv, lab, styles }, cuts);
+    for (const q of cuts) {
+      // the corner's own cell, and the ground that takes the corner off it
+      const u = q.u > 0 ? q.x : q.x - 1, v = q.v > 0 ? q.y : q.y - 1, me = lab[u * nv + v], dh = styles[me === q.r ? q.l : q.r].dh;
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+        const near = 8 * (a + b), k = (u * 4 + (q.u > 0 ? a : 3 - a)) * Y + v * 4 + (q.v > 0 ? b : 3 - b);
+        if (dh > hi[k] ? near < q.d : near + 16 <= q.d) hi[k] = lo[k] = dh;
+      }
+    }
+    // the box: highest floor and lowest ceiling over W x W
+    const box = (src, up) => {
+      const t = new Float32Array(X * Y), o = new Float32Array(P * Q);
+      for (let x = 0; x < X; x++) for (let y = 0; y < Q; y++) { let m = src[x * Y + y]; for (let d = 1; d < W; d++) { const z = src[x * Y + y + d]; if (up ? z > m : z < m) m = z; } t[x * Y + y] = m; }
+      for (let x = 0; x < P; x++) for (let y = 0; y < Q; y++) { let m = t[x * Y + y]; for (let d = 1; d < W; d++) { const z = t[(x + d) * Y + y]; if (up ? z > m : z < m) m = z; } o[x * Q + y] = m; }
+      return o;
+    };
+    const F = box(hi, true), L = box(lo, true), C = box(ce, false), M = P * Q;
+    const ok = (z, f, c) => c - f >= 56 && c - z >= 56 && f - z <= 24;
+    const can = (p, q) => ok(F[p], F[q], C[q]) || (L[q] !== F[q] && ok(F[p], L[q], C[q])) || (L[p] !== F[p] && (ok(L[p], F[q], C[q]) || ok(L[p], L[q], C[q])));
+    const walk = (fwd) => {
+      const seen = new Uint8Array(M), q = [0]; seen[0] = 1;
+      while (q.length) {
+        const k = q.pop(), y = k % Q, x = (k - y) / Q;
+        for (let d = 0; d < 4; d++) {
+          const a = x + (d === 0) - (d === 1), b = y + (d === 2) - (d === 3); if (a < 0 || b < 0 || a >= P || b >= Q) continue;
+          const n = a * Q + b; if (!seen[n] && (fwd ? can(k, n) : can(n, k))) { seen[n] = 1; q.push(n); }
+        }
+      }
+      return seen;
+    };
+    const out = walk(true), home = walk(false), bad = new Set();
+    for (let k = 0; k < M; k++) if (out[k] && !home[k]) {
+      const y = k % Q, x = (k - y) / Q;
+      for (let a = 0; a < W; a++) for (let b = 0; b < W; b++) if (hi[(x + a) * Y + y + b] === F[k]) bad.add(((x + a) >> 2) * nv + ((y + b) >> 2));
+    }
+    if (!bad.size) return changed;
+    let any = false;
+    const was = lab.slice();
+    for (const c of bad) {
+      const u = (c / nv) | 0, v = c % nv, s = styles[was[c]]; if (!free[c] || !(LAND_SOFT.has(s.kind) || !was[c])) continue;
+      let up = -1, side = -1;
+      for (const [a, b] of [[u + 1, v], [u - 1, v], [u, v + 1], [u, v - 1]]) if (a >= 0 && b >= 0 && a < nu && b < nv) {
+        const l = was[a * nv + b]; if (l === was[c] || !(LAND_SOFT.has(styles[l].kind) || !l)) continue;
+        if (styles[l].dh > s.dh && (up < 0 || styles[l].dh < styles[up].dh)) up = l;
+        if (side < 0 || Math.abs(styles[l].dh - s.dh) < Math.abs(styles[side].dh - s.dh)) side = l;
+      }
+      const to = up >= 0 ? up : side; if (to >= 0) { lab[c] = to; any = true; changed++; }
+    }
+    if (!any) return -1;
+  }
+  return -1;
+}
+// Ground broad enough to put something on.
+const LAND_STAND = new Set([undefined, 'shelf', 'deck', 'wall', 'court', 'crest', 'inside', 'gallery']);
+const LAND_SOFT = new Set(['water', 'ledge', 'shelf', 'rock', 'crag', 'crest', undefined]);
+function landOutline(land, cuts) {
+  const { nx, ny, lab, styles } = land, C = LAND_C, VY = ny + 1;
+  const L = (i, j) => (i < 0 || j < 0 || i >= nx || j >= ny ? 0 : lab[i * ny + j]);
+  const soft = (l) => LAND_SOFT.has(styles[l].kind);
+  // edges: from lattice point, 0 = north-going (right: east cell), 1 = east-going (right: south cell)
+  const deg = new Uint8Array((nx + 1) * VY), edges = [], atV = new Map();
+  const add = (i, j, d, r, l) => {
+    const e = { i, j, d, r, l, used: false }; edges.push(e);
+    for (const [a, b] of [[i, j], d ? [i + 1, j] : [i, j + 1]]) { const k = a * VY + b; deg[k]++; const x = atV.get(k); if (x) x.push(e); else atV.set(k, [e]); }
+  };
+  for (let i = 0; i <= nx; i++) for (let j = 0; j <= ny; j++) {
+    if (j < ny) { const w = L(i - 1, j), e = L(i, j); if (w !== e) add(i, j, 0, e, w); }
+    if (i < nx) { const s = L(i, j - 1), n = L(i, j); if (s !== n) add(i, j, 1, s, n); }
+  }
+  const segs = [];
+  // walk a chain from vertex k along edge e: [k0, k1, ...], and who is right/left
+  const chain = (k, e) => {
+    const pts = [k]; let r, l;
+    { const fwd = e.i * VY + e.j === k; r = fwd ? e.r : e.l; l = fwd ? e.l : e.r; }
+    for (;;) {
+      e.used = true;
+      const a = e.i * VY + e.j, b = e.d ? a + VY : a + 1; k = k === a ? b : a; pts.push(k);
+      if (k === pts[0] || deg[k] !== 2) break;
+      const n = atV.get(k).find(q => !q.used); if (!n) break;
+      e = n;
+    }
+    // corners only
+    const xy = pts.map(q => [Math.floor(q / VY), q % VY]);
+    const loop = pts[0] === pts[pts.length - 1] && deg[pts[0]] === 2;
+    if (loop) xy.pop();
+    const turn = (a, b, c) => (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) !== 0;
+    const m = xy.length, cor = [];
+    for (let t = 0; t < m; t++) { if (!loop && (t === 0 || t === m - 1)) { cor.push(xy[t]); continue; } if (turn(xy[(t + m - 1) % m], xy[t], xy[(t + 1) % m])) cor.push(xy[t]); }
+    const out = [], q = cor.length, cut = soft(r) && soft(l);
+    const len = (a, b) => (Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1])) * C;
+    for (let t = 0; t < q; t++) {
+      const b = cor[t];
+      if (!cut || (!loop && (t === 0 || t === q - 1))) { out.push([b[0] * C, b[1] * C]); continue; }
+      const a = cor[(t + q - 1) % q], c = cor[(t + 1) % q], d = Math.min(C, len(a, b) / 2, len(b, c) / 2);
+      const dir = (p, o) => [Math.sign(o[0] - p[0]), Math.sign(o[1] - p[1])], u = dir(b, a), v = dir(b, c);
+      if (cuts) cuts.push({ x: b[0], y: b[1], u: u[0] + v[0], v: u[1] + v[1], d, r, l });
+      out.push([b[0] * C + u[0] * d, b[1] * C + u[1] * d], [b[0] * C + v[0] * d, b[1] * C + v[1] * d]);
+    }
+    if (loop) out.push(out[0]);
+    for (let t = 0; t + 1 < out.length; t++) { const a = out[t], b = out[t + 1]; if (a[0] !== b[0] || a[1] !== b[1]) segs.push({ x1: a[0], y1: a[1], x2: b[0], y2: b[1], r, l }); }
+  };
+  for (const [k, list] of atV) if (deg[k] !== 2) for (const e of list) if (!e.used) chain(k, e);
+  for (const e of edges) if (!e.used) chain(e.i * VY + e.j, e);
+  return segs;
+}
+
 function _generateDungeonOnce(opts) {
   // ShapeShifter passes opts.rooms with user-placed rooms (type/cx/cy/size/
   // feature preselected). When present, skip the random placement section
@@ -1665,6 +2532,7 @@ function _generateDungeonOnce(opts) {
   // K-means with random centroids drawn from the room set.
   const NUM_ZONES = Math.min(rooms.length, 2 + Math.floor(rand() * 2));
   const zonePalettes = [];
+  let landTheme = null;                        // see "Landscapes" below
   const used = new Set();
   for (let i = 0; i < NUM_ZONES; i++) {
     let idx;
@@ -1909,6 +2777,27 @@ function _generateDungeonOnce(opts) {
         wall: pick(['STONE2', 'STONE3', 'BROWN1', 'GRAY7', 'METAL']),
         trim: 'FLAT5_4', accent: pick(['FLOOR1_6', 'FLAT5', 'CEIL5_2', 'FLOOR3_3']) };
     }
+    // Landscapes — the room is a yard with country in it (paintLand).
+    if (isLand(r.feature)) {
+      const T = LAND_FEATURES[r.feature], long = Math.max(r.w || 0, r.h || 0), short = Math.min(r.w || 0, r.h || 0);
+      if (r.type !== 'square' || long < Math.max(T.minW, T.minH) || short < Math.min(T.minW, T.minH)) r.feature = 'none';
+      else if (T.roof) {
+        r.ceilH = r.floorH + T.roof;
+        r.light = pick([144, 160]);
+        r.palette = { ...r.palette, ceil: pick(['CEIL5_1', 'CEIL3_3', 'CEIL3_5']), floor: pick(['FLOOR0_1', 'FLAT5_4', 'FLAT1', 'FLAT14']),
+          wall: pick(['STONE2', 'MARBLE1', 'BROWN1', 'WOOD5']), trim: 'FLAT5_4', accent: 'FLOOR1_6' };
+        r._landTheme = { ...pick(LAND_THEMES), stone: 'FLAT5_4', block: r.palette.wall === 'WOOD5' ? 'WOOD1' : r.palette.wall };
+      } else {
+        // one kind of country a level: a green valley does not open onto a red one
+        if (!landTheme) landTheme = pick(LAND_THEMES);
+        r._landTheme = landTheme;
+        r.hasSky = true;
+        r.ceilH = r.floorH + T.sky;
+        r._skyRim = T.rim;
+        r.light = pick([192, 200, 208]);
+        r.palette = { ...r.palette, ceil: 'F_SKY1', floor: landTheme.ground, wall: landTheme.wall, trim: landTheme.stone, accent: landTheme.stone };
+      }
+    }
     // Moated Keep — open courtyard under sky, toxic moat round a bright keep.
     if (r.feature === 'keep') {
       r.hasSky = true;
@@ -1990,10 +2879,20 @@ function _generateDungeonOnce(opts) {
   const heightStats = { relief: reliefName, stairs: 0, lifts: 0, steepStairs: 0, cliffs: 0, windows: 0, windowsDropped: 0, terraced: 0 };
   const corLen = (co) => co.orient === 'H' ? co.maxX - co.minX : co.maxY - co.minY;
   const STAIR_LAND = 32, STAIR_TREAD = 32, LIFT_LEN = 64;
-  // Risers for a climb of D. The first is 8: the low landing's ceiling is
-  // pinned at door height (72, so DOOR1 does not tile), and an 8 riser under
-  // it leaves 64 of headroom — a baron gets through. Then 16s, the classic
-  // step, then whatever is left.
+  // Risers for a climb of D. The first is 8: the ceiling just inside the low
+  // door is pinned at door height (72, so DOOR1 does not tile), and an 8
+  // riser near it leaves 64 of headroom — a baron gets through. Then 16s, the
+  // classic step, then whatever is left.
+  //
+  // THE FOOT OF THE STAIRS (V0.64). A player is a box 32 deep, held at the
+  // height of the highest thing under it, and stopped by the lowest ceiling
+  // over it. Until V0.64 the whole bottom landing was 72 high and the treads
+  // 32 deep: coming DOWN, the front of the box reached the landing's ceiling
+  // while the back was still on the second tread, 24 up. 72 - 24 = 48, the
+  // player is 56, and he stood there looking at the door. (Going up was
+  // fine, which is why nothing noticed.) So only a short VESTIBULE at the
+  // door is 72 high; the rest of the landing is as high as the stairwell,
+  // and vestibule and second tread are never closer than 40.
   const stairRisers = (D) => {
     const out = [Math.min(8, D)];
     let left = D - out[0];
@@ -2014,11 +2913,11 @@ function _generateDungeonOnce(opts) {
     const risers = stairRisers(D), treads = risers.length - 1;
     const stairs = (land, minTread) => {
       const t = Math.floor((Lb - 2 * land) / treads / 8) * 8;
-      return t >= minTread ? { mode: 'stairs', risers, tread: Math.min(64, t), land, tight: minTread < STAIR_TREAD } : null;
+      return t >= minTread ? { mode: 'stairs', risers, tread: Math.min(64, t), land, tight: t < STAIR_TREAD } : null;
     };
     const lift = (land) => (liftOK !== false && Lb >= LIFT_LEN + 2 * land ? { mode: 'lift', land } : null);
     return (wantLift && D >= 64 && lift(32)) || stairs(32, 32) || (D >= 48 && lift(32)) ||
-      stairs(32, 24) || (D >= 48 && lift(16)) || stairs(16, 24) || stairs(16, 16) || null;
+      stairs(32, 24) || (D >= 48 && lift(16)) || stairs(24, 24) || stairs(32, 16) || null;
   };
   // A round room that ends up fused is redrawn on the 32 grid, which can
   // move the wall a corridor ends on by up to half a cell.
@@ -2145,6 +3044,9 @@ function _generateDungeonOnce(opts) {
     };
     const tr = erand();
     const trend = tr < 0.36 ? 1 : tr < 0.62 ? -1 : 0;     // climb / descend / roll
+    // Rooms round a landscape look down on it, three times in four: that is
+    // what the windows are for.
+    const lowland = new Set(); rooms.forEach((r, i) => { if (isLand(r.feature) && !LAND_FEATURES[r.feature].roof) lowland.add(pf(i)); });
     const elev = new Map(), depth = new Map(), dirOf = new Map();
     const roots = [pf(startRoom)];
     for (let i = 0; i < N; i++) if (!roots.includes(pf(i))) roots.push(pf(i));
@@ -2160,8 +3062,9 @@ function _generateDungeonOnce(opts) {
           let sign = dirOf.get(u), d = 0;
           if (pin.has(v)) elev.set(v, pin.get(v));
           else {
-            if (erand() < RELIEF.change) {
+            if (erand() < RELIEF.change || lowland.has(u) !== lowland.has(v)) {
               sign = trend ? (erand() < 0.8 ? trend : -trend) : (erand() < 0.65 ? sign : -sign);
+              if (lowland.has(u) !== lowland.has(v)) sign = (erand() < 0.75 ? 1 : -1) * (lowland.has(u) ? 1 : -1);
               const byLift = e.lift > 0 && erand() < (e.liftP || RELIEF.lift);
               let m = pickStep();
               if (byLift) { m = 64 + 32 * Math.floor(erand() * ((e.lift - 64) / 32 + 1)); e.co._wantLift = true; }
@@ -2491,7 +3394,7 @@ function _generateDungeonOnce(opts) {
                  : r.type === 'hexagon' ? r.r * 2 * 0.866
                  : Math.min(r.w, r.h);
     const maxTrim = Math.max(0, Math.floor((minDim - 128) / (2 * TRIM_W)));
-    const flatYard = r.feature === 'courtyard' || r.feature === 'plaza' || r.feature === 'ziggurat' || r.feature === 'lift' || r.feature === 'depot' || r.feature === 'canal' || r.feature === 'bunker' || r.feature === 'cityblock' || r.feature === 'custom' || r.feature === 'catacombs' || r.feature === 'library' || r.feature === 'chasm' || r.feature === 'amphitheater' || r.feature === 'crossfire' || r.feature === 'keep' || r.feature === 'terraces' || r.feature === 'sunkencourt';
+    const flatYard = r.feature === 'courtyard' || r.feature === 'plaza' || r.feature === 'ziggurat' || r.feature === 'lift' || r.feature === 'depot' || r.feature === 'canal' || r.feature === 'bunker' || r.feature === 'cityblock' || r.feature === 'custom' || r.feature === 'catacombs' || r.feature === 'library' || r.feature === 'chasm' || r.feature === 'amphitheater' || r.feature === 'crossfire' || r.feature === 'keep' || r.feature === 'terraces' || r.feature === 'sunkencourt' || isLand(r.feature);
     if (!r._fused && !flatYard) r.trimLayers = Math.min(1 + Math.floor(rand() * 3), maxTrim);
     else if (flatYard) r.trimLayers = 0;
     // Terrain rooms pack many tightly-spaced rings for the rolling-hills look.
@@ -2549,12 +3452,24 @@ function _generateDungeonOnce(opts) {
     // top oculus. Lower / upper textures get filled by the resolve pass.
     r.trimIds = [];
     let terrH = r.floorH;  // running floor height for the rolling-hills walk
+    const lastH = [r.floorH, r.floorH, r.floorH];
     for (let i = 1; i <= r.trimLayers; i++) {
       if (r.feature === 'terrain') {
         // Rolling hills: a small seeded up/down step each ring, clamped to a
         // gentle relief band. Ceiling stays a constant open sky.
         terrH += pick([-16, -8, -8, 8, 8, 16]);
         terrH = Math.max(r.floorH - 56, Math.min(r.floorH + 56, terrH));
+        // The rings are 16 wide and a player is 32: he stands on three or
+        // four of them at once and is held up by the highest. Two steps of 16
+        // the same way are therefore one step of 32 to him, and the middle of
+        // the hills was a hollow he could slide into and not climb out of.
+        // Any four rings in a row stay within one step (V0.64).
+        terrH = Math.max(Math.max(...lastH) - 24, Math.min(Math.min(...lastH) + 24, terrH));
+        // ...and the first three stay low: a player in the doorway has them
+        // under his back foot, the lintel (72) and the open door (68) over
+        // his head.
+        if (i <= 3) terrH = Math.min(terrH, r.floorH + (i <= 2 ? 8 : 16));
+        lastH.shift(); lastH.push(terrH);
         r.trimIds.push(allocSec({
           floorH: terrH, ceilH: r.ceilH,
           floorTex: r.palette.floor, ceilTex: 'F_SKY1',
@@ -3371,6 +4286,34 @@ function _generateDungeonOnce(opts) {
         }
       }
     }
+    // ---- LANDSCAPES (V0.64) ---------------------------------------------
+    // Painted here, before anything else claims floor, on whatever of the
+    // room is really its own: LAND_RING in from its walls and a walkway clear
+    // of every later room of its group. A painting that does not work out is
+    // rolled again; six failures and it becomes a lake or a spire, and if even
+    // that will not go the room is an open yard.
+    r.land = null;
+    if (isLand(r.feature)) {
+      let ls = Math.floor(rand() * 0x7ffffff) | 1;
+      const lr = () => { ls = (ls * 1103515245 + 12345) & 0x7fffffff; return (ls >>> 8) / 0x800000; };
+      const mates = r._fused ? fusedGroups.find(g => g.has(roomIdx)) : null;
+      const later = mates ? [...mates].filter(j => j > roomIdx).map(j => roomPoly(rooms[j], -(LAND_RING - 32 + 16))) : [];
+      const inX = r.w / 2 - LAND_RING, inY = r.h / 2 - LAND_RING;
+      const isFree = (x, y) => Math.abs(x) <= inX - 16 && Math.abs(y) <= inY - 16 && !later.some(q => pointInPolygon(r.cx + x, r.cy + y, q));
+      for (let t = 0; t < 6 && !r.land; t++) r.land = paintLand(r.feature, r.w, r.h, lr, isFree, r._landTheme);
+      // Too much of it taken by other rooms for what it was going to be: a
+      // lake fits almost anywhere, and a spire fits where a lake does not.
+      if (!r.land && !LAND_FEATURES[r.feature].roof) for (let t = 0; t < 6 && !r.land; t++) r.land = paintLand(t < 3 ? 'greatlake' : 'spire', r.w, r.h, lr, isFree, r._landTheme);
+      if (r.land) {
+        r.land.secs = r.land.styles.map((st, k) => {
+          if (!k) return r.outerId;
+          const f = r.floorH + st.dh;
+          return allocSec({ floorH: f, ceilH: st.closed ? f : st.ceil != null ? r.floorH + st.ceil : r.ceilH,
+            floorTex: st.floorTex, ceilTex: st.ceilTex || r.palette.ceil,
+            light: Math.max(LIGHT_FLOOR, Math.min(255, r.light + (st.light || 0))), special: 0, tag: st.lift ? tagCounter++ : 0 });
+        });
+      } else r._landLost = true;
+    }
     // ---- ESCAPE STAIRS -----------------------------------------------------
     // Doom's step-up limit is 24. Any pit deeper than that is a one-way drop:
     // fall in (or spawn in) and you are there for good, with a damage floor
@@ -3390,6 +4333,11 @@ function _generateDungeonOnce(opts) {
         (t.cy - t.hh) >= (o.cy - o.hh) && (t.cy + t.hh) <= (o.cy + o.hh);
       const base = r.terrains.slice();
       for (const t of base) {
+        // The treads of a staircase cut into a terrace are lower than the
+        // terrace round them, which is what a pit looks like from here. Until
+        // V0.64 each flight of Terraced Heights was "rescued" with a step of
+        // its own: a 64-wide block standing in the middle of the stairs.
+        if (t.kind === 'step') continue;
         let enc = null, encArea = Infinity;
         for (const o of base) {
           if (o === t || !contains(o, t)) continue;
@@ -3701,7 +4649,7 @@ function _generateDungeonOnce(opts) {
       } else if (minDim >= 640) {
         r.pillars.push({ cx: r.cx, cy: r.cy, radius: 40 });
       }
-    } else if (minDim >= 1024 && r.type === 'square' &&
+    } else if (minDim >= 1024 && r.type === 'square' && !isLand(r.feature) &&
                r.feature !== 'courtyard' && r.feature !== 'lift' && r.feature !== 'ziggurat' &&
                // A city block is a courtyard nine times over: at 1408 wide
                // these two columns stood INSIDE its west and east buildings.
@@ -3894,6 +4842,11 @@ function _generateDungeonOnce(opts) {
     };
   };
   const secOf = (id) => sectors[+id.slice(1)];
+  // Which style of a room's landscape is at a point (0 = its yard).
+  const landAt = (r, x, y) => {
+    const g = r.land, i = Math.floor((x - r.cx - g.x0) / LAND_C), j = Math.floor((y - r.cy - g.y0) / LAND_C);
+    return i < 0 || j < 0 || i >= g.nx || j >= g.ny ? 0 : g.lab[i * g.ny + j];
+  };
   // A pad must stand wholly in ONE sector of the room (it used to be carved
   // against the outer floor wherever it landed, so a pad on the centre
   // feature or across the feature ring claimed the wrong sector on every
@@ -3935,6 +4888,8 @@ function _generateDungeonOnce(opts) {
     for (const t of (r.terrains || [])) {
       if (Math.abs(px - t.cx) < t.hw + half + m && Math.abs(py - t.cy) < t.hh + half + m) return null;
     }
+    // clear of a landscape: a pad stands in the yard round it, a cell away
+    if (r.land) for (let x = px - half - 32; x <= px + half + 32; x += 16) for (let y = py - half - 32; y <= py + half + 32; y += 16) if (landAt(r, x, y)) return null;
     // clear of the lift platform
     if (r.lift && Math.abs(px - r.lift.cx) < r.lift.ph + half + m &&
         Math.abs(py - r.lift.cy) < r.lift.ph + half + m) return null;
@@ -4318,15 +5273,20 @@ function _generateDungeonOnce(opts) {
       if (climb.mode === 'stairs') {
         const n = climb.risers.length, spare = Lbody - (n - 1) * climb.tread;
         const landLo = Math.max(climb.land, Math.floor(spare / 2 / 8) * 8);
-        // Landings keep the door's 72; treads get 88 so anything that fits
-        // the corridor fits the stairs (72 of opening between treads).
-        pieces.push({ len: landLo, sec: piece(lo, lo + 72), kind: 'landing' });
+        // The vestibule at the bottom door and the top landing keep the
+        // door's 72. Everything between them gets 120 (never more than the
+        // top landing's own ceiling), so a player running down, still in the
+        // air behind his own feet, has nothing to hit his head on.
+        const over = (f) => Math.max(f + 72, Math.min(f + 120, hi + 72));
+        const vest = landLo >= 40 || (landLo >= 32 && climb.tread >= 24) ? 16 : 8;
+        pieces.push({ len: vest, sec: piece(lo, lo + 72), kind: 'landing' });
+        if (landLo > vest) pieces.push({ len: landLo - vest, sec: piece(lo, over(lo + climb.risers[0])), kind: 'landing' });
         let h = lo;
         for (let i = 0; i < n - 1; i++) {
           h += climb.risers[i];
           // (a failing light blinks on the bottom landing only: every
           // tread on its own timer is a strobe, not a mood)
-          pieces.push({ len: climb.tread, sec: piece(h, Math.max(h + 72, Math.min(h + 88, hi + 72)), { floorTex: 'STEP2', special: 0 }), kind: 'tread' });
+          pieces.push({ len: climb.tread, sec: piece(h, over(h), { floorTex: 'STEP2', special: 0 }), kind: 'tread' });
         }
         pieces.push({ len: spare - landLo, sec: piece(hi, hi + 72, { special: 0 }), kind: 'landing' });
         heightStats.stairs++; if (climb.steep) heightStats.steepStairs++;
@@ -5166,6 +6126,35 @@ function _generateDungeonOnce(opts) {
     }
   });
 
+  // LANDSCAPES: the same lines whether the room is on its own or fused (the
+  // grid leaves a hole for every painted cell, 7a). The yard is always a
+  // line's FRONT (7d tests sides against the room's outline, which holds the
+  // yard and the country both); otherwise the lower ground is, so the front
+  // side carries the cliff. A lift's faces are its machinery: SR 62 on every
+  // side that is below it, WR 88 where you step onto it at the top.
+  rooms.forEach((room) => {
+    const g = room.land; if (!g) return;
+    const ox = room.cx + g.x0, oy = room.cy + g.y0, th = g.theme;
+    const S = g.styles, sec = g.secs, tex = (l) => (l ? S[l].riser : th.cliff);
+    for (const e of landOutline(g)) {
+      let { r: a, l: b, x1, y1, x2, y2 } = e;            // a on the right = front
+      const lift = S[a].lift ? a : S[b].lift ? b : 0;
+      const wantFront = lift ? (lift === a ? b : a) : !a || !b ? 0 : S[a].dh <= S[b].dh ? a : b;
+      if (wantFront !== a) { [a, b] = [b, a]; [x1, x2] = [x2, x1]; [y1, y2] = [y2, y1]; }
+      const sa = secOf(sec[a]), sb = secOf(sec[b]), fs = {}, bs = {}, props = { frontSide: fs, backSide: bs };
+      if (sa.floorH < sb.floorH) fs.lower = tex(b); else if (sb.floorH < sa.floorH) bs.lower = tex(a);
+      if (sa.ceilH !== sb.ceilH && !(sa.ceilTex === 'F_SKY1' && sb.ceilTex === 'F_SKY1')) {
+        const [hiS, lo] = sa.ceilH > sb.ceilH ? [fs, b] : [bs, a]; hiS.upper = S[lo].upper || tex(lo);
+      }
+      if (lift) {
+        const d = sb.floorH - sa.floorH;
+        if (d > MAX_STEP) { props.special = 62; props.tag = sb.tag; fs.lower = 'SUPPORT2'; }
+        else if (d === 0) { props.special = 88; props.tag = sb.tag; bs.lower = tex(a); }
+      }
+      emitWall(ox + x1, oy + y1, ox + x2, oy + y2, sec[a], sec[b], props);
+    }
+  });
+
   // Preferred riser (lower) texture for rasterized fused-grid sectors — e.g.
   // a building silhouette gets its facade texture instead of a generic step.
   // Consumed by the resolve pass (8b).
@@ -5342,6 +6331,13 @@ function _generateDungeonOnce(opts) {
             }
           }
         }
+      }
+    }
+    // A landscape draws its own lines: every painted cell is a hole.
+    for (const idx of groupArr) {
+      const room = rooms[idx]; if (!room.land) continue;
+      for (let gy = 0; gy < H; gy++) for (let gx = 0; gx < W; gx++) {
+        if (cellSec[gy * W + gx] === room.outerId && landAt(room, minX + (gx + 0.5) * CELL, minY + (gy + 0.5) * CELL)) cellSec[gy * W + gx] = 'PRECISE';
       }
     }
     // Overlay buildings. A "precise" building (footprint clear of other rooms)
@@ -6167,6 +7163,7 @@ function _generateDungeonOnce(opts) {
     wallTexBySector.set(r.outerId, r.palette.wall);
     if (r.rimId) wallTexBySector.set(r.rimId, r.palette.wall);
     for (const id of r._rimTwins || []) wallTexBySector.set(id, r.palette.wall);
+    if (r.land) r.land.styles.forEach((st, k) => { if (k) wallTexBySector.set(r.land.secs[k], st.riser); });
     for (const id of r.trimIds || []) wallTexBySector.set(id, r.palette.wall);
     if (r.featureId) wallTexBySector.set(r.featureId, r.palette.wall);
     for (const id of r.pillarSecIds || []) wallTexBySector.set(id, r.palette.wall);
@@ -6421,16 +7418,22 @@ function _generateDungeonOnce(opts) {
     };
     // Somewhere a player can walk up to and press: open, untagged (not a
     // lift or a door), not a damaging floor, within a step of the room.
+    // In a landscape: on whatever broad ground its goal is on, however high.
+    const lg = exRoom.land, lgAt = lg && lg.goal ? { x: exRoom.cx + lg.goal.x, y: exRoom.cy + lg.goal.y } : null;
+    const broad = new Set();
+    if (lg) lg.styles.forEach((st, k) => { if (k && LAND_STAND.has(st.kind)) broad.add(lg.secs[k]); });
     const goodHost = (id) => {
       const h = id ? secOf(id) : null;
       return !!h && !h.tag && !h.special && h.ceilH - h.floorH >= 72 &&
-        Math.abs(h.floorH - exRoom.floorH) <= 24;
+        (broad.has(id) || Math.abs(h.floorH - exRoom.floorH) <= 24);
     };
     const POST_W = 64, POST_D = 32, POST_H = 64;
     // Snap the post's centre to the 8-grid (SW1EXIT alignment), and offset
     // so the marker thing sits on the SOUTH face the player will press.
-    let pcx = Math.round(mk.x / 8) * 8;
-    let pcy = Math.round((mk.y + POST_D / 2) / 8) * 8;
+    // A marker left at the middle of the room means "somewhere in it".
+    const at = lgAt && Math.abs(mk.x - exRoom.cx) <= 8 && Math.abs(mk.y - exRoom.cy) <= 8 ? lgAt : mk;
+    let pcx = Math.round(at.x / 8) * 8;
+    let pcy = Math.round((at.y + POST_D / 2) / 8) * 8;
 
     // The post is carved in AFTER every room and building, straight at the
     // marker, with no regard for what is already there. Land it flush against
@@ -6713,7 +7716,14 @@ function _generateDungeonOnce(opts) {
     windowLinks: windowLinks.map(w => ({ from: w.U, to: w.V, bay: w.baySec, slot: w.slotSec,
       sill: w.sill, top: w.top, drop: rooms[w.U].floorH - rooms[w.V].floorH })) };
 
-  return { vertices: outVerts, linedefs: outLines, sidedefs: outSides, sectors: prunedSectors, things, lightPlan, heightPlan };
+  const out = { vertices: outVerts, linedefs: outLines, sidedefs: outSides, sectors: prunedSectors, things, lightPlan, heightPlan };
+  // The best place in each landscape (a summit, a tower's deck, a keep): the
+  // director puts what matters there.
+  if (rooms.some(r => r.land)) {
+    out.landGoals = {};
+    rooms.forEach((r, i) => { if (r.land && r.land.goal) out.landGoals[i] = { x: r.cx + r.land.goal.x, y: r.cy + r.land.goal.y }; });
+  }
+  return out;
 }
 
 // ============================================================================
@@ -6777,7 +7787,7 @@ function pointInPolygon(px, py, pts) {
 //   plain   nothing to keep
 const FUSE_ISLAND = new Set(['canal', 'plaza', 'depot', 'bunker', 'courtyard', 'cityblock', 'custom',
   'chasm', 'amphitheater', 'crossfire', 'keep', 'catacombs', 'library', 'colonnade', 'cathedral',
-  'terraces', 'sunkencourt']);
+  'terraces', 'sunkencourt', ...Object.keys(LAND_FEATURES)]);
 const FUSE_RING = new Set(['platform', 'sky', 'pit', 'altar', 'pool', 'crypt', 'lake', 'reactor',
   'gallery', 'liminal', 'garden', 'throne', 'mausoleum', 'foundry', 'observatory', 'sewer']);
 const FUSE_RING_INSET = 96;     // the generator's INNER_INSET
@@ -9693,7 +10703,7 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
           paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div className="text-xs font-bold tracking-widest"
           style={{ color: COLORS.amber, letterSpacing: '0.06em', lineHeight: 1.15 }}>
-          SHAPESHIFTER <span style={{ display: 'block', fontSize: 9, color: COLORS.textDim }}>V0.63</span>
+          SHAPESHIFTER <span style={{ display: 'block', fontSize: 9, color: COLORS.textDim }}>V0.64</span>
         </div>
         <div className="flex gap-1.5" style={{ flexWrap: 'wrap', justifyContent: 'flex-end', marginLeft: 'auto', alignItems: 'stretch' }}>
           {(arena || baseMap) && !previewMap && (
@@ -9884,11 +10894,13 @@ function ShapeShifter({ handoff, onClearHandoff, onOpenEther, arena } = {}) {
               </button>
             </span>
           ))}
-          {SHAPESHIFTER_PRESETS.map(p => (
+          {/* the landscapes first: at the end of the list they were ten thumb-swipes away.
+              (Only the chips move. The array's order is what a seed picks from.) */}
+          {[...SHAPESHIFTER_PRESETS.filter(p => p.land), ...SHAPESHIFTER_PRESETS.filter(p => !p.land)].map(p => (
             <button key={p.id} onClick={() => addPreset(p)}
               style={{ display: 'inline-block', padding: '6px 10px', marginRight: 6,
-                       fontSize: 11, fontFamily: monoStack, color: COLORS.cyan,
-                       border: '1px solid ' + COLORS.border, borderRadius: 4,
+                       fontSize: 11, fontFamily: monoStack, color: p.land ? '#8fe388' : COLORS.cyan,
+                       border: '1px solid ' + (p.land ? '#8fe38866' : COLORS.border), borderRadius: 4,
                        background: COLORS.bg }}>
               + {p.label}
             </button>
@@ -10130,7 +11142,7 @@ function measureMapBudget(map) {
 // against real builds across seeds (mean leaning toward the worst seed).
 // Overlap is cheaper per room — stacked rooms share the same ground.
 const BUDGET_PER_ROOM = [[0, 300], [0.25, 260], [0.45, 180], [0.7, 130]];
-function estimateBudget(roomCount, fuseChance) {
+function estimateBudget(roomCount, fuseChance, relief) {
   const f = Math.max(0, Math.min(0.7, fuseChance == null ? 0.45 : fuseChance));
   let per = BUDGET_PER_ROOM[BUDGET_PER_ROOM.length - 1][1];
   for (let i = 0; i < BUDGET_PER_ROOM.length - 1; i++) {
@@ -10138,16 +11150,51 @@ function estimateBudget(roomCount, fuseChance) {
     if (f >= f0 && f <= f1) { per = p0 + ((p1 - p0) * (f - f0)) / (f1 - f0); break; }
   }
   const limit = ENGINE_LIMITS.blockmapMaxOffset.limit;
-  const pct = Math.round((100 * roomCount * per) / limit);
-  return { pct, maxRooms: Math.floor(limit / per),
+  // steep levels: stairs on most corridors, and up to four landscapes at the
+  // price of four or five plain rooms each (measured, V0.64)
+  let fixed = 0;
+  if (relief === 'steep' && roomCount >= 4) { per *= 1.05; fixed = 1300 * Math.min(LAND_DEAL_MAX, 1 + Math.floor(roomCount / 9)); }
+  const words = roomCount * per + fixed;
+  const pct = Math.round((100 * words) / limit);
+  return { pct, maxRooms: Math.floor((limit - fixed) / per),
     level: pct > 100 ? 'over' : pct >= BUDGET_WARN_PCT ? 'warn' : 'ok' };
 }
 const ETHER_MAX_ROOMS = 300;      // dial ceiling; the budget meter is the real judge
 
-function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, existing, fuseChance, complexes }) {
+// LANDSCAPES IN A LAYOUT (V0.64). A steep level is built round them: the
+// first room is one, the others hang off its sides, and more are dealt in at
+// even spacing. How many: about one room in nine, and no more than
+// LAND_DEAL_MAX, because each costs the blockmap what four to six ordinary rooms do.
+// Flat and rolling levels leave them out of the draw altogether, so they are
+// the levels they always were; anyone can still place one by hand.
+const LAND_DEAL_MAX = 4;
+const isOutland = (r) => isLand(r.feature) && !LAND_FEATURES[r.feature].roof;
+function landDeal(rng, lands, roomCount) {
+  const n = roomCount < 4 ? 0 : Math.min(LAND_DEAL_MAX, 1 + Math.floor(roomCount / 9));
+  const deck = lands.slice(), out = new Map();
+  for (let i = deck.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); const t = deck[i]; deck[i] = deck[j]; deck[j] = t; }
+  // open country in the middle of the level, never a roofed hall; and of the
+  // first two, one that is mostly water
+  const front = (at, ok) => { const f = deck.findIndex((p, i) => i >= at && ok(p)); if (f > at) deck.splice(at, 0, deck.splice(f, 1)[0]); };
+  const wet = (p) => p.feature === 'greatlake' || p.feature === 'reservoir';
+  front(0, isOutland); if (deck[0] && !wet(deck[0])) front(1, wet);
+  for (let k = 0; k < n && deck.length; k++) out.set(Math.floor(k * roomCount / n), deck[k % deck.length]);
+  return out;
+}
+function etherGenerateLevel({ rng, presets: allPresets, roomCount: roomsAsked, enemyCount, difficulty, existing, fuseChance, complexes, relief }) {
+  const landPresets = allPresets.filter(p => p.land);
+  const presets = landPresets.length ? allPresets.filter(p => !p.land) : allPresets;
+  // A corridor level is close to what the engine can load at 100 rooms, and a
+  // landscape costs about six of them there. So as a level nears that size,
+  // each landscape takes the place of some: from 70 rooms, up to six apiece.
+  let roomCount = roomsAsked;
+  if (relief === 'steep' && landPresets.length && !complexes && fuseChance != null && fuseChance < 0.3 && roomsAsked > 70) {
+    roomCount = roomsAsked - Math.round(6 * LAND_DEAL_MAX * Math.min(1, (roomsAsked - 70) / 30));
+  }
+  const deal = relief === 'steep' && landPresets.length ? landDeal(rng, landPresets, roomCount) : new Map();
   const sn32 = v => Math.round(v / 32) * 32;
   const sizeOf = r => r.type === 'square' ? Math.max(r.w | 0, r.h | 0) : 2 * (r.r | 0);
-  const rooms = existing && existing.rooms ? existing.rooms.map(r => ({ ...r })) : [];
+  const rooms = existing && existing.rooms ? existing.rooms.map(r => (isLand(r.feature) ? { ...r, land: true } : { ...r })) : [];
   const connections = existing && existing.connections ? [...existing.connections] : [];
   // fuseChance 0 = corridor-only layout (every room separate, joined by a
   // doored corridor). fuseChance 1 = every room overlaps another where it
@@ -10159,6 +11206,10 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
   // corridors. Rooms of different complexes never touch.
   const fc = fuseChance == null ? 0.45 : fuseChance;
   const half = r => (r.type === 'square' ? Math.max(r.w, r.h) : 2 * r.r) / 2;
+  // Half a room's extent along one axis. Everything but a landscape keeps the
+  // square envelope it always had; a landscape is long, and 400 units of
+  // nothing beyond its short side is a corridor nobody wants to walk.
+  const halfX = r => (r.land ? r.w / 2 : half(r)), halfY = r => (r.land ? r.h / 2 : half(r));
   const boxOf = (r, cx, cy) => r.type === 'square'
     ? { x0: cx - r.w / 2, x1: cx + r.w / 2, y0: cy - r.h / 2, y1: cy + r.h / 2 }
     : { x0: cx - r.r, x1: cx + r.r, y0: cy - r.r, y1: cy + r.r };
@@ -10195,7 +11246,15 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
       const angle = (Math.floor(rng() * 8) * 45 + (rng() - 0.5) * 24) * Math.PI / 180;
       const span = (sizeOf(a) + sizeOf(room)) / 2;
       const d = sn32(span * (0.5 + rng() * 0.38));
-      const cx = sn32(a.cx + Math.cos(angle) * d), cy = sn32(a.cy + Math.sin(angle) * d);
+      let cx = sn32(a.cx + Math.cos(angle) * d), cy = sn32(a.cy + Math.sin(angle) * d);
+      // Onto (or of) a landscape: along its edge, 128 deep and no more. The
+      // yard round the painting is 128; a deeper bite would eat the country.
+      if (a.land || room.land) {
+        const dir = Math.floor(angle / (Math.PI / 2) + 8.5) % 4, A = boxOf(a, 0, 0), R0 = boxOf(room, 0, 0);
+        const px = Math.max(A.x1, R0.x1) - 128, py = Math.max(A.y1, R0.y1) - 128, q = rng() * 2 - 1;
+        cx = sn32(a.cx + (dir === 0 ? A.x1 + R0.x1 - 128 : dir === 2 ? 128 - A.x1 - R0.x1 : q * px));
+        cy = sn32(a.cy + (dir === 1 ? A.y1 + R0.y1 - 128 : dir === 3 ? 128 - A.y1 - R0.y1 : q * py));
+      }
       const cand = { ...room, cx, cy }, P = roomOutline(cand), B = boxOf(room, cx, cy);
       if (!convexOverlapIsWalkable(roomOutline(a), P)) continue;
       let ok = true, lost = 0, shrunk = 0, touched = 0;
@@ -10206,6 +11265,7 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
         if (m) { ok = false; break; }
         if (convexOverlapDepth(polys[j], P) <= 0) continue;
         touched++;
+        if ((o.land || room.land) && Math.min(B.x1 - O.x0, O.x1 - B.x0, B.y1 - O.y0, O.y1 - B.y0) > 160) { ok = false; break; }
         if (pointInPolygon(o.cx, o.cy, P) || pointInPolygon(cx, cy, polys[j])) { ok = false; break; }
         const later = [P];
         for (let q = j + 1; q < rooms.length; q++) later.push(polys[q]);
@@ -10226,7 +11286,7 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
   let complex = [], complexLeft = 0;          // complexes mode: the one being built
   let nextN = 1 + rooms.length;
   for (let i = 0; i < roomCount; i++) {
-    const p = presets[Math.floor(rng() * presets.length)];
+    const p = deal.get(i) || presets[Math.floor(rng() * presets.length)];
     const id = 'ew' + (nextN++);
     const room = { ...p, id, cx: 0, cy: 0 };
     if (rooms.length === 0) {
@@ -10238,6 +11298,7 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
       const pool = rooms.slice(Math.max(0, rooms.length - 6));
       let fused = null;
       if (complexes) {
+        if (room.land) complexLeft = 0;          // a landscape starts a complex of its own
         if (complexLeft > 0) {
           const inC = new Set(complex);
           fused = placeOverlap(room, complex, (o) => inC.has(o));
@@ -10256,7 +11317,7 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
         if (complexes) {
           // a new complex starts here: alone about a third of the time,
           // otherwise two to five rooms
-          complex = [room]; complexLeft = rng() < 0.34 ? 0 : 1 + Math.floor(rng() * 4);
+          complex = [room]; complexLeft = rng() < 0.34 && !room.land ? 0 : 1 + Math.floor(rng() * 4);
         }
         // Corridor mode: place on a CARDINAL axis from the anchor (corridors
         // carve along axes, so cardinal neighbours always connect cleanly)
@@ -10264,11 +11325,8 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
         // separated rooms keep sightlines door-gated (visplane safety) and
         // guarantee the corridor has clear ground to carve through.
         const overlapsAny = (cx, cy) => {
-          const h = half(room) + 96;   // 96 = corridor clearance margin
-          return rooms.some(o => {
-            const oh = half(o);
-            return Math.abs(cx - o.cx) < h + oh && Math.abs(cy - o.cy) < h + oh;
-          });
+          const hx = halfX(room) + 96, hy = halfY(room) + 96;   // 96 = corridor clearance margin
+          return rooms.some(o => Math.abs(cx - o.cx) < hx + halfX(o) && Math.abs(cy - o.cy) < hy + halfY(o));
         };
         // COMPACT growth. Always anchoring to the last few rooms grew the
         // level as a wandering chain, so its bounding box scaled with the
@@ -10282,18 +11340,29 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
         let anchor = pool[Math.floor(rng() * pool.length)];
         let placed = false;
         const spots = [];
+        const hubs = deal.size ? rooms.filter(o => o.land) : [];
         for (let attempt = 0; attempt < 48 && spots.length < 4; attempt++) {
-          const a = (attempt % 2 === 1 || attempt % 12 === 11)
+          const a = hubs.length && !room.land && attempt % 3 === 0 ? hubs[Math.floor(rng() * hubs.length)]
+            : (attempt % 2 === 1 || attempt % 12 === 11)
             ? rooms[Math.floor(rng() * rooms.length)] : pool[Math.floor(rng() * pool.length)];
           const dir = Math.floor(rng() * 4);   // 0 E, 1 N, 2 W, 3 S
           // A hexagon comes to a POINT east and west — there is no flat wall
           // there to carry a corridor — so it can only be joined north or
           // south. Asking for the impossible left such rooms cut off.
           if ((dir === 0 || dir === 2) && (a.type === 'hexagon' || room.type === 'hexagon')) continue;
-          const span = half(a) + half(room);
+          const ew = dir === 0 || dir === 2;
+          const span = ew ? halfX(a) + halfX(room) : halfY(a) + halfY(room);
           const d = sn32(span + 192 + rng() * 256 + Math.floor(attempt / 8) * 256);
-          const cx = sn32(a.cx + (dir === 0 ? d : dir === 2 ? -d : 0));
-          const cy = sn32(a.cy + (dir === 1 ? d : dir === 3 ? -d : 0));
+          // Along a landscape's side there is room for three or four others,
+          // not one: slide off the middle, but keep the smaller room's own
+          // middle well inside the larger one's wall.
+          let slide = 0;
+          if (a.land || room.land) {
+            const la = ew ? halfY(a) : halfX(a), lb = ew ? halfY(room) : halfX(room);
+            slide = (rng() * 2 - 1) * Math.max(0, Math.max(la, lb) - 160);
+          }
+          const cx = sn32(a.cx + (dir === 0 ? d : dir === 2 ? -d : slide));
+          const cy = sn32(a.cy + (dir === 1 ? d : dir === 3 ? -d : slide));
           if (!overlapsAny(cx, cy)) spots.push({ cx, cy, a, score: cx * cx + cy * cy });
         }
         if (spots.length) {
@@ -10302,8 +11371,8 @@ function etherGenerateLevel({ rng, presets, roomCount, enemyCount, difficulty, e
         }
         if (!placed) {
           // Dense cluster — push straight out past the current extent.
-          const ext = Math.max(...rooms.map(o => Math.abs(o.cx) + half(o), 0));
-          room.cx = sn32(ext + half(room) + 256);
+          const ext = Math.max(...rooms.map(o => Math.abs(o.cx) + halfX(o), 0));
+          room.cx = sn32(ext + halfX(room) + 256);
           room.cy = sn32(anchor.cy);
         }
         connections.push({ id: 'ewc' + i + '_' + nextN, fromId: anchor.id, toId: id, kind: 'corridor' });
@@ -10432,7 +11501,7 @@ const DIR_KEY_THINGS = { 5: 'blue', 40: 'blue', 6: 'yellow', 39: 'yellow', 13: '
 // Room themes that read as a defensible "fort" (where a power weapon
 // belongs in deathmatch) and as "nooks and crannies" (the chainsaw room).
 const DIR_FORTS = new Set(['keep', 'crossfire', 'amphitheater', 'ziggurat', 'platform', 'altar',
-  'throne', 'bunker', 'courtyard', 'observatory', 'reactor', 'terraces', 'sunkencourt']);
+  'throne', 'bunker', 'courtyard', 'observatory', 'reactor', 'terraces', 'sunkencourt', 'castle', 'spire', 'greathall', 'mountain']);
 const DIR_NOOKS = new Set(['catacombs', 'crypt', 'colonnade', 'library', 'mausoleum', 'gallery']);
 
 // ---- geometry probe: "what is at this point?" on a built map --------------
@@ -10551,7 +11620,14 @@ function dirWalk(probe) {
   const LIFTS = new Set([10, 21, 62, 88, 120, 121, 122, 123]);
   const liftTags = new Set();
   for (const L of probe.lines) if (LIFTS.has(L.special) && L.tag) liftTags.add(L.tag);
-  const isLift = (s) => !!(s.tag && liftTags.has(s.tag));
+  // How low a floor goes: a lift travels from where it rests down to the
+  // lowest ground beside it. It takes you to what is within a step of either
+  // end — not onto the posts either side of its shaft (V0.64: it used to join
+  // everything it touched, and a prize could have been laid on top of one).
+  const lowOf = new Map();
+  for (const L of probe.lines) if (L.fs && L.bs && L.fs !== L.bs) for (const [s, n] of [[L.fs, L.bs], [L.bs, L.fs]])
+    if (s.tag && liftTags.has(s.tag)) lowOf.set(s, Math.min(lowOf.has(s) ? lowOf.get(s) : s.floorH, n.floorH));
+  const low = (s) => (lowOf.has(s) ? lowOf.get(s) : s.floorH);
   const fwd = new Map(), rev = new Map();
   const edge = (a, b, key) => {
     const fa = fwd.get(a); if (fa) fa.push({ to: b, key }); else fwd.set(a, [{ to: b, key }]);
@@ -10569,7 +11645,12 @@ function dirWalk(probe) {
     }
     if (L.flags & 1) continue;
     if (A.ceilH <= A.floorH || B.ceilH <= B.floorH) continue;
-    if (isLift(A) || isLift(B)) { edge(A, B, null); edge(B, A, null); continue; }
+    if (lowOf.has(A) || lowOf.has(B)) {
+      const top = Math.min(A.ceilH, B.ceilH);
+      if (low(B) - A.floorH <= 24 && top - low(B) >= 56) edge(A, B, null);
+      if (low(A) - B.floorH <= 24 && top - low(A) >= 56) edge(B, A, null);
+      continue;
+    }
     if (Math.min(A.ceilH, B.ceilH) - Math.max(A.floorH, B.floorH) < 56) continue;
     if (B.floorH - A.floorH <= 24) edge(A, B, null);
     if (A.floorH - B.floorH <= 24) edge(B, A, null);
@@ -10670,7 +11751,8 @@ function dirPickExit(rooms, g, startIdx, allowed) {
   for (let i = 0; i < rooms.length; i++) {
     if (i === startIdx || (allowed && !allowed(i))) continue;
     const d = Math.hypot(rooms[i].cx - rooms[startIdx].cx, rooms[i].cy - rooms[startIdx].cy);
-    const score = g.depth[i] * 1e6 + d;
+    // a summit or a keep is worth finishing on: it counts as a room or two deeper
+    const score = (g.depth[i] + (isOutland(rooms[i]) ? 1.5 : 0)) * 1e6 + d;
     if (score > bestScore) { bestScore = score; best = i; }
   }
   return best === -1 ? startIdx : best;
@@ -10790,9 +11872,18 @@ function dirPlaceThings(lvl, map, opts) {
   });
   const g = dirGraph(rooms, lvl.connections, startIdx);
   let p1 = startMark ? { x: startMark.x, y: startMark.y } : { x: rooms[startIdx].cx, y: rooms[startIdx].cy };
+  // A start on top of a crate is a start nobody can walk back to (V0.64): the
+  // ground must be somewhere the places it leads to lead back to.
+  const homely = new Map();
+  const isHome = (s) => {
+    if (homely.has(s)) return homely.get(s);
+    const f = walk.flood(s, walk.fwd, null), r = walk.flood(s, walk.rev, null);
+    let n = 0; for (const q of f) if (r.has(q)) n++;
+    const ok = n * 2 >= f.size; homely.set(s, ok); return ok;
+  };
   const safeStart = (x, y) => {
     const s = probe.canStand(x, y, 24, 56);
-    return s && !DIR_DAMAGE_FLOORS.has(s.special) ? s : null;
+    return s && !DIR_DAMAGE_FLOORS.has(s.special) && isHome(s) ? s : null;
   };
   if (!safeStart(p1.x, p1.y)) {
     const r = rooms[startIdx];
@@ -10840,6 +11931,8 @@ function dirPlaceThings(lvl, map, opts) {
   });
   put(1, p1.x, p1.y, deg(entry[startIdx].x, entry[startIdx].y), 7, 16);
   for (const e of exitMarks) { out.push({ ...e }); placed.push({ x: e.x, y: e.y, r: 48 }); }
+  // (a landscape builds its exit at its goal, not at the marker)
+  if (map.landGoals) for (const L of probe.lines) if (L.special === 11) placed.push({ x: (L.x1 + L.x2) / 2, y: (L.y1 + L.y2) / 2, r: 56 });
   const exitIdx = (() => {
     if (!exitMarks.length) return -1;
     let b = -1, bd = Infinity;
@@ -10883,7 +11976,8 @@ function dirPlaceThings(lvl, map, opts) {
   };
   const safeItem = (s) => s.ok && !s.hurt;
   // The room's showpiece spot: reachable, as central as it gets.
-  const landmark = (ri, r) => pick(ri, r || 20, 16, safeItem, (s) => -centreDist(ri, s));
+  const goalOf = (ri) => (map.landGoals && map.landGoals[ri]) || null;
+  const landmark = (ri, r) => { const q = goalOf(ri); return pick(ri, r || 20, 16, safeItem, q ? (s) => -Math.hypot(s.x - q.x, s.y - q.y) : (s) => -centreDist(ri, s)); };
   const item = (type, ri, score, pred) => {
     const s = pick(ri, 20, 16, pred || safeItem, score || ((sp) => spread(sp)));
     if (!s) return null;
@@ -11430,14 +12524,17 @@ function etherProposeWindows(rooms, connections) {
     else continue;
     if (gap > 512 || span < 256) continue;
     if (has.has(rooms[i].id + '|' + rooms[j].id)) continue;
-    cand.push({ i, j, score: span * 2 - gap });
+    // a window onto open country is the one to have (V0.64)
+    const vista = isOutland(rooms[i]) !== isOutland(rooms[j]) ? 4096 : 0;
+    cand.push({ i, j, score: span * 2 - gap + vista });
   }
   cand.sort((p, q) => q.score - p.score || p.i - q.i || p.j - q.j);
   const per = rooms.map(() => 0);
-  let left = Math.max(1, Math.round(rooms.length * 0.4));
+  const most = rooms.map(r => (isOutland(r) ? 6 : 2));
+  let left = Math.max(1, Math.round(rooms.length * 0.4)) + 2 * rooms.filter(isOutland).length;
   for (const c of cand) {
     if (left <= 0) break;
-    if (per[c.i] >= 2 || per[c.j] >= 2) continue;
+    if (per[c.i] >= most[c.i] || per[c.j] >= most[c.j]) continue;
     per[c.i]++; per[c.j]++; left--;
     connections.push({ id: 'eww' + c.i + '_' + c.j, fromId: rooms[c.i].id, toId: rooms[c.j].id, kind: 'window' });
   }
@@ -11708,7 +12805,8 @@ function arenaSanitizeLevel(raw) {
     const type = r.type === 'octagon' || r.type === 'hexagon' ? r.type : 'square';
     const o = { id, type, cx: g32(r.cx, -16384, 16384, 0), cy: g32(r.cy, -16384, 16384, 0),
       feature: FEATS.has(r.feature) ? r.feature : 'none' };
-    if (type === 'square') { o.w = g32(r.w, 128, 2048, 512); o.h = g32(r.h, 128, 2048, 512); }
+    const big = isLand(o.feature) ? 3072 : 2048;
+    if (type === 'square') { o.w = g32(r.w, 128, big, 512); o.h = g32(r.h, 128, big, 512); }
     else o.r = g32(r.r, 128, 1024, 384);
     if (typeof r.label === 'string') o.label = r.label.replace(/[^A-Za-z0-9 _.\-']/g, '').slice(0, 24);
     // a floor height the author pinned (V0.61): a number, snapped and clamped
@@ -12891,7 +13989,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         padding: '6px 8px', borderBottom: '1px solid ' + COLORS.border, background: COLORS.bgPanel,
         paddingTop: 'calc(env(safe-area-inset-top) + 0.375rem)' }}>
         <div style={{ color: '#9966ff', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>
-          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.63</span>
+          ETHERWAD <span style={{ fontSize: 9, color: COLORS.textDim }}>V0.64</span>
         </div>
         <button onClick={onBack}
           style={{ padding: '6px 12px', fontSize: 11, fontWeight: 700, letterSpacing: '0.1em',
@@ -12932,7 +14030,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
             <select value={relief} onChange={e => setRelief(e.target.value)} style={inputStyle}>
               <option value="flat">Flat (one level, as before)</option>
               <option value="rolling">Rolling (stairs, terraces, windows)</option>
-              <option value="steep">Steep (long flights, lifts, big drops)</option>
+              <option value="steep">Steep (lakes, canyons, mountains, castles, lifts)</option>
             </select></div>
           <div><label style={labelStyle}>Quantum entropy</label>
             <div style={{ ...inputStyle, color: info.status === 'ok' ? COLORS.cyan : info.status === 'error' ? COLORS.danger : COLORS.amber }}>
@@ -12946,7 +14044,7 @@ function EtherWad({ onEditInShapeShifter, onBack, customPresets }) {
         {(() => {
           // Engine budget: an ESTIMATE for what the dials will produce next,
           // and the MEASURED figure for the level on screen.
-          const est = estimateBudget(roomCount, structure === 'complexes' ? 0.5 : overlap / 100);
+          const est = estimateBudget(roomCount, structure === 'complexes' ? 0.3 : overlap / 100, relief);
           const tone = (lvl) => lvl === 'over' ? COLORS.danger : lvl === 'warn' ? COLORS.amber : COLORS.cyan;
           const bar = (pct, lvl) => (
             <div style={{ height: 8, background: COLORS.bg, border: '1px solid ' + COLORS.border,

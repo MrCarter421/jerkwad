@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.63** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.64** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -24,6 +24,9 @@ CLAUDE.md        — this file.
 .claude/skills/doom-verticality/SKILL.md
                  — height: the elevation plan, stairs, lifts, windows, terraces.
                    Read it before touching anything that changes a floor.
+.claude/skills/doom-landscapes/SKILL.md
+                 — lakes, canyons, mountains, a dam, a castle: how they are painted,
+                   how steep levels are built round them, and the player-box walk.
 ```
 
 ### Branches
@@ -379,6 +382,30 @@ browser (which must rebuild the host's WAD byte for byte). Everything is in the 
   characters (11 over 60k), build in <= 0.4 s at 6–47% of the engine budget, and boot in
   the real engine (MAP01, 07, 12, 20, 28, 30 tried).
 
+## Landscapes (V0.64)
+
+Rules, measurements and gaps are in the `doom-landscapes` skill.
+
+- **Seven presets** with `land: true`: Great Lake, River Canyon, The Mountain, The Dam,
+  Castle, The Spire (all outdoors) and Great Hall. Anyone can place them in ShapeShifter;
+  the generator deals them only when `relief === 'steep'` (`landDeal`, up to 4 a level,
+  the first one is the hub). Flat and rolling levels choose the rooms they always did.
+- **`paintLand`** labels a 32-unit cell lattice with styles and draws the outline with cut
+  corners. A painter is an entry in `LAND_PAINTERS`; `LAND_FEATURES` has its rim, sky and
+  smallest size; `LAND_THEMES` its colours (one theme a level). Own dice, seeded by one
+  `rand()` drawn only for land rooms.
+- **`landSettle` then `landSnug`** remove places a player could get into and not leave.
+  `landSnug` is the one that matters: it moves a player's box over the drawn outline.
+- In the generator: `r.land` / `r.land.secs`, `landAt(r, x, y)`; painted cells are
+  `'PRECISE'` holes in the fusion grid; generic columns and pads keep off them.
+- **`map.landGoals[roomIdx]`** — the best spot (summit, deck, keep). An exit marker at a
+  landscape's centre is built at its goal.
+- **The player is a box** (`scripts/lib/walk.js`, `check-walk.js`): 32 × 32 × 56, on the
+  highest floor he touches, under the lowest ceiling he touches. Reachability by sectors
+  missed two real bugs; use the walk for any "can he get there" question.
+- `dirWalk` and the validators no longer treat a lift as joined to everything it touches:
+  only to floors within a step of where it stops (`G.liftLows` / `G.liftStep`).
+
 ## The arena: styles and hand-made levels (V0.60)
 
 All in the engine (`arena*` functions, exported by `build_engine.js`); `arena/index.html`
@@ -484,6 +511,9 @@ node scripts/check-reachability.js      # every room reachable from P1 through d
 node scripts/check-fusion.js            # EVERY preset fused with a plain room, from every side
 node scripts/check-heights.js           # stairs climb, lifts can be called, windows are for looking, tall yards show their sky, every room both ways
 STYLE=mixed node scripts/check-heights.js 10 16     # ...terraces in overlapped rooms (and STYLE=overlap)
+node scripts/check-walk.js 12 16        # a PLAYER-SIZED box walks it: corridors (every gap x rise), levels, presets
+ONLY=levels RELIEF=steep STYLE=mixed node scripts/check-walk.js 30 16   # ONLY=corridors|levels|presets
+node scripts/check-land.js 6            # landscapes painted, repeatable, tall and wet enough; steep levels built round them
 node scripts/check-light.js 30 14       # the light plan: doorways, depth, seams, hazards, effects
 MOOD=dark node scripts/check-light.js 30 14      # ...and the other two moods (bright | dark)
 # the editor's overlapped path — every check takes FUSE=<0..1>, and all are hard failures now
@@ -578,6 +608,19 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.64: **landscapes, and stairs you can walk down.**
+  - *Fixed*: the player stuck at the bottom of a stair corridor (48 of headroom where the
+    lowest tread meets the door's ceiling — every flight with 32-deep treads, downhill);
+    the block in the middle of Terraced Heights' stairs (an escape step for a pit that was
+    a staircase); hollows in Rolling Hills; a start on top of a depot crate.
+  - *Seven landscapes*, drawn to measurements of two hand-made outdoor maps.
+  - *Steep levels are built round them*: open space 1.3M -> 4.3M, water 5% -> 13%, height
+    you can walk inside the largest one 21 -> 316, median overlook 40 -> 101 (corridor
+    style, 16 rooms). Exits on summits, windows onto open country.
+  - *EtherWad*: the budget estimate knows about steep levels and complexes.
+  - *Validators*: `check-walk.js`, `check-land.js`, `scripts/lib/walk.js`.
+  - Flat levels without Terraced Heights are byte-identical to V0.63; rolling ones have
+    the same rooms and differ by the stair fix. Steep seeds build different levels.
 - V0.63: **maps from .wad files — played, hosted, and built onto.**
   - *Import*: a reader that checks every offset, a sanitizer that turns anything vanilla
     would stop on into something it plays (stand-in textures and flats, open openings,
@@ -748,6 +791,13 @@ Classic Doom combat-space ideas, applied when adding a structure:
   and `check-traps.js` enforce this.
 
 ## Known issues / next ideas
+
+- **Landscapes are still smaller and drier than the maps they were measured against**: the
+  largest open space is under half, water about half. Joining two under one sky is the
+  next step. The director does not yet place monsters for the view from a ledge.
+
+- **Dragging a room over a landscape repaints it.** The land is painted into what is left
+  of the room, so things already placed on it can end up in water or on a cliff.
 
 - **Imported maps play with the stock art.** A PWAD's own textures, flats, sprites and
   music are not carried (stand-ins are named in the notes); only one map at a time, always

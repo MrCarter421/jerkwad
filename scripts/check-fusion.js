@@ -149,8 +149,8 @@ function inspect(preset, arr, seed) {
   }
 
   // walk graph
-  const liftTags = new Set(map.linedefs.filter(l => LIFTS.has(l.special) && l.tag).map(l => l.tag));
-  const isLift = s => !!(s.tag && liftTags.has(s.tag)), closed = s => s.ceilH === s.floorH;
+  const lows = G.liftLows(map, LIFTS);
+  const isLift = s => lows.has(s.id), closed = s => s.ceilH === s.floorH;
   const fwd = new Map(), rev = new Map();
   const edge = (a, b) => { (fwd.get(a) || fwd.set(a, new Set()).get(a)).add(b); (rev.get(b) || rev.set(b, new Set()).get(b)).add(a); };
   for (const l of map.linedefs) {
@@ -159,7 +159,7 @@ function inspect(preset, arr, seed) {
     if (!A || !B || A === B) continue;
     if (DOORS.has(l.special)) { edge(A.id, B.id); edge(B.id, A.id); continue; }
     if ((l.flags & 1) || closed(A) || closed(B)) continue;
-    if (isLift(A) || isLift(B)) { edge(A.id, B.id); edge(B.id, A.id); continue; }
+    if (isLift(A) || isLift(B)) { if (G.liftStep(lows, A, B)) edge(A.id, B.id); if (G.liftStep(lows, B, A)) edge(B.id, A.id); continue; }
     if (Math.min(A.ceilH, B.ceilH) - Math.max(A.floorH, B.floorH) < HEADROOM) continue;
     if (B.floorH - A.floorH <= STEP) edge(A.id, B.id);
     if (A.floorH - B.floorH <= STEP) edge(B.id, A.id);

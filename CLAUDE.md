@@ -9,7 +9,7 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.64** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.65** (see the version `<span>` in the ShapeShifter/EtherWad headers).
 
 ## Repo layout
 
@@ -50,6 +50,7 @@ Rebuild steps (Node + esbuild; puppeteer for e2e) — both scripts are committed
 node scripts/build_app.js /tmp/app.js    # wad_editor.jsx → minified bundle
 node scripts/build_html.js /tmp/app.js   # splice into index.html + refresh build meta
 node scripts/build_engine.js             # arena/engine.js — React-free generator bundle
+node scripts/stamp_assets.js             # fingerprints of the engine files, into the pages
 ```
 
 esbuild is expected at `/tmp/node_modules/esbuild` (override with `ESBUILD=<path>`).
@@ -123,10 +124,9 @@ The heart of everything. Single deterministic pass (own seeded `rand()`), roughl
 - **Open sectors need floor ≤ ceil**: sky rooms must set `ceilH` above the tallest
   structure (cityblock is `+512` for skyscraper tiers, V0.50). Solid (floor==ceil)
   pillars may exceed the sky plane; open ones may not.
-- **A tall sky needs a rim, and everything under it a sky ceiling** (V0.62): a
-  one-sided wall is as tall as the sector in front of it, so a yard whose sky clears a
-  tower had walls that tall on every side. Such rooms set `_skyRim`; see "The sky rim".
-  A low sky in front of a higher ROOFED sector cuts the top off whatever is behind it.
+- **Every open area has one skyline and an eave** (V0.65), and everything under the sky a
+  sky ceiling: a one-sided wall is as tall as the sector in front of it, and sky hides what
+  is behind the line it ends at. See "The skyline".
 - **Nested terrains**: a terrain rect strictly inside another emits against the smallest
   container, not the room floor (V0.50). Pillars inside terrains use `enclosingId`.
   Identical-size overlapping rects are user error and will break.
@@ -295,35 +295,38 @@ Rules, numbers and sources are in `.claude/skills/doom-verticality/SKILL.md`. In
   Adding them changed which rooms every seed picks — levels are not comparable with
   V0.60 seed for seed, only engine for engine (`OLDPOOL=1` in the signature script).
 
-## The sky rim (V0.62)
+## The skyline: ceiling trim round open areas (V0.65)
 
-Rules and the two renderer facts behind them are in the verticality skill, §7b.
+Rules, renderer facts and numbers are in the verticality skill, §7b. In short:
 
-- **What**: Terraced Heights (sky + 704) and the City Block (+ 512) had walls as tall
-  as their sky plane — a canyon, the sky almost never on screen, the towers against
-  wall. Now a thin low-sky sector (`rimId`: same floor, `F_SKY1`, `_skyRim` above the
-  floor — 240 / 160) runs along the room's walls. The wall is that tall; between two
-  sky ceilings no upper is drawn, so everything taller stands against the sky.
-- **Not fused**: one ring `RIM_W` (32) in from the wall. Door lintels (16 deep) stand
-  inside it — a lintel facing the yard is a chimney of wall over the door, which is why
-  the rim is not 16. Windows open out of the rim.
-- **Fused** (7a, "SKY RIM on the grid"): the room's cells that touch the void, a
-  lintel cell, or a neighbour with a roof no higher than the rim. Terraces a later
-  roofed room has cut into get low-sky twins. Cells along a PRECISE building's facade
-  line change together and the line is retargeted (`courtWall`, `_courtLines`).
-- **It comes up, to a point**: to the ceiling of a roofed room it shares a seam with
-  (`seamNb`) and to the top of a window, never past `RIM_MAX` (416). A window that
-  needs more is dropped.
-- `outerId` is still the yard; `rimId` is in `outerIdToRoomIdx`, the 7c / 7d lists,
-  `wallTexBySector`, `roomRegionOf` and the pad clearances. `lightPlan.rooms[].rim` and
-  `heightPlan.rooms[].rim` report it.
-- **To give another room one**: set `r._skyRim` where its ceiling is set; it must be
-  in the flat-yard list and everything standing in it must have a sky ceiling.
-- Guard: `check-heights.js` SKYLINE (no wall and no door lintel in front of a sky
-  more than 448 up, every tall yard has its rim, tall faces over neighbours' openings
-  under 2% of rim wall over the run) and `check-structures.js`.
-- Levels with no City Block or Terraced Heights in them are byte-identical to V0.61
-  (and, with the two V0.61 presets held out, 8 of the 12 signature levels to V0.60).
+- Rooms under open sky that share a seam are one **area** (`skylines()`, `skyAreaOf`): one
+  wall top `T`, one sky plane `S`, one daylight. From the wall inwards: `eaveId` (a real
+  ceiling at T − 16, 16 deep, faced with a STEP texture), `rimId` (sky at T, only when
+  S > T), the yard. The eave runs over openings into roofed rooms too, so sky never ends on
+  a roof or a bare wall. (Replaces V0.62's rule that raised the rim to a roofed neighbour.)
+- **To give a room tall sky and low walls**: set `r._skyRim` where its ceiling is set.
+  Everything standing in it must have a sky ceiling, solid blocks included.
+- New sector kinds must join the same lists: `outerIdToRoomIdx`, the 7c / 7d lists,
+  `wallTexBySector`, `roomRegionOf`, `rimWidth`, `lightPlan` / `heightPlan`.
+- A shop's doorway has 8 of sky at its own roof height in front (`sillSec`); a porch is
+  open and its door is a block (`doorSec`). Both were slabs of wall up to the yard's sky.
+- Guard: `check-sky.js` (SKYLINE, TRIM, CHIMNEY, DAYLIGHT, HEAD, CUT — the last casts 72
+  rays from every spot a player can stand on, `scripts/lib/sky.js`).
+
+## Engine files carry a fingerprint (player build P18)
+
+A phone kept an old `.wasm` beside a new `.js` (the host caches scripts for hours and
+says nothing about wasm) and died with "LinkError: import function a:Od must be callable".
+
+- `scripts/stamp_assets.js` writes a hash of each engine file into the page that loads it
+  (`ASSET_V` in `play/index.html`, `engine.js?v=` in `arena/index.html`). **Run it after
+  every `build_engine.js`** (deploy does; `--check` is in the gate).
+- The player reloads once past the cache if the pair still does not match, then says what
+  to do. Guard: `check-player-assets.js` (a real browser cache, deploy A then B).
+- Browser checks pick a browser through `scripts/lib/browser.js`: an installed Chrome first,
+  never one newer than the Mac can run. None that starts = SKIPPED (exit 2), not a failure.
+- `deploy.js` refuses options it does not know, and compares the live engine files after
+  the upload.
 
 ## Maps from .wad files (V0.63)
 
@@ -514,6 +517,8 @@ STYLE=mixed node scripts/check-heights.js 10 16     # ...terraces in overlapped 
 node scripts/check-walk.js 12 16        # a PLAYER-SIZED box walks it: corridors (every gap x rise), levels, presets
 ONLY=levels RELIEF=steep STYLE=mixed node scripts/check-walk.js 30 16   # ONLY=corridors|levels|presets
 node scripts/check-land.js 6            # landscapes painted, repeatable, tall and wet enough; steep levels built round them
+ONLY=presets node scripts/check-sky.js  # every open-air room: one skyline, trimmed all round
+ONLY=levels STYLE=mixed RELIEF=steep node scripts/check-sky.js 14 20   # ...in levels, and nothing behind the sky
 node scripts/check-light.js 30 14       # the light plan: doorways, depth, seams, hazards, effects
 MOOD=dark node scripts/check-light.js 30 14      # ...and the other two moods (bright | dark)
 # the editor's overlapped path — every check takes FUSE=<0..1>, and all are hard failures now
@@ -535,6 +540,8 @@ node scripts/check-arena.js             # styles + relief in the seed, hand-made
 node scripts/check-relay-lobby.mjs      # the relay's lobby code on in-memory storage
 node scripts/check-arena-flow.mjs       # arena page + editor + that lobby, in a browser: host WAD == joiner WAD
 node scripts/check-editor-heights.mjs   # FLOOR pin, WINDOW link, relief button, EtherWad Relief -> editor, in a browser
+node scripts/check-xss.js               # lobby names, a relay's build name, ?relay= : text, never markup
+node scripts/check-player-assets.js     # a phone with yesterday's engine files gets today's game
 node scripts/check-player-input.js      # the wheel and STRAFE | RUN bar, real multi-touch
 node scripts/check-wad-import.js        # every IWAD map (our nodes vs theirs), hostile maps, fuzz, packing, stitching
 node scripts/check-editor-wad.mjs       # ShapeShifter: LOAD WAD, edit things, a room + teleporter, export, to the arena and back
@@ -562,6 +569,11 @@ control*: rebuild the engine with the fix reverted and confirm the number moves.
 `ENGINE_SRC=<patched copy of wad_editor.jsx> ENGINE_OUT=<file> node scripts/build_engine.js`
 builds the broken engine without touching `arena/engine.js` (V0.61; the ten controls
 run for `check-heights.js` are listed in the verticality skill).
+
+**A page that freezes with no error may be the browser's compiler** (V0.65). Pausing the
+debugger shows nothing, and the same code runs fine in Node. Launch with `--js-flags=--trace-opt`
+under `stdbuf -oL` (a killed browser loses its buffered log) and look for a function that
+starts compiling and never completes. Run each variant several times: one run proves nothing.
 
 **And a statistic needs its noise measured.** `check-light.js` compared the average
 light of rooms near the start with rooms far from it, bar 8, measured 8 — it had been
@@ -608,6 +620,20 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.65: **ceiling trim round open areas, and a game that survives an update.**
+  - *Seen in play*: sky hanging in front of rooms from high ground, wall tops at different
+    heights round one yard, slabs of wall standing over shop doors and porches.
+  - *Rules*: one skyline, one sky plane, one daylight per open area; a 16-deep eave with a
+    moulding along all of it, openings included. Walls off their skyline: up to 42% -> 0.
+  - *Player P18*: engine files are asked for by fingerprint; a mismatched pair heals itself.
+  - *Security*: a link naming a hostile relay could run script on the site (`play/?ws=`,
+    `arena/?relay=`). Both are text now; `check-xss.js` attacks them and is in the gate.
+  - *BUILD froze the page* on some levels in Chrome 158: its optimizing compiler, on its own
+    thread, never finished `buildSectorLoops`. The edge choice is now `nextLoopEdge`; keep it
+    a separate function with plain loops. The output is identical.
+  - *Tooling*: `check-sky.js`, `check-player-assets.js`, `scripts/lib/browser.js` (the
+    downloaded Chrome does not run on macOS 12), `deploy.js` option guard.
+  - Every level with an open room differs from V0.64; the plan view does not.
 - V0.64: **landscapes, and stairs you can walk down.**
   - *Fixed*: the player stuck at the bottom of a stair corridor (48 of headroom where the
     lowest tread meets the door's ceiling — every flight with 32-deep treads, downhill);
@@ -757,7 +783,8 @@ Measured capacity (blockmap %): corridor-only ~290 words/room -> ~105 rooms; 45%
 ~180/room -> ~180 rooms; 70% overlap ~130/room -> ~250 rooms. The arena (corridor-only)
 measured 91% at 100 rooms in V0.62 (worst of 6 seeds 99%); relief adds lines — rolling
 94% (101), steep 97% (105) — which is why the arena page re-rolls an over-limit seed.
-(The sky rim is about one point of that: V0.61 read 91 / 93 / 96.)
+(V0.65, landscapes and eaves included, 5 steep seeds each: corridor 91–99, mixed 73–93,
+overlapped 52–62.)
 
 **To go past this the ENGINE has to change, not the generator**: read blockmap offsets
 unsigned (doubles it) or build the blockmap in-engine as Boom does (removes it), then
@@ -814,9 +841,11 @@ Classic Doom combat-space ideas, applied when adding a structure:
 - **No engine handshake in the arena.** Relief is in the seed; a joiner on an older
   build would rebuild a different level. Deploy the page and engine together.
 
-- **Only two rooms have a sky rim.** A custom room with a very high sky, or any future
-  tall yard, has walls as tall as its sky until it sets `_skyRim`. A roof more than 416
-  above a rim room's floor keeps the tall face over its own opening.
+- **Diagonal walls of overlapped rooms are 32-unit staircases** (the fusion grid), and the
+  eave follows every step. Seen end-on the trim has teeth. Real diagonals on the grid's
+  outline would cure both.
+- **Furniture against the wall of a custom sky room** costs that room its eave (the wall
+  tops still match). The eave could be cut round the thing instead.
 
 - **The director does not use height yet.** Nothing is placed BECAUSE a spot overlooks
   another (no snipers in galleries, no prize on a tower).

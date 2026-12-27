@@ -149,10 +149,10 @@ function roomsBothWays(map, W) {
 //            at 416)
 //   lintels  length of line where a door's lintel faces such a sector
 //            directly instead of the rim: a chimney of wall over the door
-//   faces    the same over a neighbouring room's opening. The one place the
-//            engine leaves this on purpose is beside a detailed building
-//            that stands right at a seam (its facade names the yard), so
-//            this one is judged over the whole run, against the rim's length
+//   faces    the same over a neighbouring room's opening, judged over the
+//            whole run against the rim's length
+// (check-sky.js, V0.65, asks the stricter question: one height all round, an
+// eave along all of it. This stays as a second, independent reading.)
 const TALL_SKY = 448, RIM_MAX = 416;
 const DOOR_SPECIALS = new Set([1, 26, 27, 28, 31, 32, 33, 34, 117, 118]);
 function skyline(map) {

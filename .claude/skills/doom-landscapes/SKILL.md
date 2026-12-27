@@ -5,7 +5,7 @@ description: Big outdoor country in generated Doom levels as this repo builds it
 
 # Doom landscapes — how this engine builds country
 
-Companion to `doom-verticality` (floors, stairs, lifts, windows, the sky rim) and
+Companion to `doom-verticality` (floors, stairs, lifts, windows, the skyline and its trim) and
 `doom-level-design` (what goes in the rooms). Built in V0.64. **Change a rule and its
 validator in the same commit.**
 

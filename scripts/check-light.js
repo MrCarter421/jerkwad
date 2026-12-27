@@ -129,18 +129,22 @@ for (let i = 1; i <= SEEDS; i++) {
   plan.rooms.forEach((r, k) => {
     const s = sec.get(r.outer);
     if (!s) return;                                   // wholly covered by later rooms
-    roomOf.set(r.outer, k); roomsSeen++;
-    if (!r.pinned && s.light !== Math.max(96, r.light)) fail('the plan and the map disagree', `${tag} room ${k}: plan ${r.light}, sector ${s.light}`);
+    for (const id of [r.outer, r.rim, r.eave]) if (id && sec.has(id)) roomOf.set(id, k);
+    roomsSeen++;
+    // The outer band of an open room with trim rings is its eave, 16 darker
+    // than the room it stands round: judge the room.
+    const light = s.light + (r.eave === r.outer ? 16 : 0);
+    if (!r.pinned && light !== Math.max(96, r.light)) fail('the plan and the map disagree', `${tag} room ${k}: plan ${r.light}, sector ${s.light}`);
     if (!r.outdoor && !r.pinned && r.feature !== 'liminal') {
       const band = r.depth <= 0.34 ? 'near' : r.depth >= 0.66 ? 'far' : 'mid';
-      (band === 'near' ? nearL : band === 'far' ? farL : []).push(s.light);
-      byTheme.push({ feature: r.feature, band, light: s.light });
+      (band === 'near' ? nearL : band === 'far' ? farL : []).push(light);
+      byTheme.push({ feature: r.feature, band, light });
     }
     if (k === plan.start) {
-      if (s.light < 160 && !r.pinned) fail('a start room darker than 160', `${tag} ${s.light}`);
+      if (light < 160 && !r.pinned) fail('a start room darker than 160', `${tag} ${light}`);
       if (LIGHTFX.has(s.special)) fail('a start room that flickers', `${tag} special ${s.special}`);
     }
-    if (k === plan.exit && s.light < 192 && !r.pinned) fail('an exit room darker than 192', `${tag} ${s.light}`);
+    if (k === plan.exit && light < 192 && !r.pinned) fail('an exit room darker than 192', `${tag} ${light}`);
   });
   const p1 = map.things.find(t => t.type === 1);
   if (p1) {
@@ -150,7 +154,7 @@ for (let i = 1; i <= SEEDS; i++) {
   for (const l of map.linedefs) {
     if (l.back === -1 || l.back == null || DR.has(l.special)) continue;
     const A = sd.get(l.front).sector, B = sd.get(l.back).sector;
-    if (!roomOf.has(A) || !roomOf.has(B) || A === B) continue;
+    if (!roomOf.has(A) || !roomOf.has(B) || roomOf.get(A) === roomOf.get(B)) continue;
     const ra = plan.rooms[roomOf.get(A)], rb = plan.rooms[roomOf.get(B)];
     if (ra.pinned || rb.pinned) continue;
     seams++;

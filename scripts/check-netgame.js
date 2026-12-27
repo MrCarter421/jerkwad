@@ -16,20 +16,13 @@
 'use strict';
 const http = require('http'), fs = require('fs'), path = require('path');
 
-let puppeteer, WebSocketServer;
-try { puppeteer = require(process.env.PUPPETEER || 'puppeteer'); }
-catch (e) { try { puppeteer = require('/tmp/node_modules/puppeteer'); } catch (e2) {
-  console.log('SKIPPED — puppeteer not installed'); process.exit(2); } }
+const { launch } = require('./lib/browser.js');
+let WebSocketServer;
 try { ({ WebSocketServer } = require('ws')); }
 catch (e) { try { ({ WebSocketServer } = require('/tmp/node_modules/ws')); } catch (e2) {
   console.log('SKIPPED — `ws` not installed (npm install ws)'); process.exit(2); } }
 
 const ROOT = path.join(__dirname, '..');
-const CHROME = process.env.CHROMIUM || '/opt/pw-browsers/chromium';
-if (!fs.existsSync(CHROME)) {
-  try { puppeteer.executablePath(); }
-  catch (e) { console.log('SKIPPED — no chromium binary'); process.exit(2); }
-}
 const PORT = +(process.env.PORT || 8188);
 const BUDGET_MS = +(process.env.BUDGET_MS || 90000);
 
@@ -118,10 +111,9 @@ async function peer(browser, label, url) {
   await new Promise(r => server.listen(PORT, r));
   startRelay();
   const WS = `ws://localhost:${PORT}/api/ws/room`;
-  const browser = await puppeteer.launch({
+  const browser = await launch({
     headless: !process.env.HEADFUL,
     args: ['--no-sandbox', '--use-gl=swiftshader', '--enable-unsafe-swiftshader'],
-    executablePath: fs.existsSync(CHROME) ? CHROME : undefined,
   });
 
   console.log('\n' + bold('TWO-PEER NETGAME TEST') + dim('  real engine, real relay routing\n'));

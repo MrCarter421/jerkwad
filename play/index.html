@@ -134,7 +134,7 @@
   <h1>JERKWAD PLAYER</h1>
   <div class="bar"><div id="bootbar"></div></div>
   <div class="msg" id="bootmsg">loading engine…</div>
-  <div class="msg" style="opacity:0.5">player build P17</div>
+  <div class="msg" style="opacity:0.5">player build P18</div>
 </div>
 <div id="stage"><canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas></div>
 <div id="hint"></div>
@@ -176,11 +176,55 @@
 //   ?solo=1           -solo-net (test netgame alone)
 // ---------------------------------------------------------------------------
 const qs = new URLSearchParams(location.search);
+// ---------------------------------------------------------------------------
+// WHICH ENGINE FILES (build P18). Written by scripts/stamp_assets.js: do not
+// edit by hand. The loader (.js) and the program (.wasm) are one build in two
+// files. A phone that had kept the .wasm of an earlier deploy paired it with
+// the new loader and died with "LinkError: import function a:Od must be
+// callable". An address with the file's own fingerprint in it can only ever
+// be answered with that file.
+// ---------------------------------------------------------------------------
+const ASSET_V = {
+  'fast-doom.js': '0167e801b7',
+  'fast-doom.wasm': 'e2b2248bfb',
+  'websockets-doom.js': 'f649a08b1d',
+  'websockets-doom.wasm': '31bf5757ca',
+  'freedoom2.wad': '5a9315fb7d',
+};
+const asset = (f) => f + (ASSET_V[f] ? '?v=' + ASSET_V[f] : '');
+let engineFile = null;                      // chosen in boot()
+// Belt and braces: something between us and the server may still hand over the
+// wrong bytes (an old copy, or a "one moment please" page in place of the
+// program). Ask once more for the real files, past every cache, and start
+// over; if that does not help either, say what to do.
+const BAD_ENGINE = /LinkError|CompileError|must be callable|magic (word|number|header)|doesn't start with|failed to (match magic|asynchronously prepare)|both async and sync fetching/i;
+let healing = false;
+async function healEngine(why) {
+  if (healing) return true;
+  if (!BAD_ENGINE.test(why) || !engineFile) return false;
+  healing = true;
+  let tried = null;
+  try { tried = sessionStorage.getItem('jerkwadHeal'); } catch (e) { tried = '1'; }
+  if (tried) {
+    setBoot(100, 'This browser is holding on to an old copy of the game engine. Close this tab, clear the site data for ' +
+      location.hostname + ' in your browser settings, and open it again. (' + why.slice(0, 90) + ')');
+    return true;
+  }
+  try { sessionStorage.setItem('jerkwadHeal', '1'); } catch (e) {}
+  setBoot(20, 'engine files did not match — fetching fresh ones…');
+  const wasm = engineFile.replace(/\.js$/, '.wasm');
+  await Promise.all([engineFile, wasm].map(f => fetch(asset(f), { cache: 'reload' }).then(r => r.arrayBuffer()).catch(() => {})));
+  location.reload();
+  return true;
+}
 window.addEventListener('error', (e) => {
+  if (BAD_ENGINE.test(e.message || '')) { healEngine(e.message); return; }
   try { setBoot(100, 'ERROR: ' + (e.message || e.type) + (e.filename ? ' @ ' + e.filename.split('/').pop() + ':' + e.lineno : '')); } catch (x) {}
 });
 window.addEventListener('unhandledrejection', (e) => {
-  try { setBoot(100, 'ERROR: ' + (e.reason && e.reason.message ? e.reason.message : String(e.reason))); } catch (x) {}
+  const why = e.reason && e.reason.message ? e.reason.message : String(e.reason);
+  if (BAD_ENGINE.test(why)) { healEngine(why); return; }
+  try { setBoot(100, 'ERROR: ' + why); } catch (x) {}
 });
 const bootEl = document.getElementById('boot');
 const bootBar = document.getElementById('bootbar');
@@ -215,6 +259,8 @@ let userWadBytes = null;
 
 var Module = {
   canvas: document.getElementById('canvas'),
+  locateFile: (p) => asset(p),                         // the .wasm that belongs to the loader
+  onAbort: (what) => { healEngine(String(what)); },
   arguments: [],           // finalized in boot() before script injection
   preRun: [function () {
     // Block run() until the IWAD + optional PWADs are staged into MEMFS.
@@ -222,7 +268,7 @@ var Module = {
     (async function stage() {
       try {
         setBoot(30, 'fetching freedoom2.wad…');
-        const iwadRes = await fetch('freedoom2.wad');
+        const iwadRes = await fetch(asset('freedoom2.wad'));
         if (!iwadRes.ok) throw new Error('freedoom2.wad HTTP ' + iwadRes.status);
         let iwad = new Uint8Array(await iwadRes.arrayBuffer());
         // canOwn=true (6th arg): MEMFS takes the typed array instead of
@@ -292,7 +338,7 @@ var Module = {
     }
   },
   printErr: (t) => console.warn(t),
-  onRuntimeInitialized: () => setBoot(95, 'engine ready'),
+  onRuntimeInitialized: () => { try { sessionStorage.removeItem('jerkwadHeal'); } catch (e) {} setBoot(95, 'engine ready'); },
   // Re-assert a latched RUN once the engine exists: the keydown sent before
   // boot went nowhere.
   postRun: [() => { bootEl.classList.add('hidden'); if (runLocked) applyRunLock(); }],
@@ -463,23 +509,28 @@ function netFailure(msg, withRelayTest) {
 function addRelayTest() {
   if (document.getElementById('relay-test')) return;
   const ws = qs.get('ws') || '';
-  const origin = ws.replace(/^wss:/, 'https:').replace(/\/api\/ws\/.*$/, '');
+  const origin = ws.replace(/^ws/, 'http').replace(/\/api\/ws\/.*$/, '');
   const line = document.createElement('div');
   line.id = 'relay-test';
   line.style.cssText = 'margin-top:14px;font-size:12px;color:#c5d4e8;max-width:90vw;line-height:1.7';
   bootEl.appendChild(line);
-  const set = (html) => { line.innerHTML = 'relay self-test:<br>' + html; };
   let health = '…', echo = '…';
-  const paint = () => set('&nbsp;&nbsp;HEALTH (route): ' + health + '<br>&nbsp;&nbsp;ECHO (websocket): ' + echo);
+  // TEXT, never markup: the relay is whatever host ?ws= names, so a link to
+  // this page could have it answer with a "build name" that is a script.
+  const paint = () => {
+    line.textContent = '';
+    for (const t of ['relay self-test:', '\u00a0\u00a0HEALTH (route): ' + health, '\u00a0\u00a0ECHO (websocket): ' + echo])
+      line.append(t, document.createElement('br'));
+  };
   paint();
 
   fetch(origin + '/api/health', { cache: 'no-store' })
     .then(r => r.json())
-    .then(j => { health = '✅ up, build ' + (j.build || '?'); paint(); })
+    .then(j => { health = '✅ up, build ' + String(j.build || '?').slice(0, 40); paint(); })
     .catch(e => { health = '❌ ' + e.message + ' (route/DNS/worker not reachable)'; paint(); });
 
   try {
-    const probe = new WebSocket(origin.replace(/^https:/, 'wss:') + '/api/echo');
+    const probe = new WebSocket(origin.replace(/^http/, 'ws') + '/api/echo');
     probe.binaryType = 'arraybuffer';
     const timer = setTimeout(() => { echo = '❌ timeout (WebSockets not upgrading)'; paint(); try { probe.close(); } catch (x) {} }, 8000);
     probe.onopen = () => probe.send(new Uint8Array([1, 2, 3, 4]));
@@ -617,12 +668,12 @@ setInterval(syncSurface, 250);
   // build (I_Sleep is a no-op there; emscripten_set_main_loop already paces
   // frames). Netgames keep the ASYNCIFY build. ?engine= forces either.
   const wantsNet = !!qs.get('ws');
-  const engineFile = (qs.get('engine') === 'fast') ? 'fast-doom.js'
+  engineFile = (qs.get('engine') === 'fast') ? 'fast-doom.js'
     : (qs.get('engine') === 'websockets-doom') ? 'websockets-doom.js'
     : (wantsNet ? 'websockets-doom.js' : 'fast-doom.js');
   setBoot(8, 'loading engine (' + (engineFile === 'fast-doom.js' ? 'fast' : 'netplay') + ')…');
   const sc = document.createElement('script');
-  sc.src = engineFile;
+  sc.src = asset(engineFile);
   sc.onerror = () => setBoot(100, 'BOOT FAILED: engine script failed to load');
   document.body.appendChild(sc);
 })();

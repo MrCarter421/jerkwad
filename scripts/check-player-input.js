@@ -24,11 +24,7 @@
 //   PLAY_PAGE=<old page> ...                    negative control
 // ============================================================================
 const http = require('http'), fs = require('fs'), path = require('path');
-let puppeteer;
-try { puppeteer = require(process.env.PUPPETEER || 'puppeteer'); }
-catch (e) { console.log('SKIPPED — puppeteer not installed'); process.exit(2); }
-const CHROME = process.env.CHROMIUM || '/opt/pw-browsers/chromium';
-if (!fs.existsSync(CHROME)) { try { puppeteer.executablePath(); } catch (e) { console.log('SKIPPED — no chromium binary found'); process.exit(2); } }
+const { launch } = require('./lib/browser.js');
 const ROOT = path.join(__dirname, '..'), PORT = +(process.env.PORT || 8196);
 const PLAY_PAGE = process.env.PLAY_PAGE || null;       // negative control: an older player page
 const STUB = `(function(){ Module.addRunDependency=function(){}; Module.removeRunDependency=function(){};
@@ -50,7 +46,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 (async () => {
   await new Promise(r => server.listen(PORT, r));
-  const browser = await puppeteer.launch({ args: ['--no-sandbox'], executablePath: fs.existsSync(CHROME) ? CHROME : undefined });
+  const browser = await launch({ args: ['--no-sandbox'] });
   let failures = 0;
   const report = (ok, label, detail) => { console.log('   ' + (ok ? '✓' : '✗') + ' ' + label + (detail ? '   ' + detail : '')); if (!ok) failures++; };
   for (const vp of [{ name: 'iPhone 14 landscape', width: 844, height: 390 }, { name: 'Pixel 7 portrait', width: 412, height: 915 }]) {

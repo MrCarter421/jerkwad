@@ -61,6 +61,27 @@ const CODE_ONLY = ARGS.has('--code-only');
 const SKIP_TESTS = ARGS.has('--skip-tests');
 const ONLY_SITE = ARGS.has('--site');
 const ONLY_WORKER = ARGS.has('--worker');
+// A mistyped option must not run a real deploy (V0.65): --dryrun used to be
+// ignored, and the wizard went ahead.
+const OPTIONS = {
+  '--dry-run': 'build, check and stage, but upload nothing',
+  '--yes': 'take the default answer to every question',
+  '--code-only': 'leave out the ~31 MB of engine files and the IWAD',
+  '--skip-tests': 'do not run the checks (asks first)',
+  '--site': 'the web site only, not the relay Worker',
+  '--worker': 'the relay Worker only, not the web site',
+  '--help': 'this list',
+};
+{
+  const unknown = [...ARGS].filter(a => !(a in OPTIONS) && a !== '-h');
+  if (unknown.length || ARGS.has('--help') || ARGS.has('-h')) {
+    if (unknown.length) console.log(`\nUnknown option: ${unknown.join(' ')} — nothing was done.`);
+    console.log('\nnode scripts/deploy.js [options]\n');
+    for (const [k, v] of Object.entries(OPTIONS)) console.log('  ' + k.padEnd(14) + v);
+    console.log('');
+    process.exit(unknown.length ? 1 : 0);
+  }
+}
 
 // ---- output helpers -------------------------------------------------------
 const tty = process.stdout.isTTY;
@@ -145,6 +166,8 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
       ['app bundle', ['scripts/build_app.js', app]],
       ['index.html', ['scripts/build_html.js', app]],
       ['arena/engine.js', ['scripts/build_engine.js']],
+      // last: the pages carry the fingerprints of the files just built
+      ['file fingerprints', ['scripts/stamp_assets.js']],
     ]) {
       const r = run(process.execPath, args);
       if (r.code !== 0) { console.log(r.out); die(`build failed at ${label}`); }
@@ -220,10 +243,16 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
         ['walk: steep, mixed style', ['scripts/check-walk.js', '12', '16'], { ONLY: 'levels', RELIEF: 'steep', STYLE: 'mixed' }],
         ['walk: steep, overlap style', ['scripts/check-walk.js', '12', '16'], { ONLY: 'levels', RELIEF: 'steep', STYLE: 'overlap' }],
         ['walk: rolling levels', ['scripts/check-walk.js', '12', '16'], { ONLY: 'levels', RELIEF: 'rolling' }],
+        ['sky: every open-air room alone', ['scripts/check-sky.js'], { ONLY: 'presets' }],
+        ['sky: one skyline, trimmed, nothing cut off', ['scripts/check-sky.js', '10', '18'], { ONLY: 'levels' }],
+        ['sky: mixed style, steep', ['scripts/check-sky.js', '10', '18'], { ONLY: 'levels', STYLE: 'mixed', RELIEF: 'steep' }],
+        ['sky: overlap style, steep', ['scripts/check-sky.js', '10', '18'], { ONLY: 'levels', STYLE: 'overlap', RELIEF: 'steep' }],
         ['landscapes: every one, whole and cut into', ['scripts/check-land.js', '5'], { ONLY: 'presets' }],
         ['landscapes: steep levels built round them', ['scripts/check-land.js', '5'], { ONLY: 'levels' }],
         ['relay lobby (hand-made levels)', ['scripts/check-relay-lobby.mjs']],
         ['arena + editor + relay, in a browser', ['scripts/check-arena-flow.mjs']],
+        ['hostile text from the relay or a link stays text', ['scripts/check-xss.js']],
+        ['engine files: fingerprints, matching pairs, a phone with an old copy', ['scripts/check-player-assets.js']],
         ['player layout + audio', ['scripts/check-player-layout.js']],
         ['touch controls (wheel, strafe, run)', ['scripts/check-player-input.js']],
         ['editor height controls, in a browser', ['scripts/check-editor-heights.mjs']],
@@ -473,6 +502,19 @@ async function probe(base) {
   for (const [label, p] of [['arena page', '/arena/'], ['player page', '/play/']]) {
     const code = await get(url + p);
     code === '200' ? ok(`${label} → ${code}`) : warn(`${label} → ${code || 'no response'}`);
+  }
+  // Are the engine files on the host the ones built here? (V0.65) The .js and
+  // .wasm of one engine only work together; a half-finished upload is a black
+  // screen for everybody.
+  const crypto = require('crypto');
+  const sum = (b) => crypto.createHash('sha256').update(b).digest('hex');
+  const stampOf = (rel) => sum(fs.readFileSync(path.join(ROOT, rel))).slice(0, 10);
+  for (const rel of ['play/fast-doom.js', 'play/fast-doom.wasm', 'play/websockets-doom.js', 'play/websockets-doom.wasm', 'arena/engine.js']) {
+    const r = spawnSync('curl', ['-sS', '-L', '-m', '60', `${url}/${rel}?v=${stampOf(rel)}`], { maxBuffer: 64 << 20 });
+    const body = r.stdout || Buffer.alloc(0);
+    if (sum(body) === sum(fs.readFileSync(path.join(ROOT, rel)))) ok(`${rel} on the host is the one built here`);
+    else if (/^\s*</.test(body.slice(0, 200).toString())) warn(`${rel}: the host answered with a web page (its bot check, most likely) — could not compare`);
+    else fail(`${rel} on the host is NOT the one built here — upload it again` + (CODE_ONLY && rel.startsWith('play/') ? ' (run without --code-only)' : ''));
   }
   // The one that actually matters for security.
   const git = await get(url + '/.git/HEAD');

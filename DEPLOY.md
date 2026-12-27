@@ -32,6 +32,17 @@ machine** (not the cPanel terminal — see below).
 --skip-tests  ship unvalidated (asks twice; don't)
 ```
 
+An option that is not on this list stops the wizard before it does anything.
+
+**The browser checks** use the Chrome, Edge, Brave or Chromium already on your
+computer. A downloaded test browser that is too new for your macOS (Chrome 151 and
+later need macOS 13) is never started. If no browser will start, those checks say
+SKIPPED and the rest still run.
+
+**Engine files carry a fingerprint.** The pages ask for `websockets-doom.wasm?v=…`, so
+a phone that kept yesterday's copy fetches today's. The wizard refreshes the
+fingerprints when it builds and compares the live files with yours after the upload.
+
 Use `--code-only` for everything after the first deploy to a host. The WASM
 engines and `freedoom2.wad` change only when you rebuild the engine.
 

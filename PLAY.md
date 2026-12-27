@@ -98,6 +98,12 @@ Note the arena's **Players dropdown defaults to 2**, so pressing PLAY without
 changing it starts a two-player netgame that waits for someone else. The
 waiting screen always offers **PLAY SOLO INSTEAD** for exactly that case.
 
+**After an update (build P18).** The engine is a pair of files, and a phone could keep
+yesterday's `.wasm` beside today's `.js` ("LinkError: import function a:Od must be
+callable"). Each file is now asked for by its fingerprint, so an old copy is never
+used for a new one. If a pair still does not match, the page fetches it again once,
+past the cache, and then says how to clear the site's data.
+
 **Sizing (build P13).** What the engine really does, measured by booting the
 real WASM build in an emulated phone: at start it makes ONE drawing surface
 the size of the browser window (x devicePixelRatio), draws the 4:3 picture

@@ -170,57 +170,71 @@ A connection with `kind: 'window'`. Nothing walks through it.
 - Older ones that already had height: amphitheater, crossfire, keep, ziggurat, chasm,
   cityblock towers, building mezzanines.
 
-### 7b. The sky rim (V0.62) — a tall sky without tall walls
+### 7b. The skyline (V0.65) — rules for ceiling trim round open areas
 
-A one-sided wall is drawn from the floor to the ceiling of the sector in front of it.
-Raise a yard's sky plane to clear a tower and every wall of the room goes up with it:
-Terraced Heights had 704 of wall on all four sides and the City Block 512, the sky was
-almost never on screen and the towers stood against wall. Seen in the real engine, not
-in any check — every sector closed and every line was labelled correctly.
+**What the renderer does** (`scripts/lib/sky.js` models it, in the engine's own order):
+1. A one-sided wall is as tall as the sector in front of it, sky or not.
+2. Between two `F_SKY1` ceilings no upper wall is drawn, whatever the difference.
+3. Everything above a sky sector's ceiling is **painted** with sky, from the line where
+   that sector ends. It is wallpaper, not a window: nothing behind that line can show
+   there. The higher the eye, the lower the cut — from high ground, sky came down across
+   whole rooms. Between two skies it happens only when their light differs.
 
-The classic answer (doomwiki "Sky hack": no upper texture is drawn between two sky
-ceilings) is a thin sector along the wall with its own LOW sky:
+**The rules** (`skylines()`, run inside the light plan once every room's ceiling is known):
 
-- A room sets `r._skyRim` — the rim's height above its floor (`terraces` 240 = 96 over
-  the top terrace, `cityblock` 160 = a house). It gets `rimId`: same floor, `F_SKY1`,
-  `RIM_W` (32) wide. Everything in the yard still names `outerId`.
-- **Drawn from the outline** (not fused): one ring 32 in from the wall, yard in front.
-  Doors and windows open out of the rim; a door's lintel strip (16 deep) stands wholly
-  inside it. *A lintel that faces the yard is a slab of wall from the lintel to the
-  yard's sky — a chimney over every door.* That is why the rim is 32 and not 16.
-- **On the grid** (fused, 7a): the cells of the room that touch the void, a door's
-  lintel cell, or a neighbouring room with a roof no higher than the rim. Terraces and
-  steps a later roofed room has cut into get a low-sky **twin** of their own sector.
-  A detailed (PRECISE) building names the yard along its facade, so the run of cells
-  along each facade line changes all together and the line is retargeted
-  (`courtWall` / `_courtLines`); lines that share a cell decide together.
-- **The rim comes up to hold what opens out of it** — the ceiling of any roofed room
-  it shares a seam with, the top of any window — but never past `RIM_MAX` (416). A
-  window that would need more is dropped; a taller roof keeps the old tall face over
-  its own opening.
+| # | Rule | How |
+|---|---|---|
+| 1 | Open rooms that share a seam are ONE area with ONE skyline **T**: every wall round them stops at the same absolute height | union over `seamNb`; T = highest of `floor + (_skyRim or own sky up to 208)`; nudged up ≤ 48 to meet a roofed neighbour's ceiling exactly |
+| 2 | One sky plane **S** ≥ everything standing in it | the highest ceiling of the area; `S = T` when they are within 32 |
+| 3 | From the wall inwards: **eave** (real ceiling at T − 16, 16 deep, 16 darker), then the **rim** (sky at T) if S > T, then the yard at S | `eaveId`, `rimId`; `EAVE_W`, `EAVE_H`, `RIM_W` |
+| 4 | The eave runs over openings too: sky never ends on a roofed room, or on a bare wall | so there is always a face between sky and roof, and it is the trim |
+| 5 | The trim is one moulding for the whole area, by its biggest room's walls | `eaveLook`: STEP4 stone, STEP6 brown / brick / wood, STEP5 metal — all 16 tall, so nothing tiles short |
+| 6 | One daylight per area | equal `light` for its rooms (pinned ones excepted) |
+| 7 | A wall never stands on a building: over a shop's door it stops at that shop's roof | `sillSec`, 8 of low sky at roof height in front of the throat |
+| 8 | A porch has no roof of its own; the door is a solid block at the back of an open recess | `bayShelterSec` open, `doorSec` |
+| 9 | Things standing in a yard have a sky top, solid ones too | rooftop units, exit posts |
+| 10 | A skylight in a roofed room is a well, 48 deep | `SKYLIGHT_H` |
 
-Two renderer rules to keep in your head when touching this:
-1. Between two sky sectors nothing is drawn above the lower one — so anything taller
-   than the rim, standing behind it, shows against sky. That is the whole effect.
-2. That only works if the taller thing has a sky ceiling too. A low sky in front of a
-   higher ROOFED sector fills everything above itself with sky and cuts the top off
-   whatever is behind. Every sector that stands in a sky yard (building bands, slabs,
-   pillars, terraces, towers) already has an `F_SKY1` ceiling; keep it so, and never
-   put a rim beside a roof higher than the rim.
+- **Plain rooms**: two rings drawn from the outline (`ringOf`). A door's lintel strip is
+  16 deep like the eave and stands flush with it; the wall over a door is the one thing
+  that comes up through the trim. A room with trim rings has the shape already: its outer
+  band IS the eave (`_ringEave`), its first ring the rim. Niches go in under the eave.
+- **On the grid** (fused): first the rim, by 32-unit cells — cells that touch the void, a
+  roofed neighbour or a lintel. Terraces cut into by a roofed room get a low-sky twin; a
+  tower or roof with no standing room under T gets a **solid** one. Then the eave, by
+  quarter cells (16), wherever the sky is already down at T. Facade lines of a PRECISE
+  building change all together (`courtWall` / `_courtLines`).
+- **Windows** raise the whole skyline (`raiseSkyline`), up to `RIM_MAX` (416) over the
+  floor; one that needs more is dropped. `roofLine` holds the skies that must NOT follow.
+- **Furniture against the wall** of a Room Designer room: no eave there (`_bareEdge`), but
+  still one skyline.
+- **Landscapes** are looked out of: from a summit the eye is above T and sees sky over
+  the trim. That is meant.
+- Heights are settled after the outline is, so none of this moves a wall or a door.
+- `heightPlan.areas = [{ rooms, top, sky, trim }]`, `heightPlan.rooms[].eave / .rim`.
 
-Measured over 480 levels (all three styles, flat and steep, 24 and 70 rooms): wall
-running up to a sky more than 448 above its floor 0 — it was ~8400 units a level in
-the corridor style, ~4100 mixed, ~4900 overlapped — and all 782 tall yards have their
-rim. The 8 of 12 signature levels with no City Block in them are still byte-identical
-to V0.60.
+Before / after, 6 levels a row, 16 rooms (walls whose top is off their area's; corners
+where two heights meet, per level):
+
+| | V0.64 | V0.65 |
+|---|---|---|
+| corridor steep | 7.3 % / 0.7 | 0 / 0 |
+| mixed flat | 15.3 % / 0.7 | 0 / 0 |
+| mixed steep | 17.4 % / 2.0 | 0 / 0 |
+| overlap flat | 12.0 % / 1.8 | 0 / 0 |
+| overlap steep | 42.0 % / 5.5 | 0 / 0 |
+
+(V0.65 without the buildings' own doorways, which end at their own roofs on purpose: they
+are up to 1.3 % of the length.) Walls under an eave: 97–100 %; the rest is over doors. The
+price is lines: 2 points of blockmap at 100 corridor rooms, 2–6 mixed, 3–5 overlapped.
 
 Adding one — the rules `check-structures.js` holds every preset to:
 1. Risers ≤ 24, treads ≥ 32, walkways ≥ 64 clear; any pit deeper than 24 gets stairs.
 2. Nested terrain rects may share edges with their parent (`edgeOutside`) but two rects
    of the same size on the same spot are an error.
 3. Open sectors need floor ≤ ceiling: a sky room's `ceilH` must clear its tallest tower
-   — and a room whose sky is more than ~450 up needs `_skyRim` (§7b), or its walls are
-   that tall too. Give everything that stands in it a sky ceiling.
+   — and a room whose sky is more than ~208 up should say how tall its WALLS are with
+   `_skyRim` (§7b). Give everything that stands in it a sky ceiling.
 4. A sector nobody can reach is only allowed ≥ 128 above the highest walked floor (a
    tower top). Anything lower that cannot be reached is a bug.
 5. Steps carry `kind: 'step'`. The pass that gives pits a way out must skip them: until
@@ -269,7 +283,7 @@ From John Romero's documented rules for the original levels and the classic hand
 | Terraces in fused groups | pass 5 `terr[]`, 5b `ownFloors` | `check-heights.js STYLE=mixed/overlap`, `check-fusion.js RELIEF=…` |
 | Windows | pass 5a + stage B, `fusedDoorAtts`, `etherProposeWindows` | `check-heights.js` (WINDOWS), `check-void.js` |
 | Structures | `terraces`, `sunkencourt`, `stairSides` | `check-structures.js` (all three reliefs) |
-| Sky rim | `_skyRim`, `rimId`, `RIM_W`, `RIM_MAX`, `rimWidth`, 7a "SKY RIM on the grid", `courtWall` | `check-heights.js` (SKYLINE, all three styles), `check-structures.js`, `check-fusion.js`, `check-void.js` |
+| Skyline, eave, rim | `skylines()`, `raiseSkyline`, `skyAreaOf`, `eaveId`, `rimId`, `ringOf`, 7a "SKY RIM" and "THE EAVE on the grid", `courtWall`, `sillSec`, `doorSec` | `check-sky.js` (all styles and reliefs; `ONLY=presets`), `check-heights.js` (SKYLINE), `check-fusion.js`, `check-void.js` |
 | A player-sized box really gets there and back | vestibule / lobby, `scripts/lib/walk.js` | `check-walk.js` (every gap × rise, every preset, steep levels) |
 | Relief in the arena seed | `ARENA_RELIEFS`, `arenaReliefOfSeed`, `arenaSeedWithStyle` | `check-arena.js` F, `check-arena-flow.mjs` 1b |
 | Pinned floors, hostile heights | `clampElev`, `arenaSanitizeLevel` | `check-arena.js` F |
@@ -283,11 +297,11 @@ with `JERKWAD_ENGINE=…`; every one fails, by name): 32-unit risers; the 62 swi
 the lift; a 16 sill; no 88 line; no 62 line; impassable window lines; unpainted lift
 shaft; fused floors equalised again; no lift cap at 80 rooms; and the V0.60 engine.
 
-**Negative controls for the SKYLINE check** (same method; each fails by name): the
-V0.61 engine (no rim: walls to the sky, chimneys over doors); the City Block's
-`_skyRim` removed (a tall yard without a rim); the lintel rule removed from the grid
-(chimneys in the overlapped styles only); the roofed-neighbour rule removed (tall faces
-over neighbours' openings, judged over the run).
+**Negative controls for `check-sky.js`** (same method; each fails by name): every room its
+own skyline; no eave on the grid's seams; no eave on plain rooms; no eave in ring rooms;
+an eave with no thickness; unequal light; the shop door's strip at the yard's sky; a roof
+on the porch; flush skylights; open tower tops on a seam; the bare-edge fallback taken
+always; and the V0.64 engine, which fails in every style and relief.
 
 **Proof in the real engine** (one-off, by keyboard, screenshots read by eye — not a
 committed check): a two-room level with a 160 lift — walked through the door, pressed

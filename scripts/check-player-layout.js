@@ -31,23 +31,7 @@ const http = require('http'), fs = require('fs'), path = require('path');
 // This is the one validator that needs a real browser. If puppeteer or a
 // chromium binary isn't installed, exit 2 = SKIPPED -- reported as skipped,
 // never as passed, so a missing browser can't quietly green-light a deploy.
-let puppeteer;
-try { puppeteer = require(process.env.PUPPETEER || 'puppeteer'); }
-catch (e) {
-  try { puppeteer = require('/tmp/node_modules/puppeteer'); }
-  catch (e2) {
-    console.log('SKIPPED — puppeteer not installed (npm install puppeteer to run this)');
-    process.exit(2);
-  }
-}
-const CHROME = process.env.CHROMIUM || '/opt/pw-browsers/chromium';
-if (!fs.existsSync(CHROME) && !process.env.PUPPETEER_EXECUTABLE_PATH) {
-  try { puppeteer.executablePath(); }
-  catch (e) {
-    console.log('SKIPPED — no chromium binary found (set CHROMIUM=/path/to/chrome)');
-    process.exit(2);
-  }
-}
+const { launch } = require('./lib/browser.js');
 
 const ROOT = path.join(__dirname, '..');
 const PORT = +(process.env.PORT || 8195);
@@ -119,9 +103,8 @@ const near = (a, b, tol) => Math.abs(a - b) <= tol;
 
 (async () => {
   await new Promise(r => server.listen(PORT, r));
-  const browser = await puppeteer.launch({
+  const browser = await launch({
     args: ['--no-sandbox', '--autoplay-policy=document-user-activation-required'],
-    executablePath: fs.existsSync(CHROME) ? CHROME : undefined,
   });
 
   let failures = 0;

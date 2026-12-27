@@ -27,13 +27,13 @@ import { Lobby } from '../workers/doom-relay/index.mjs';
 import os from 'os';
 const require = createRequire(import.meta.url);
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let puppeteer, reactJs, reactDomJs;
+const { launch } = require('./lib/browser.js');
+let reactJs, reactDomJs;
 try {
-  puppeteer = require(process.env.PUPPETEER || 'puppeteer');
   const dir = process.env.REACT_UMD;
   reactJs = fs.readFileSync(dir ? path.join(dir, 'react/umd/react.production.min.js') : require.resolve('react/umd/react.production.min.js'), 'utf8');
   reactDomJs = fs.readFileSync(dir ? path.join(dir, 'react-dom/umd/react-dom.production.min.js') : require.resolve('react-dom/umd/react-dom.production.min.js'), 'utf8');
-} catch (e) { console.log('SKIPPED — needs puppeteer and React 18 UMD locally (' + e.message.split('\n')[0] + ')'); process.exit(2); }
+} catch (e) { console.log('SKIPPED — needs React 18 UMD locally (' + e.message.split('\n')[0] + ')'); process.exit(2); }
 
 class Storage {
   constructor() { this.m = new Map(); }
@@ -137,7 +137,7 @@ const wadSha = (page) => page.evaluate(() => new Promise((res, rej) => {
 const setSel = (page, id, v) => page.evaluate((id, v) => { const e = document.getElementById(id); e.value = v; e.dispatchEvent(new Event('input')); e.dispatchEvent(new Event('change')); }, id, v);
 
 await new Promise(r => server.listen(PORT, r));
-const browser = await puppeteer.launch({ executablePath: process.env.CHROME || '/opt/pw-browsers/chromium', args: ['--no-sandbox'] });
+const browser = await launch({ args: ['--no-sandbox'] });
 try {
   const host = await newPage(browser);
   await host.goto(BASE + '/arena/', { waitUntil: 'load' });

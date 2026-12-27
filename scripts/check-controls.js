@@ -15,15 +15,7 @@
 'use strict';
 const http = require('http'), fs = require('fs'), path = require('path');
 
-let puppeteer;
-try { puppeteer = require(process.env.PUPPETEER || 'puppeteer'); }
-catch (e) { try { puppeteer = require('/tmp/node_modules/puppeteer'); } catch (e2) {
-  console.log('SKIPPED — puppeteer not installed'); process.exit(2); } }
-const CHROME = process.env.CHROMIUM || '/opt/pw-browsers/chromium';
-if (!fs.existsSync(CHROME)) {
-  try { puppeteer.executablePath(); }
-  catch (e) { console.log('SKIPPED — no chromium binary'); process.exit(2); }
-}
+const { launch } = require('./lib/browser.js');
 
 const ROOT = path.join(__dirname, '..');
 const PORT = +(process.env.PORT || 8187);
@@ -61,8 +53,7 @@ const report = (ok, label, detail) => {
 
 (async () => {
   await new Promise(r => server.listen(PORT, r));
-  const browser = await puppeteer.launch({ args: ['--no-sandbox'],
-    executablePath: fs.existsSync(CHROME) ? CHROME : undefined });
+  const browser = await launch({ args: ['--no-sandbox'] });
 
   // ---- mobile: touch pad + run lock ---------------------------------------
   console.log('\n' + bold('TOUCH PAD') + dim('  (mobile viewport)'));

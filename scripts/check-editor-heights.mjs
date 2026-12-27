@@ -23,13 +23,13 @@ import http from 'http'; import fs from 'fs'; import path from 'path'; import { 
 import { fileURLToPath } from 'url';
 const require = createRequire(import.meta.url);
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let puppeteer, reactJs, reactDomJs;
+const { launch } = require('./lib/browser.js');
+let reactJs, reactDomJs;
 try {
-  puppeteer = require(process.env.PUPPETEER || 'puppeteer');
   const dir = process.env.REACT_UMD;
   reactJs = fs.readFileSync(dir ? path.join(dir, 'react/umd/react.production.min.js') : require.resolve('react/umd/react.production.min.js'), 'utf8');
   reactDomJs = fs.readFileSync(dir ? path.join(dir, 'react-dom/umd/react-dom.production.min.js') : require.resolve('react-dom/umd/react-dom.production.min.js'), 'utf8');
-} catch (e) { console.log('SKIPPED — needs puppeteer and React 18 UMD locally (' + e.message.split('\n')[0] + ')'); process.exit(2); }
+} catch (e) { console.log('SKIPPED — needs React 18 UMD locally (' + e.message.split('\n')[0] + ')'); process.exit(2); }
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript' };
 const server = http.createServer((rq, rs) => {
@@ -88,7 +88,7 @@ const build = async (page) => {
 const heightsOf = (t) => { const m = /Heights: ([^.]*)\./.exec(t); return m ? m[1] : null; };
 
 await new Promise(r => server.listen(PORT, r));
-const browser = await puppeteer.launch({ executablePath: process.env.CHROME || '/opt/pw-browsers/chromium', args: ['--no-sandbox'] });
+const browser = await launch({ args: ['--no-sandbox'] });
 try {
   // ---- A. two rooms, 384 apart, handed to the editor the way the arena does
   const page = await newPage(browser);

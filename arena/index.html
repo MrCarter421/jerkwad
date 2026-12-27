@@ -131,7 +131,7 @@
   </div>
 </div>
 
-<script src="engine.js"></script>
+<script src="engine.js?v=7bee3d0080"></script>
 <script>
 // ---------------------------------------------------------------------------
 // JerkWad Arena. Generates a multiplayer-ready ShapeShifter level from two
@@ -152,7 +152,8 @@ const E = window.JerkwadEngine;
 const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
 // Relay origin (https for API, wss for game traffic). Override: ?relay=host
-const RELAY_HOST = qs.get('relay') || 'doom.yuccabucca.com';
+// ?relay= comes from whoever wrote the link: a host name (and port), or ours.
+const RELAY_HOST = (/^[a-z0-9.-]{1,253}(:\d{1,5})?$/i.exec(qs.get('relay') || '') || ['doom.yuccabucca.com'])[0];
 const API = 'https://' + RELAY_HOST;
 const WSS = 'wss://' + RELAY_HOST;
 
@@ -438,9 +439,9 @@ async function checkRelay() {
       relayBuild = +String(h.build || '').replace(/^relay-/, '') || 0;
     } catch (e) {}
   }
-  $('relaystat').innerHTML = relayUp
-    ? '<span class="dot ok"></span>relay online (' + RELAY_HOST + ')'
-    : '<span class="dot err"></span>relay offline — solo play only';
+  const dot = document.createElement('span');
+  dot.className = relayUp ? 'dot ok' : 'dot err';
+  $('relaystat').replaceChildren(dot, relayUp ? 'relay online (' + RELAY_HOST + ')' : 'relay offline — solo play only');
 }
 
 $('generate').onclick = () => {

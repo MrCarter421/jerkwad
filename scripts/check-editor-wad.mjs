@@ -27,13 +27,13 @@ import http from 'http'; import fs from 'fs'; import path from 'path'; import os
 import { createRequire } from 'module'; import { fileURLToPath } from 'url';
 const require = createRequire(import.meta.url);
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-let puppeteer, reactJs, reactDomJs;
+const { launch } = require('./lib/browser.js');
+let reactJs, reactDomJs;
 try {
-  puppeteer = require(process.env.PUPPETEER || 'puppeteer');
   const dir = process.env.REACT_UMD;
   reactJs = fs.readFileSync(dir ? path.join(dir, 'react/umd/react.production.min.js') : require.resolve('react/umd/react.production.min.js'), 'utf8');
   reactDomJs = fs.readFileSync(dir ? path.join(dir, 'react-dom/umd/react-dom.production.min.js') : require.resolve('react-dom/umd/react-dom.production.min.js'), 'utf8');
-} catch (e) { console.log('SKIPPED — needs puppeteer and React 18 UMD locally (' + e.message.split('\n')[0] + ')'); process.exit(2); }
+} catch (e) { console.log('SKIPPED — needs React 18 UMD locally (' + e.message.split('\n')[0] + ')'); process.exit(2); }
 
 // ---- a test PWAD: MAP01 and MAP07 from the IWAD, and a Hexen-format MAP03
 const iwad = fs.readFileSync(path.join(ROOT, 'play/freedoom2.wad'));
@@ -142,7 +142,7 @@ const canvasPoints = (page, cols, rows) => page.evaluate((cols, rows) => {
 }, cols, rows);
 
 await new Promise(r => server.listen(PORT, r));
-const browser = await puppeteer.launch({ executablePath: process.env.CHROME || '/opt/pw-browsers/chromium', args: ['--no-sandbox'] });
+const browser = await launch({ args: ['--no-sandbox'] });
 try {
   // ---- A. LOAD WAD
   const page = await newPage(browser);

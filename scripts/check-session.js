@@ -265,7 +265,7 @@ async function relayGet(arenaPage, url) {
         engineDir: env.ENGINE ? path.resolve(env.ENGINE) : undefined,
         chaos: NEEDS_CHAOS, chaosPort: +(env.CHAOS_PORT || 8786) });
     } catch (e) {
-      if (e.code === 'NO_DEP') { console.log('SKIPPED — ' + e.message); process.exit(2); }
+      if (e.skip) { console.log('SKIPPED — ' + e.message); process.exit(2); }
       throw e;
     }
     // RELAY=<host> with --local: this checkout's pages and engine against a

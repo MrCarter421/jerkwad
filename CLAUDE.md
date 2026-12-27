@@ -609,6 +609,10 @@ node scripts/check-netgame.js        # does a game START (+ SCENARIO=earlystart|
   --local` run (real pages + real WASM engine + the real Worker file under
   workerd via Miniflare) with one fault injected and an expected outcome.
   `ARENA.md` has the scenario table. `--full` adds the two 30 s timeout cases.
+- **workerd needs macOS 13.5**, and the user's Mac has 12: there `check-relay-logic.js`,
+  `check-session.js --local`, `check-netplay.js` and `dev-stack.js` say SKIPPED (exit 2,
+  `e.skip` from `startRelay`). `wrangler deploy` only warns and works. So a relay change
+  has to pass those checks HERE before it is pushed; nothing downstream will catch it.
 - `check-session.js` alone targets the **deployed** site by default. In a
   sandbox the browser reaches it through `HTTPS_PROXY`; the hosts
   `yuccabucca.com` and `doom.yuccabucca.com` must be allowed.

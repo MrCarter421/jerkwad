@@ -18,7 +18,7 @@ machine** (not the cPanel terminal — see below).
 | 4 Stage | copies the publish manifest into `dist/` | anything not in the manifest |
 | 5 Package | `dist-jerkwad.zip` | — |
 | 6 Upload | rsync / sftp / ftp, or hands you the zip | — |
-| 7 Worker | tests the relay under workerd, `npx wrangler deploy`, then asks the live relay which build it is | relay test fails (asks first) |
+| 7 Worker | tests the relay under workerd (skipped on macOS before 13.5, where workerd does not run; deploying still works), `npx wrangler deploy`, then asks the live relay which build it is | relay test fails (asks first) |
 | 8 Verify | probes the live pages, checks `.git` isn't exposed, that the engine on the host is this engine, and that the live relay is this repo's build | — |
 
 ### Flags

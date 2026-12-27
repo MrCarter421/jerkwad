@@ -16,7 +16,8 @@
 //    git show <commit>:workers/doom-relay/index.mjs > /tmp/old.mjs
 //  — relay-2 fails the rebind, ping, close and cleanup checks.)
 //
-// Exit 0 = all pass, 1 = a failure, 2 = SKIPPED (miniflare / ws not installed).
+// Exit 0 = all pass, 1 = a failure, 2 = SKIPPED (miniflare / ws not installed,
+// or a Mac too old for workerd: it needs macOS 13.5).
 // ============================================================================
 'use strict';
 const path = require('path');
@@ -65,7 +66,7 @@ function open(url) {
     relay = await startRelay({ port: +(process.env.RELAY_PORT || 8797),
       worker: process.env.WORKER ? path.resolve(process.env.WORKER) : undefined });
   } catch (e) {
-    if (e.code === 'NO_DEP') { console.log('SKIPPED — ' + e.message); process.exit(2); }
+    if (e.skip) { console.log('SKIPPED — ' + e.message); process.exit(2); }
     throw e;
   }
   const api = relay.origin;

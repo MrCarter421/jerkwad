@@ -389,9 +389,16 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
       if (t.code === 2) warn('relay protocol test — ' + (t.out.trim().split('\n').pop() || 'skipped'));
       else if (t.code === 0) ok('relay protocol test passed');
       else {
-        fail('relay protocol test FAILED');
-        console.log(dim(t.out.split('\n').filter(l => /✗|RESULT/.test(l)).join('\n')));
-        if (!await confirm('Deploy a relay that fails its own test?', false)) die('Fix the relay first.');
+        // Checks that failed print a ✗ each. None at all means the test itself
+        // fell over before it checked anything: say that, and why.
+        const lines = t.out.split('\n'), failed = lines.filter(l => /✗|RESULT/.test(l));
+        if (failed.length) { fail('relay protocol test FAILED'); console.log(dim(failed.join('\n'))); }
+        else {
+          fail('relay protocol test could not run — it stopped before checking anything');
+          const why = lines.filter(l => /^\s*(\w*Error\b|\w*Error \[)/.test(l));
+          console.log(dim((why.length ? why.slice(0, 3) : lines.filter(l => l.trim()).slice(-6)).map(l => '      ' + l.trim().slice(0, 300)).join('\n')));
+        }
+        if (!await confirm(failed.length ? 'Deploy a relay that fails its own test?' : 'Deploy the relay without that test?', false)) die('Fix that first, then: node scripts/deploy.js --worker');
       }
 
       const go = DRY ? false : await confirm('Run `npx wrangler deploy` now?', true);

@@ -109,11 +109,22 @@ function startStatic(port, { engineDir, hang } = {}) {
   });
 }
 
+// An error with `skip` set means "this machine cannot run the relay at all",
+// which says nothing about the relay: callers exit 2 (skipped), not 1.
 async function startRelay({ port = 8787, worker, key = 'local-dev-key-not-a-secret' } = {}) {
   const mfLib = loadDep('miniflare');
-  if (!mfLib) throw Object.assign(new Error('miniflare not installed (npm install miniflare)'), { code: 'NO_DEP' });
+  if (!mfLib) throw Object.assign(new Error('miniflare not installed (npm install miniflare)'), { code: 'NO_DEP', skip: true });
   const workerPath = worker || path.join(ROOT, 'workers', 'doom-relay', 'index.mjs');
-  const mf = new mfLib.Miniflare({
+  const start = (o) => {
+    try { return new mfLib.Miniflare(o); }
+    catch (e) {
+      // workerd does not run on macOS before 13.5, and Miniflare says so here.
+      if (!/Unsupported macOS version/i.test(String(e && e.message))) throw e;
+      throw Object.assign(new Error("Cloudflare's test runtime needs macOS 13.5 or newer, so this Mac cannot run the relay locally (deploying it still works)"),
+        { code: 'NO_RUNTIME', skip: true });
+    }
+  };
+  const mf = start({
     host: '127.0.0.1', port,
     // An explicit module list: workerd refuses module names containing "..",
     // which is what a scriptPath outside the cwd turns into.

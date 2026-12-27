@@ -36,8 +36,8 @@ const chaos = process.argv.includes('--chaos');
       engineDir: env.ENGINE ? path.resolve(env.ENGINE) : undefined,
     });
   } catch (e) {
-    console.error(e.code === 'NO_DEP' ? e.message + '\nRun `npm install` in the repo root first.' : e);
-    process.exit(e.code === 'NO_DEP' ? 2 : 1);
+    console.error(e.code === 'NO_DEP' ? e.message + '\nRun `npm install` in the repo root first.' : e.skip ? e.message : e);
+    process.exit(e.skip ? 2 : 1);
   }
   console.log('\n  JerkWad local stack');
   console.log('    arena   ' + stack.arenaUrl);

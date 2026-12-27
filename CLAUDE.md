@@ -33,6 +33,12 @@ scripts/         — build, deploy, validators (see Testing)
   lib/             stack.js (local test stack), arena-level.js (the engine outside a
                    browser), browser.js (which browser the checks drive), gen.js, sky.js, walk.js
 package.json     — dev tooling only (npm install); the site ships no npm code
+                   `overrides` patch sharp / undici / ws, which miniflare 4.x pins to
+                   vulnerable versions; drop them once a miniflare release pins
+                   fixed ones (`npm view miniflare@latest dependencies`).
+                   `allowScripts` approves esbuild / puppeteer / workerd install
+                   scripts (npm 11+ blocks them by default; puppeteer's fetches
+                   Chrome), pinned: bumping one means `npm install-scripts approve <pkg>`.
 ARENA.md PLAY.md DEPLOY.md — multiplayer, player, deploying
 CLAUDE.md        — this file.
 .claude/skills/doom-level-design/SKILL.md

@@ -131,7 +131,10 @@
   </div>
 </div>
 
-<script src="engine.js?v=7bee3d0080"></script>
+<!-- ?v= is a fingerprint of engine.js, written by scripts/stamp_assets.js. The
+     engine decides a level's bytes; a browser that kept last version's cached
+     copy under this page would build levels nobody else has. -->
+<script src="engine.js?v=593c449b68"></script>
 <script>
 // ---------------------------------------------------------------------------
 // JerkWad Arena. Generates a multiplayer-ready ShapeShifter level from two
@@ -142,6 +145,13 @@
 // ARENA section); a map loaded from a .wad file from its packed lumps (the
 // engine's WAD IMPORT section). Three level styles; EDIT / BUILD MY OWN open
 // ShapeShifter; LOAD .WAD reads a map out of a file, in the browser.
+//
+// "Byte-identical" is load-bearing: Doom's netcode is lockstep, and the engine
+// refuses a joiner whose WAD differs from the host's. So everything that decides
+// a level lives in engine.js and uses its DMath, never Math.sin / cos / atan2 /
+// hypot, which differ between browsers. Nothing on this page may touch a level's
+// bytes. scripts/check-determinism.js builds the same levels in Chrome's,
+// Safari's and Firefox's engines and compares.
 // ---------------------------------------------------------------------------
 const E = window.JerkwadEngine;
 // Arena preset pool: everything except 'terrain', whose tightly-packed
@@ -153,9 +163,14 @@ const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
 // Relay origin (https for API, wss for game traffic). Override: ?relay=host
 // ?relay= comes from whoever wrote the link: a host name (and port), or ours.
-const RELAY_HOST = (/^[a-z0-9.-]{1,253}(:\d{1,5})?$/i.exec(qs.get('relay') || '') || ['doom.yuccabucca.com'])[0];
-const API = 'https://' + RELAY_HOST;
-const WSS = 'wss://' + RELAY_HOST;
+// Always over TLS, except the local stack (scripts/dev-stack.js runs the relay
+// on plain http): ?relay=http://localhost:8787, this machine only.
+const RELAY = /^(?:(https):\/\/)?([a-z0-9.-]{1,253}(?::\d{1,5})?)\/?$/i.exec(qs.get('relay') || '')
+  || /^(http):\/\/((?:localhost|127\.0\.0\.1)(?::\d{1,5})?)\/?$/.exec(qs.get('relay') || '')
+  || [null, 'https', 'doom.yuccabucca.com'];
+const RELAY_HOST = RELAY[2];
+const API = (RELAY[1] || 'https').toLowerCase() + '://' + RELAY_HOST;
+const WSS = API.replace(/^http/, 'ws');
 
 $('rooms').oninput = () => $('roomsv').textContent = $('rooms').value;
 $('enemies').oninput = () => $('enemiesv').textContent = $('enemies').value;
@@ -423,25 +438,31 @@ function saveWad(buf) {
   });
 }
 
-let relayUp = false;
-// Custom levels are stored by the relay for joiners to fetch; that arrived in
-// build relay-4. An older relay would silently drop the level and joiners
-// would build something else, so publishing one is refused until it is known.
-let relayBuild = 0;
+// The relay build this page is whole against (the same number as RELAY_MIN_BUILD
+// in play/index.html). An older relay still carries a game, but may not re-route
+// a player whose connection dropped and came back, so say so before a game.
+const RELAY_MIN_BUILD = 6;
+// Hand-made levels and loaded maps are kept by the relay for joiners to fetch.
+// Two different builds were called relay-4 and only one of them could do that,
+// and a relay that cannot drops the level in silence: joiners would build
+// something else. relay-5 is the first number that is sure.
+const RELAY_LEVELS_BUILD = 5, RELAY_LEVEL_MAX = 400000;
+let relayUp = false, relayBuild = 0;
 async function checkRelay() {
+  // /api/health is answered by the Worker alone. (This used to ask for the whole
+  // lobby list, a Durable Object call, just to learn "is it up".)
   try {
-    const r = await fetch(API + '/api/lobby/list', { signal: AbortSignal.timeout(6000) });
+    const r = await fetch(API + '/api/health', { signal: AbortSignal.timeout(6000), cache: 'no-store' });
     relayUp = r.ok;
-  } catch (e) { relayUp = false; }
-  if (relayUp && !relayBuild) {
-    try {
-      const h = await (await fetch(API + '/api/health', { signal: AbortSignal.timeout(6000) })).json();
-      relayBuild = +String(h.build || '').replace(/^relay-/, '') || 0;
-    } catch (e) {}
-  }
+    relayBuild = relayUp ? +(/^relay-(\d{1,4})$/.exec(String((await r.json()).build || '')) || [0, 0])[1] : 0;
+  } catch (e) { relayUp = false; relayBuild = 0; }
+  const old = relayUp && relayBuild < RELAY_MIN_BUILD;
+  // Text nodes only: RELAY_HOST comes from the link, the build from the relay.
   const dot = document.createElement('span');
-  dot.className = relayUp ? 'dot ok' : 'dot err';
-  $('relaystat').replaceChildren(dot, relayUp ? 'relay online (' + RELAY_HOST + ')' : 'relay offline — solo play only');
+  dot.className = 'dot ' + (!relayUp ? 'err' : old ? 'warn' : 'ok');
+  $('relaystat').replaceChildren(dot, !relayUp ? 'relay offline — solo play only'
+    : 'relay online (' + RELAY_HOST + ')' + (old ? ' — relay-' + relayBuild + ' is out of date: a dropped connection may not recover. '
+      + 'Update it: cd workers/doom-relay && npx wrangler deploy' : ''));
 }
 
 $('generate').onclick = () => {
@@ -459,17 +480,14 @@ $('play').onclick = () => {
   const nodes = +$('players').value;
   const isPublic = $('pub').checked;
   const dm = $('dm').checked;
-  if ((current.custom || current.imported) && isPublic && relayUp && nodes > 1 && relayBuild < 4) {
-    $('hint').textContent = 'Publishing a ' + (current.imported ? 'loaded map' : 'hand-made level') + ' needs the relay updated to relay-5 '
-      + '(cd workers/doom-relay && npx wrangler deploy). Solo play and generated levels work as they are.';
+  if ((current.custom || current.imported) && isPublic && relayUp && nodes > 1 && relayBuild < RELAY_LEVELS_BUILD) {
+    $('hint').textContent = 'Publishing a ' + (current.imported ? 'loaded map' : 'hand-made level') + ' needs the relay updated to relay-' + RELAY_MIN_BUILD
+      + ' (cd workers/doom-relay && npx wrangler deploy). Solo play and generated levels work as they are.';
     return;
   }
-  // relay-4 holds a level of up to 60000 characters; relay-5 up to 400000
-  const relayMax = relayBuild >= 5 ? 400000 : 60000;
-  if (current.imported && isPublic && relayUp && nodes > 1 && current.imported.packed.length > relayMax) {
+  if (current.imported && isPublic && relayUp && nodes > 1 && current.imported.packed.length > RELAY_LEVEL_MAX) {
     $('hint').textContent = 'This map packs to ' + Math.round(current.imported.packed.length / 1000) + 'k; the relay holds '
-      + relayMax / 1000 + 'k' + (relayBuild < 5 ? ' until it is updated to relay-5 (cd workers/doom-relay && npx wrangler deploy)' : '')
-      + '. Solo play works as it is.';
+      + RELAY_LEVEL_MAX / 1000 + 'k. Solo play works as it is.';
     return;
   }
   // Synchronous open inside the tap (popup rules), then stage everything.
@@ -599,7 +617,9 @@ function joinLevel(lv, btn) {
         if (b && b.level === 'over') throw new Error('that level is too big for the engine');
         map = built.map;
       } else {
-        map = buildArena(lv.seed | 0, lv.rooms | 0, lv.enemies | 0).map;
+        // The entry is whatever a relay sent: keep it inside what the sliders
+        // (and the relay itself) allow before the generator sees it.
+        map = buildArena((lv.seed | 0) || 1, Math.max(1, Math.min(100, lv.rooms | 0)), Math.max(0, Math.min(100, lv.enemies | 0))).map;
       }
       await saveWad(E.buildWad({ MAP01: map }));
       const url = '../play/?wait=1&join=1&ws=' + encodeURIComponent(WSS + '/api/ws/' + lv.room);

@@ -5,18 +5,35 @@ browser. Three generations of tooling live in this repo, all inside `wad_editor.
 
 | Layer | What it is | Status |
 |---|---|---|
-| **JerkWad** (`WadEditor`) | The original vertex/linedef-level WAD editor with a random dungeon generator (`generateDungeon`). | Legacy — still compiled in, reachable only in code. `main` branch is its last pure line (V0.21). |
+| **JerkWad** (`WadEditor`) | The original vertex/linedef-level WAD editor with a random dungeon generator (`generateDungeon`). | Legacy — still compiled in, reachable only in code. V0.21 was its last pure version. |
 | **ShapeShifter** (`ShapeShifter`) | Room-composition editor: place preset rooms on a canvas, drag them together to **fuse**, connect with corridors/teleporters, drop things, BUILD → validated map → PLAY/SAVE exports a vanilla-Doom WAD. | The main app. |
 | **EtherWad** (`EtherWad`) | Automated level generator on top of the ShapeShifter engine. Quantum-random entropy, room-count/enemy/difficulty dials, generates overlapping compositions with intelligent thing placement, hands off to ShapeShifter for editing. | Newest layer (V0.53+). |
 
-Current version: **V0.65** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Current version: **V0.66** (see the version `<span>` in the ShapeShifter/EtherWad headers).
+Multiplayer pieces carry their own stamps: player page **P19** (`play/index.html`), engine
+**E2** (`scripts/engine-patches/`; the pages ask for its files by fingerprint, not by this
+name), relay **relay-6** (`BUILD` in the worker).
 
 ## Repo layout
 
 ```
-wad_editor.jsx   — the entire app (~9k lines). Source of truth.
+wad_editor.jsx   — the entire app (~10k lines). Source of truth.
 index.html       — DEPLOYED ARTIFACT. wad_editor.jsx minified + embedded inline.
                    Never hand-edit the embedded JS; rebuild it (see below).
+arena/           — multiplayer level generator + lobby page (ARENA.md)
+  index.html       the page; it decides nothing about a level's bytes, it calls the engine
+  engine.js        BUILT from wad_editor.jsx (scripts/build_engine.js)
+play/            — the in-browser Doom player (PLAY.md)
+  index.html       player page: boot, controls, netgame status (build P19)
+  *-doom.{js,wasm} BUILT engine (scripts/build-doom-wasm.sh + engine-patches/)
+  freedoom2.wad    IWAD
+workers/doom-relay/  — Cloudflare Worker: WebSocket relay + lobby (relay-6)
+scripts/         — build, deploy, validators (see Testing)
+  engine-patches/  the netcode patches applied to upstream doom-wasm + README
+  lib/             stack.js (local test stack), arena-level.js (the engine outside a
+                   browser), browser.js (which browser the checks drive), gen.js, sky.js, walk.js
+package.json     — dev tooling only (npm install); the site ships no npm code
+ARENA.md PLAY.md DEPLOY.md — multiplayer, player, deploying
 CLAUDE.md        — this file.
 .claude/skills/doom-level-design/SKILL.md
                  — the level-design rules the director follows, with sources.
@@ -31,7 +48,8 @@ CLAUDE.md        — this file.
 
 ### Branches
 
-- `main` — legacy JerkWad line (V0.21). The ShapeShifter work was never merged back here.
+- `main` — the V0.57 line with the multiplayer rework; merged into `doom-player` in V0.66.
+- `doom-player` — where the work since V0.57 lives (V0.66). Newest.
 - `claude/jerkwad-development-JJfrT` — Claude's designated development branch. PRs flow from here.
 - `EtherWad`, `ShapeShifter`, `Shapeshifter-July26` — user-created lines; the user merges
   PRs across these. **Before starting work, check which branch has the highest `V0.xx`**
@@ -53,7 +71,8 @@ node scripts/build_engine.js             # arena/engine.js — React-free genera
 node scripts/stamp_assets.js             # fingerprints of the engine files, into the pages
 ```
 
-esbuild is expected at `/tmp/node_modules/esbuild` (override with `ESBUILD=<path>`).
+`npm install` once provides esbuild (and the test tooling). `ESBUILD=<path>`
+overrides; `/tmp/node_modules/esbuild` is still honoured.
 `build_html.js` fails loudly if the `      try {` / `      } catch (e) {` markers move.
 
 Bump the version string (`V0.xx</span>`, appears in both ShapeShifter and EtherWad headers)
@@ -132,6 +151,16 @@ The heart of everything. Single deterministic pass (own seeded `rand()`), roughl
   Identical-size overlapping rects are user error and will break.
 - **Two-sided middle textures render as impassable-looking glass** — the resolve pass
   strips them; don't add them back.
+- **A level's bytes must not depend on the browser.** The arena never transfers
+  a level: every player rebuilds it from the seed, and Doom's lockstep netcode
+  kills the game for everyone when two builds differ. So nothing that can
+  influence generated output may use `Math.sin/cos/tan/atan*/hypot/pow/exp/log`
+  or `**` (engines disagree in the last digit — use `DMath`, defined at the top
+  of `wad_editor.jsx`, or plain arithmetic), nor `sort()` with a comparator
+  that calls the PRNG (how often it is called is engine-specific — use
+  Fisher-Yates), nor `Math.random`/`Date`. `scripts/check-determinism.js`
+  lints for all of these and runs the pipeline under V8, JavaScriptCore and
+  SpiderMonkey. Before V0.57 Chrome and Safari disagreed on 37% of levels.
 - **Everything snaps to 32** (rooms, footprints, fusion grid). Building `plinthW` must
   stay 32 so precise-fused plinths land on grid-cell boundaries.
 - **No auto-exit, no auto-secret** (V0.52): levels only get an exit where the user (or
@@ -379,8 +408,7 @@ browser (which must rebuild the host's WAD byte for byte). Everything is in the 
 - **Relay `relay-5`**: levels up to 400000 characters, stored in 100000-character parts
   (`part:<room>:<i>`, a Durable Object value is capped near 128 KiB); `register` keeps
   `kind: 'wad'` and a `[A-Z0-9_]{1,8}` label; the lobby row says "loaded map · MAP12".
-  The page still publishes loaded maps of <= 60000 to relay-4 and says why it will not
-  publish a bigger one. **Needs `npx wrangler deploy` in `workers/doom-relay`.**
+  Since V0.66 the relay is `relay-6` and the page publishes levels only to relay-5 or later.
 - Measured: all 32 Freedoom maps import with nothing replaced, pack to 32k–158k
   characters (11 over 60k), build in <= 0.4 s at 6–47% of the engine budget, and boot in
   the real engine (MAP01, 07, 12, 20, 28, 30 tried).
@@ -437,7 +465,7 @@ only calls them.
 - **Relay `relay-4`**: `register` takes an optional `level` (bounded, opaque, stored under
   `blob:<room>`, 40 at a time, expires with the entry); `list` only flags `custom`;
   `GET /api/lobby/level/<room>` serves it. The page refuses to publish a hand-made level
-  to an older relay. **Needs `npx wrangler deploy` in `workers/doom-relay`.**
+  to an older relay. (`main` had another "relay-4" that kept no levels; see V0.66.)
 
 ## The player's touch controls (build P17)
 
@@ -548,13 +576,48 @@ node scripts/check-editor-wad.mjs       # ShapeShifter: LOAD WAD, edit things, a
 MODE=wad MAP=MAP12 node scripts/check-engine-boot.js     # the real engine plays an imported map
 MODE=wad HOSTILE=all node scripts/check-engine-boot.js   # ...a damaged one, through the importer (RAW=1: without it, must FAIL)
 node scripts/gen-iwad-names.js --check  # the IWAD name tables in wad_editor.jsx match play/freedoom2.wad
+node scripts/check-determinism.js 1 8,16   # same bytes in V8 / JavaScriptCore / SpiderMonkey (+ source lint)
 ```
 
 `check-tjunctions.js` counts every vertex in the map, so a vertex nothing uses is
 reported as a crack. That is deliberate — it is how the orphan vertices were found.
 
+`check-determinism.js` needs a second JS engine to compare against: macOS has
+`jsc` built in; on Debian/Ubuntu `apt install libjavascriptcoregtk-bin
+libmozjs-115-dev`. With none it still lints and exits 2 (skipped).
+
+### Multiplayer
+
+After ANY change to `play/index.html`, `arena/index.html`, the worker or the
+engine patches:
+
 ```
+node scripts/check-relay-logic.js    # the relay's protocol + level storage under workerd (2 s, no browser)
+node scripts/check-netplay.js        # ~5 min: every way a game has died, played for real (JOBS=n games at once)
+node scripts/check-boot.js           # the page boots, shows its download, survives it stalling
+node scripts/check-xss.js            # lobby names, ?relay=, a relay's build name stay inert text
+node scripts/check-netgame.js        # does a game START (+ SCENARIO=earlystart|forcestart)
 ```
+
+- `check-netplay.js` is the battery; each line is one `check-session.js
+  --local` run (real pages + real WASM engine + the real Worker file under
+  workerd via Miniflare) with one fault injected and an expected outcome.
+  `ARENA.md` has the scenario table. `--full` adds the two 30 s timeout cases.
+- `check-session.js` alone targets the **deployed** site by default. In a
+  sandbox the browser reaches it through `HTTPS_PROXY`; the hosts
+  `yuccabucca.com` and `doom.yuccabucca.com` must be allowed.
+- `node scripts/dev-stack.js [--chaos]` is the same stack to play by hand.
+- Negative controls are built in — swap one layer for a previous build and the
+  same test must fail: `WORKER=<old index.mjs>` (the relay;
+  `git show 954c39e:workers/doom-relay/index.mjs` is relay-2),
+  `ENGINE=<dir with old binaries>` (the engine), `JERKWAD_SITE=<another
+  checkout>` (pages + engine + IWAD: `git worktree add /tmp/old <rev>`).
+- The lessons that cost the most time here: a hand-written PORT of the relay
+  cannot show a bug its author does not already know about (run the real
+  file); closing a socket from the server side is the one failure the engine
+  happened to handle (inject faults below the browser too — the chaos proxy);
+  and a fix that needs two deploys must be tested against the OLD other half,
+  because that is the state the world will actually be in for a while.
 
 Deploying: **`node scripts/deploy.js`** runs the whole pipeline (build → validate →
 stage → package → upload → Worker → verify). See `DEPLOY.md`. `--dry-run` stops before
@@ -620,6 +683,24 @@ actually exist* in the output.
 - V0.53: **EtherWad** — QRNG entropy, generate/add-areas, handoff to editor.
 - V0.54: bay-shelter door trim, catacombs/library/chasm themes, add-areas keeps
   monster count flat.
+- V0.66: **`main`'s multiplayer work merged in, and one game in every browser.**
+  - *Merged*: engine E2 (30 s patience, reconnects by itself, says goodbye, refuses a joiner
+    whose level differs), the in-game status screens, wake lock and download retry of player
+    P13, and the tooling that plays real games against the real Worker file.
+  - *Determinism, extended*: `DMath` and Fisher–Yates now also cover landscapes, height, the
+    skyline and imports. Before: 3 of 18 levels differed between Chrome and Safari, 15 of 18
+    in Firefox. `check-determinism.js` builds generated levels in every style and relief,
+    hand-made ones and loaded maps in three engines.
+  - *Relay-6*: both lines had a different "relay-4". On `main`'s, a hand-made level would
+    have been accepted and dropped in silence. The page publishes levels only to relay-5 up.
+  - *Player P19*: P13's screens with P14–P18's controls, layout and fingerprints. A relay's
+    build name never reaches markup, on the waiting screen either (new, found while merging).
+  - *Generator, three rare faults the new dice turned up*: the exit post could stand 8 off a
+    cliff in a landscape and shut the only way out behind it (now a player can walk all the
+    way round it); a block or a column on the fusion grid could stand hard against a roofed
+    neighbour, where the eave has to run; plaza planters up to 144 wide were ground nobody
+    could reach (80–112 now).
+  - Every seed builds a different level than in V0.65.
 - V0.65: **ceiling trim round open areas, and a game that survives an update.**
   - *Seen in play*: sky hanging in front of rooms from high ground, wall tops at different
     heights round one yard, slabs of wall standing over shop doors and porches.
@@ -747,6 +828,18 @@ actually exist* in the output.
     dials go to 300 rooms + an overlap slider with a live budget meter; ShapeShifter shows a
     budget badge after BUILD; the arena slider goes to 100 and refuses to PLAY over-limit.
   - *Structures*: amphitheater, crossfire, moated keep.
+- V0.57 on `main` (a second V0.57, merged in V0.66): **multiplayer no longer falls apart.** "Players get kicked after about
+  a minute" was three faults, none of them Cloudflare. (1) The wasm engine
+  dropped a silent peer after 4 s (stock: 30) — any hidden tab, locked phone or
+  network hiccup ended the game; now 30 s, the game pauses and resumes.
+  (2) A lost socket was never recovered — blocking reconnect in the engine,
+  no close handshake and no uid rebind in the relay; now a background
+  reconnect with relay-ping liveness, and relay-4. (3) The generator was not
+  reproducible across browsers — a `sort(() => rand() - 0.5)` shuffle and
+  native `Math.sin/cos/atan2/hypot`; now Fisher-Yates and `DMath`, and the
+  host's engine refuses a mismatched joiner outright. Every seed builds a
+  different level than it did in V0.56 (all validators re-run clean). Details:
+  `ARENA.md` (*Why games died*), `scripts/engine-patches/README.md`.
 - V0.56: **no more cracks / missing wall in room trim.** HEADER_DEPTH and TRIM_W are
   both 16, so a corridor door's header inner edge landed exactly on trim ring 1 — and
   the ring loop then emitted its own full-width line straight over it. Two lines
@@ -838,8 +931,9 @@ Classic Doom combat-space ideas, applied when adding a structure:
   real flight between two fused rooms needs a band of treads cut into one of them on the
   grid. Not built — so the overlapped style is the gentlest of the three.
 
-- **No engine handshake in the arena.** Relief is in the seed; a joiner on an older
-  build would rebuild a different level. Deploy the page and engine together.
+- **Host and joiner need the same deployment.** A joiner on an older page is refused before
+  the game starts, with the reason on both screens (engine E2) — but a refusal is still not
+  a game. Deploy the pages, `arena/engine.js` and the engine files together.
 
 - **Diagonal walls of overlapped rooms are 32-unit staircases** (the fusion grid), and the
   eave follows every step. Seen end-on the trim has teeth. Real diagonals on the grid's
@@ -864,6 +958,23 @@ Classic Doom combat-space ideas, applied when adding a structure:
   on a real phone, and under a busy frame rate, is untested.
 
 - **No monster closets, no secrets** — researched, not built. See SKILL.md §9.
+
+- **A player who vanishes without leaving freezes the others for 30 s** (their
+  battery died, the OS killed the tab). Leaving normally is instant, and the
+  screen says "waiting for another player" meanwhile, but the relay already
+  knows the socket is gone within milliseconds. It could tell the remaining
+  engines after a short grace period (long enough for a reconnect) so they
+  drop the player in ~10 s instead. Needs a relay→engine notice frame and a
+  hook into `net_server.c`/`net_client.c`; `?timeout=N` is the knob until then.
+- **A hidden tab stalls the game** — `requestAnimationFrame` stops, so the
+  engine does. Unavoidable from the page (timers are throttled too), which is
+  why the stall is tolerated rather than prevented.
+- The engine's final link is not bit-reproducible in emscripten 3.1.6 (same
+  objects, a few function orderings). See the note in `build-doom-wasm.sh`.
+- The generator's seeded LCG (`seed * 1103515245 + 12345`) overflows 2^53, so
+  its low bits are always zero. It is deterministic everywhere — the multiply
+  is one correctly-rounded IEEE operation — but it is a poorer PRNG than it
+  looks. Replacing it changes every level, so not bundled with a fix.
 
 - Designer is form+preview; a drag-to-place visual canvas is the natural next step.
 - Web Worker build, incremental rebuilds, typed-array rasterization are planned engine

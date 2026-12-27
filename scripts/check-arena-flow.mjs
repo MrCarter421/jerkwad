@@ -14,8 +14,8 @@
 //      lobby and builds THE SAME WAD, byte for byte
 //   5. a generated (mixed) level: host and joiner match too
 //   6. LOAD .WAD (V0.63): a three-map PWAD, the picker, the preview; a small
-//      map publishes on relay-4 and the joiner builds the same WAD; a big one
-//      is refused there with the reason, and published on relay-5; EDIT IN
+//      map and a big one publish and the joiner builds the same WAD; on a relay
+//      that cannot keep a level both are refused, with the reason; EDIT IN
 //      SHAPESHIFTER and back loses nothing
 //
 //   node scripts/check-arena-flow.mjs        exit 2 = could not run here
@@ -45,7 +45,7 @@ class Storage {
 const lobby = new Lobby({ storage: new Storage() },
   { router: { idFromString: (s) => s, get: () => ({ fetch: async () => new Response(JSON.stringify({ players: 1 })) }) } });
 let roomN = 0;
-let relayBuildName = 'relay-4';            // what the stand-in relay says it is
+let relayBuildName = 'relay-6';            // what the stand-in relay says it is
 // a test PWAD: MAP01 and MAP12 out of the IWAD, and a Hexen-format MAP03
 const iwad = fs.readFileSync(path.join(ROOT, 'play/freedoom2.wad'));
 const dirOf = (b) => { const n = b.readInt32LE(4), o = b.readInt32LE(8), out = [];
@@ -190,8 +190,8 @@ try {
     'an unedited round trip loses nothing (rooms ' + before.rooms + '->' + (after && after.rooms) + ', things ' + before.things + '->' + (after && after.things) + ', sectors ' + before.sectors + '->' + (after && after.sectors) + ')');
   // 4 ---- publish the hand-made level, join from a second browser
   await host.evaluate(() => { document.getElementById('pub').checked = true; document.getElementById('lvlname').value = 'flow test'; });
-  await sleep(300);                                   // let checkRelay see relay-4
-  await host.waitForFunction(() => relayBuild >= 4, { timeout: 15000 }).catch(() => {});
+  await sleep(300);                                   // let checkRelay hear the build
+  await host.waitForFunction(() => relayBuild >= 6, { timeout: 15000 }).catch(() => {});
   await click(host, /^PLAY$/); await sleep(1500);
   const hostSha = await wadSha(host);
   const hs = await state(host);
@@ -238,7 +238,7 @@ try {
     return opts;
   };
   await host.reload({ waitUntil: 'load' }); await sleep(600);
-  await host.waitForFunction(() => relayBuild >= 4, { timeout: 15000 }).catch(() => {});
+  await host.waitForFunction(() => relayBuild >= 6, { timeout: 15000 }).catch(() => {});
   const opts = await pickMap(host, 'MAP01');
   want(opts === 'MAP01,MAP12,MAP03!', 'the picker lists the three maps, the Hexen one disabled (' + opts + ')');
   const L1 = await loaded(host);
@@ -248,7 +248,7 @@ try {
   await host.evaluate(() => { document.getElementById('pub').checked = true; document.getElementById('lvlname').value = 'wad test'; });
   await click(host, /^PLAY$/); await sleep(1500);
   const wSha1 = await wadSha(host);
-  want(/Published/.test(await host.evaluate(() => document.getElementById('hint').textContent)), 'a small loaded map publishes on relay-4');
+  want(/Published/.test(await host.evaluate(() => document.getElementById('hint').textContent)), 'a small loaded map publishes');
   await joiner.reload({ waitUntil: 'load' });
   const joinRow = async (re) => {
     await joiner.waitForFunction((src) => [...document.querySelectorAll('#lobby tr')].some(r => new RegExp(src).test(r.innerText)), { timeout: 20000 }, re.source).catch(() => {});
@@ -257,25 +257,30 @@ try {
     return wadSha(joiner);
   };
   const jSha1 = await joinRow(/WAD TEST/);
-  want(wSha1 && wSha1 === jSha1, 'LOADED MAP01 on relay-4: host and joiner hold the same WAD (' + wSha1 + ' vs ' + jSha1 + ')');
-  // a big map: relay-4 cannot hold it
+  want(wSha1 && wSha1 === jSha1, 'LOADED MAP01: host and joiner hold the same WAD (' + wSha1 + ' vs ' + jSha1 + ')');
+  // a big map, and a relay that keeps no levels: it must be said, not dropped in
+  // silence. (Two builds were called relay-4; one of them was like that.)
   await pickMap(host, 'MAP12');
   const L2 = await loaded(host);
-  want(L2 && L2.packed > 60000, 'MAP12 packs to more than relay-4 holds (' + (L2 && L2.packed) + ')');
+  want(L2 && L2.packed > 60000, 'MAP12 is a big one, stored in parts (' + (L2 && L2.packed) + ')');
+  relayBuildName = 'relay-4';
+  await host.evaluate(() => checkRelay());
+  want(/relay-4 is out of date/.test(await host.evaluate(() => document.getElementById('relaystat').textContent)), 'an old relay is named as out of date');
   await click(host, /^PLAY$/); await sleep(800);
   const h2 = await host.evaluate(() => document.getElementById('hint').textContent);
-  want(/relay-5/.test(h2) && /Solo play works/.test(h2), 'relay-4: publishing it is refused, with the way out (' + h2.slice(0, 90) + ')');
-  relayBuildName = 'relay-5';
+  want(/relay-6/.test(h2) && /wrangler deploy/.test(h2) && /Solo play/.test(h2), 'relay-4: publishing it is refused, with the way out (' + h2.slice(0, 90) + ')');
+  relayBuildName = 'relay-6';
   await host.evaluate(() => { relayBuild = 0; return checkRelay(); });
+  want(!/out of date/.test(await host.evaluate(() => document.getElementById('relaystat').textContent)), 'today\'s relay is not');
   await host.evaluate(() => { document.getElementById('lvlname').value = 'big wad'; });
   await click(host, /^PLAY$/); await sleep(2000);
   const wSha2 = await wadSha(host);
-  want(/Published/.test(await host.evaluate(() => document.getElementById('hint').textContent)), 'relay-5: MAP12 publishes');
+  want(/Published/.test(await host.evaluate(() => document.getElementById('hint').textContent)), 'MAP12 publishes');
   await joiner.reload({ waitUntil: 'load' });
   const jSha2 = await joinRow(/BIG WAD/);
   const row2 = await joiner.evaluate(() => { const r = [...document.querySelectorAll('#lobby tr')].find(r => /BIG WAD/.test(r.innerText)); return r ? r.innerText : ''; });
   want(/loaded map · MAP12/.test(row2), 'the lobby row says it is a loaded map, and which (' + row2.replace(/\s+/g, ' ').slice(0, 60) + ')');
-  want(wSha2 && wSha2 !== wSha1 && wSha2 === jSha2, 'LOADED MAP12 on relay-5: host and joiner hold the same WAD (' + wSha2 + ' vs ' + jSha2 + ')');
+  want(wSha2 && wSha2 !== wSha1 && wSha2 === jSha2, 'LOADED MAP12: host and joiner hold the same WAD (' + wSha2 + ' vs ' + jSha2 + ')');
   // to the editor and back, unchanged
   await Promise.all([host.waitForNavigation({ waitUntil: 'load', timeout: 15000 }).catch(() => {}), click(host, /EDIT IN SHAPESHIFTER/)]);
   await host.waitForFunction(() => /Arena map loaded — MAP12/.test(document.body.innerText), { timeout: 20000 }).catch(() => {});
@@ -287,7 +292,6 @@ try {
   await host.evaluate(() => { document.getElementById('pub').checked = false; document.getElementById('players').value = '1'; });
   await click(host, /^PLAY$/); await sleep(1500);
   want((await wadSha(host)) === wSha2, 'and the round trip changed nothing: the same WAD');
-  relayBuildName = 'relay-4';
   await host.goto(BASE + '/arena/', { waitUntil: 'load' }); await sleep(400);
   // 3 ---- BUILD MY OWN
   await Promise.all([host.waitForNavigation({ waitUntil: 'load', timeout: 15000 }).catch(() => {}), click(host, /BUILD MY OWN/)]);

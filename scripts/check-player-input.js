@@ -18,6 +18,7 @@
 //     a second and a half is still walking
 //   - a touch whose end never arrives is released the next time no finger is
 //     on the glass; lifting everything leaves no key stuck down
+//   - the netgame's notices let touches through, and its screens' buttons work
 //   - nothing overlaps, in landscape and portrait
 //
 //   node scripts/check-player-input.js          exit 2 = no browser here
@@ -188,6 +189,19 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     } else report(false, 'a touch whose end never arrives is released on the next lift', 'the page has no wheelBegin');
     await tap(RUN); await page.evaluate(() => window.dispatchEvent(new Event('blur')));
     await expect('losing focus releases a locked run', '');
+    // the notices and screens of a running netgame (P13) over these controls:
+    // a notice must not eat a touch, and a screen's buttons must still get one
+    const overlays = await page.evaluate(() => typeof showStall === 'function' && typeof showNetLost === 'function');
+    if (overlays) {
+      await page.evaluate(() => { runLocked = false; applyRunLock(); showStall(true); });
+      await put(1, at(0, -0.8)); await expect('the wheel works under the "waiting for another player" notice', '38'); await lift(1);
+      await page.evaluate(() => { showStall(false); showNetLost('nothing heard for too long'); });
+      const K = await box('#netlost button');
+      await put(1, { x: K.cx, y: K.cy }); await lift(1); await sleep(400);
+      report(await page.evaluate(() => !document.getElementById('netlost')), 'KEEP PLAYING ALONE on the "no longer in the netgame" screen answers a tap');
+      await put(1, at(0, -0.8)); await expect('...and the wheel is there again behind it', '38'); await lift(1);
+      await expect('...with nothing left down', '');
+    } else report(false, 'the page has the in-game notices');
     const clash = await page.evaluate(() => window.__clash);
     report(clash === 0, 'a turn and a sidestep (or both turns) were never down together', clash ? clash + ' times' : '');
     await ctx.close();

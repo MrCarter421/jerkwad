@@ -263,6 +263,12 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
         ['real engine loads a damaged map, imported', ['scripts/check-engine-boot.js'], { MODE: 'wad', HOSTILE: 'all' }],
         ['real engine loads a level', ['scripts/check-engine-boot.js', '30']],
         ['real engine loads a steep level', ['scripts/check-engine-boot.js', '30'], { RELIEF: 'steep' }],
+        // Every player's browser must build the same bytes from a seed. Runs
+        // the pipeline under each JS engine it can find (macOS ships jsc —
+        // Safari's) and lints for the constructs that broke it before.
+        ['cross-browser determinism', ['scripts/check-determinism.js', '1', '8,16']],
+        // The page must boot, show its 28 MB download, and survive it stalling.
+        ['player boot + stalled download', ['scripts/check-boot.js']],
       ];
       let bad = 0;
       for (const [label, args, extraEnv] of CHECKS) {
@@ -375,12 +381,36 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
     else {
       const changed = (run('git', ['log', '-1', '--format=%h %s', '--', 'workers/']).out || '').trim();
       info('last Worker change: ' + (changed || 'unknown'));
+      info('this build: ' + bold(relayBuild() || '?') + '   live right now: ' +
+        ((await liveRelayBuild()) || 'unreachable'));
+
+      // The Worker's logic, under Cloudflare's own runtime, before it ships.
+      const t = run(process.execPath, ['scripts/check-relay-logic.js']);
+      if (t.code === 2) warn('relay protocol test — ' + (t.out.trim().split('\n').pop() || 'skipped'));
+      else if (t.code === 0) ok('relay protocol test passed');
+      else {
+        fail('relay protocol test FAILED');
+        console.log(dim(t.out.split('\n').filter(l => /✗|RESULT/.test(l)).join('\n')));
+        if (!await confirm('Deploy a relay that fails its own test?', false)) die('Fix the relay first.');
+      }
+
       const go = DRY ? false : await confirm('Run `npx wrangler deploy` now?', true);
       if (DRY) info('would run: npx wrangler deploy   (in workers/doom-relay)');
       else if (go) {
         info('wrangler runs on THIS machine and uploads to Cloudflare — the web host is not involved');
         const r = spawnSync('npx', ['wrangler', 'deploy'], { cwd: wdir, stdio: 'inherit', shell: process.platform === 'win32' });
-        if (r.status === 0) ok('Worker deployed');
+        if (r.status === 0) {
+          ok('Worker deployed');
+          // "wrangler said yes" is not "the new build is serving". Ask it.
+          const want = relayBuild();
+          let live = null;
+          for (let i = 0; i < 6 && live !== want; i++) {
+            if (i) await new Promise(res => setTimeout(res, 2500));
+            live = await liveRelayBuild();
+          }
+          live === want ? ok(`${relayHost()} now reports ${bold(live)}`)
+            : warn(`${relayHost()} reports ${live || 'nothing'}, expected ${want} — the route may not point at this Worker`);
+        }
         else {
           fail('wrangler deploy failed');
           info('First time?  npx wrangler login  →  npx wrangler secret put DOOM_KEY  →  retry');
@@ -403,11 +433,44 @@ const human = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB'
   } else {
     await probe(base);
   }
+  if (!DRY) {
+    // The player page's netcode needs a relay that can re-route a reconnecting
+    // player. Deploying the site alone leaves multiplayer on the old relay —
+    // which is exactly how the last fix never reached anyone.
+    const live = await liveRelayBuild();
+    const want = relayBuild();
+    if (!live) warn(`relay ${relayHost()} did not answer /api/health`);
+    else if (live === want) ok(`relay ${relayHost()} is on ${bold(live)}`);
+    else {
+      fail(`relay ${relayHost()} is on ${bold(live)}, this repo has ${bold(want)}`);
+      info('Multiplayer will keep dropping until the Worker is deployed:');
+      info('    node scripts/deploy.js --worker');
+    }
+  }
 
   console.log('\n' + green(bold('  DONE')) + dim('  dist/ holds exactly what was published\n'));
 })().catch(e => die(e && e.stack || String(e)));
 
 // ===========================================================================
+// The relay's build tag (workers/doom-relay/index.mjs) and where it is served.
+function relayBuild() {
+  try {
+    return (fs.readFileSync(path.join(ROOT, 'workers/doom-relay/index.mjs'), 'utf8')
+      .match(/const BUILD = '([^']+)'/) || [])[1] || null;
+  } catch (e) { return null; }
+}
+function relayHost() {
+  try {
+    return (fs.readFileSync(path.join(ROOT, 'workers/doom-relay/wrangler.toml'), 'utf8')
+      .match(/pattern\s*=\s*"([^"/*]+)/) || [])[1] || 'doom.yuccabucca.com';
+  } catch (e) { return 'doom.yuccabucca.com'; }
+}
+async function liveRelayBuild() {
+  if (!has('curl')) return null;
+  const r = spawnSync('curl', ['-sS', '-m', '10', `https://${relayHost()}/api/health`], { encoding: 'utf8' });
+  try { return JSON.parse(r.stdout || '').build || null; } catch (e) { return null; }
+}
+
 async function setupConfig() {
   console.log();
   info('No upload target yet. Set one up? Settings go in .deploy.json (gitignored).');

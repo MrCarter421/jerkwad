@@ -36,6 +36,9 @@ window.JerkwadEngine = {
   measureBudget: (typeof measureBudget !== 'undefined') ? measureBudget : null,
   estimateBudget: (typeof estimateBudget !== 'undefined') ? estimateBudget : null,
   budgetText: (typeof budgetText !== 'undefined') ? budgetText : null,
+  // Engine-independent sin/cos/atan2/hypot (see DETERMINISTIC MATH in
+  // wad_editor.jsx). Whatever feeds a level has to use these.
+  DMath,
 };
 `;
 const out = esbuild.transformSync(src, { loader: 'jsx', minify: true, target: 'es2017' });

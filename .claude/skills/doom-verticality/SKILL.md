@@ -206,6 +206,9 @@ A connection with `kind: 'window'`. Nothing walks through it.
   building change all together (`courtWall` / `_courtLines`).
 - **Windows** raise the whole skyline (`raiseSkyline`), up to `RIM_MAX` (416) over the
   floor; one that needs more is dropped. `roofLine` holds the skies that must NOT follow.
+- **On the grid, furniture stands free** (`standsFree`): a block or column with the void or
+  a roofed neighbour in any cell beside it is not built, or it would stand where the eave
+  runs. Not in a Room Designer room: what somebody placed stays.
 - **Furniture against the wall** of a Room Designer room: no eave there (`_bareEdge`), but
   still one skyline.
 - **Landscapes** are looked out of: from a summit the eye is above T and sees sky over
@@ -271,8 +274,9 @@ From John Romero's documented rules for the original levels and the classic hand
 - **Relief costs blockmap.** Stairs and galleries add lines: at 100 arena rooms the
   corridor style measures 91% flat, 93% rolling, 96% steep, and about one steep seed in
   six lands just over. The arena page rolls again (three times) before it says so.
-- **No engine handshake.** Host and joiner must run the same engine build; relief lives
-  in the seed (bits 2–3), so an older joiner would build a flat level from a steep seed.
+- **Host and joiner must run the same build.** Relief lives in the seed (bits 2–3), so an
+  older joiner would build a flat level from a steep seed. Since V0.66 the host's engine
+  compares checksums and refuses such a joiner before the game starts, with the reason.
 
 ## 10. Where it lives, and what proves it
 

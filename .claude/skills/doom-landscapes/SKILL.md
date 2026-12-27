@@ -63,6 +63,10 @@ Rules every one keeps:
   closed (floor = ceiling = roof) or its walls are drawn up to the sky.
 - **Unreachable tops** stand ≥ 128 above the highest walked floor.
 - **A goal**: the best place in it. `map.landGoals[roomIdx]`; the exit goes there.
+  The post is carved long after `landSnug` proved every way out, so it needs 40 clear of
+  any cliff or wall on all four sides (`roomy`): a player can always walk round it. At 8
+  clear it once closed the only way out of a canyon floor. The same goes for anything
+  else solid you put into a landscape after it is painted.
 - **Own dice** seeded by one `rand()` draw, only in land rooms: levels without one are
   unchanged, and the same seed is the same land on every machine.
 
